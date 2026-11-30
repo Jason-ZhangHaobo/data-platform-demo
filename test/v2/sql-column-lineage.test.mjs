@@ -70,6 +70,51 @@ test('reachable WHERE, JOIN, GROUP and DISTINCT references trace original securi
  assert.deepEqual(c.clauses.filter(x=>x.kind==='WHERE').flatMap(x=>x.sources.map(s=>`${s.table}.${s.column}`)).sort(),['accounts.advisor_id','cash.trade_date','positions.trade_date']);assert(c.clauses.find(x=>x.kind==='DISTINCT'&&x.sources.some(s=>s.column==='position_id')));assert(c.clauses.filter(x=>x.kind==='JOIN_ON').every(x=>x.joinType==='LEFT'&&x.sources.length===2));
  assert(sqlConditionReferences(c,{sourceSqlHash:r.sourceSqlHash,schemaHash:r.schemaHash,tables:getContext('holdings-t1').tables}));
 });
+test('ranked holdings expose window partition and ordering sources alongside the deduplication filter', () => {
+    const result = analyze(`
+      WITH ranked AS (
+        SELECT position_id, market_value, ROW_NUMBER() OVER (
+          PARTITION BY client_id, position_id ORDER BY market_value DESC, security_code ASC
+        ) AS rn
+        FROM positions
+        WHERE trade_date = 'PRIVATE_DATE'
+      )
+      SELECT position_id, market_value FROM ranked WHERE rn=1`, ['position_id', 'market_value']);
+    const conditions = result.conditionReferences;
+    assert.equal(conditions.status, 'COMPLETE');
+    assert.equal(conditions.semanticImpactAnalyzed, false);
+    const expected = {
+        WINDOW_PARTITION: ['positions.client_id', 'positions.position_id'],
+        WINDOW_ORDER: ['positions.market_value', 'positions.security_code'],
+    };
+    for (const [kind, sources] of Object.entries(expected)) {
+        const clause = conditions.clauses.find(item => item.kind === kind);
+        assert.equal(clause.scopeLabel, 'ranked');
+        assert.deepEqual(clause.sources.map(source => source.table + '.' + source.column), sources);
+    }
+    const rankingFilter = conditions.clauses.find(item => item.kind === 'WHERE' && item.scopeLabel === '主查询');
+    assert.deepEqual(rankingFilter.sources.map(source => source.column), ['client_id', 'market_value', 'position_id', 'security_code']);
+    assert(!JSON.stringify(conditions).includes('PRIVATE_DATE'));
+    const binding = {sourceSqlHash: result.sourceSqlHash, schemaHash: result.schemaHash, tables: getContext('holdings-t1').tables};
+    const summary = sqlConditionReferences(conditions, {...binding, summary: true});
+    assert.equal(summary.clauses.find(item => item.kind === 'WINDOW_ORDER').expression, undefined);
+    assert.equal(summary.clauses.find(item => item.kind === 'WINDOW_ORDER').sources.length, 2);
+});
+test('ranking requires explicit inline partition and order, and aggregate named windows are not guessed', () => {
+    for (const sql of [
+        'SELECT ROW_NUMBER() AS rn FROM positions',
+        'SELECT ROW_NUMBER() OVER (PARTITION BY client_id) AS rn FROM positions',
+        'SELECT ROW_NUMBER() OVER (ORDER BY position_id) AS rn FROM positions',
+        'SELECT ROW_NUMBER() OVER w AS rn FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id)',
+    ]) {
+        assert.equal(analyze(sql, ['rn']).status, 'UNAVAILABLE');
+    }
+    const aggregate = analyze(`
+      SELECT SUM(market_value) OVER w AS amount
+      FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id)`, ['amount']);
+    assert.equal(aggregate.conditionReferences.status, 'PARTIAL');
+    assert.deepEqual(aggregate.conditionReferences.clauses.map(item => [item.kind, item.status]), [['WINDOW', 'UNRESOLVED']]);
+});
 test('using joins, unused CTEs, nested subqueries and row-count-only conditions preserve their distinct evidence boundaries',()=>{
  const using=analyze('SELECT a.client_id FROM accounts a JOIN cash b USING (client_id)',['client_id']).conditionReferences;assert.equal(using.status,'COMPLETE');assert.deepEqual(using.clauses[0].sources,[{table:'accounts',column:'client_id'},{table:'cash',column:'client_id'}]);
  const cross=analyze('SELECT a.client_id FROM accounts a CROSS JOIN cash b',['client_id']).conditionReferences;assert.equal(cross.clauses[0].joinType,'CROSS');assert.equal(cross.clauses[0].status,'NO_COLUMN_REFERENCE');

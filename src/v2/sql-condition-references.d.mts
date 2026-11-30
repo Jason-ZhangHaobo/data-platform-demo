@@ -13,7 +13,7 @@ export type SqlConditionReferences = {
         id: string;
         scopeId: string;
         scopeLabel?: string;
-        kind: 'WHERE' | 'GROUP_BY' | 'HAVING' | 'JOIN_ON' | 'JOIN' | 'DISTINCT';
+        kind: 'WHERE' | 'GROUP_BY' | 'HAVING' | 'JOIN_ON' | 'JOIN' | 'DISTINCT' | 'WINDOW' | 'WINDOW_PARTITION' | 'WINDOW_ORDER';
         status: 'RESOLVED' | 'NO_COLUMN_REFERENCE' | 'UNRESOLVED';
         expression?: string;
         sources: {
@@ -36,6 +36,7 @@ export function sqlConditionReferences(value: unknown, binding?: {
     }[];
     summary?: boolean;
 }): SqlConditionReferences | undefined;
+export function isSqlConditionKind(value: unknown): boolean;
 export function unavailableSqlConditionReferences(binding: {
     sourceSqlHash: string;
     schemaHash: string;

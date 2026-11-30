@@ -89,9 +89,17 @@ test('CLI/MCP shared client uses one exact request and never forwards baseline S
 test('model boundary projects whitelist only, rejects wrong code, and strips arbitrary extras',async t=>{
   const x=setup(t),basis=x.read();let prompt,calls=0;
   const fetchImpl=async(_url,options)=>{calls++;prompt=JSON.parse(JSON.parse(options.body).messages.at(-1).content);return{ok:true,status:200,json:async()=>({choices:[{message:{content:JSON.stringify({sql:x.f.baseline.revision.sql,explanation:'synthetic'})}}],usage:{total_tokens:10}})};};
-  const input={message:'修正这份证券SQL',context:x.f.context,currentSql:x.args.currentSql,repairComparison:{...basis.summary,rawBaselineSql:'MUST_NOT_FORWARD',rows:['PRIVATE']}};
+  const conditionReferences={...basis.summary.conditionReferences};
+  const orderSource={table:'positions',column:'market_value'};
+  conditionReferences.changes=[...conditionReferences.changes,{kind:'ADDED',after:{
+    kind:'WINDOW_ORDER',status:'RESOLVED',sources:[orderSource],expression:'PRIVATE_ORDER_EXPRESSION',
+  }}];
+  conditionReferences.totalChanges++;
+  const input={message:'修正这份证券SQL',context:x.f.context,currentSql:x.args.currentSql,repairComparison:{...basis.summary,conditionReferences,rawBaselineSql:'MUST_NOT_FORWARD',rows:['PRIVATE']}};
   await generateSql(input,{DASHSCOPE_API_KEY:'synthetic-not-a-real-key'},fetchImpl);
   assert.equal(calls,1);assert.doesNotMatch(JSON.stringify(prompt.repairComparison),/PRIVATE|MUST_NOT_FORWARD|expression/);
+  assert.deepEqual(prompt.repairComparison.conditionReferences.changes.at(-1).after,
+    {kind:'WINDOW_ORDER',status:'RESOLVED',sources:[orderSource]});
   await assert.rejects(generateSql({...input,currentSql:'SELECT 1'},{DASHSCOPE_API_KEY:'synthetic-not-a-real-key'},fetchImpl));assert.equal(calls,1);
 });
 test('a further plain failed-run repair cannot discard assisted attribution by omitting the comparison',async t=>{

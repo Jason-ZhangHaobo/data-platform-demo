@@ -177,7 +177,7 @@ export async function generateSql(
         ? "修正必须依据真实错误和当前 SQL，结合repairFeedback中的已通过/失败场景，定位失败场景对应的记录粒度或关联路径。valueLineage只描述当前代码的静态值来源，不是标准答案；conditionReferences如存在只表示筛选/关联/分组/去重引用的字段，不证明条件正确或完整行集影响。NO_COLUMN_REFERENCE不代表不影响行数，UNRESOLVED不能视为来源完整。检查修正是否把去重结果重新关联到了未去重的明细；保留已通过场景的口径。修复后必须形成实际代码修改，不能原样返回已失败代码。explanation 简述实际修改及待执行的验证，不得声称已执行或已通过。"
         : "提交前逐项核对上述记录粒度与关联路径；explanation 仅说明生成的代码做了什么，真实执行结果由 Spark 返回。",
       supportedSql:
-        "SELECT/WITH、JOIN、DISTINCT、GROUP BY、AND/OR、SUM/COUNT/COALESCE/CAST等常用函数；本期未开放ROW_NUMBER等窗口函数，可用包含position_id的DISTINCT子查询去重。",
+        "SELECT/WITH、JOIN、DISTINCT、GROUP BY、AND/OR、SUM/COUNT/COALESCE/CAST等常用函数。可用包含position_id的DISTINCT子查询去重；如业务明确指定保留顺序，也可用ROW_NUMBER() OVER (PARTITION BY … ORDER BY …)。排序必须能唯一确定所保留的业务记录，不能任意覆盖冲突持仓。",
     },
   });
   const messages = [
