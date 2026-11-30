@@ -16,6 +16,7 @@ import { V2Client } from "../src/v2/client.mjs";
 import { verifyMysqlReleaseServices } from "./accept-mysql-release-services.mjs";
 import { fixtureWealthReportPlanners } from "./accept-agent-wealth-report.mjs";
 import { verifyMysqlCustomerReports } from "./accept-mysql-customer-report.mjs";
+import { verifyMysqlLifecycleRestart } from "./accept-mysql-lifecycle-restart.mjs";
 
 // An explicitly invoked test against a disposable loopback MySQL 8 instance.
 // The CI job provisions these two fixture users. The service only gets the reader.
@@ -83,7 +84,10 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
     V2_MYSQL_SOURCE_PASSWORD: readerPassword, V2_MYSQL_SOURCE_TABLE_ALLOWLIST: table,
     V2_MYSQL_SOURCE_SYNC_ENABLED: "true",
   }});
-  t.after(async () => {
+  let controllerStopped = false;
+  async function stop() {
+    if (controllerStopped) return;
+    controllerStopped = true;
     if (app.server.listening) {
       const closed = once(app.server, "close");
       app.server.close();
@@ -92,6 +96,9 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
     }
     app.dispose();
     app.store.close();
+  }
+  t.after(async () => {
+    await stop();
     await rm(root, { recursive: true, force: true });
   });
   const ready = once(app.server, "listening");
@@ -503,6 +510,10 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   t.diagnostic(JSON.stringify({mirrorMySQLVersion:probe.serverVersion,mirrorSeed:mirrorSeed.finalCount,
     mirrorUpdates:mirrored.updated,mirrorDeletes:[mirrored.deleted,cleared.deleted],mirrorFinal:cleared.finalCount,
     mirrorHistoricalCounts:[3,2],mirrorReplayReturnedOriginal:true,otherTargetUnaffected:true}));
+  const restarted = await verifyMysqlLifecycleRestart({ root, client:publisher, stop, publishRequest, expected:{
+    taskId:taskResult.id, releaseId, packageDigest:bundle.digest, batchIds, rows:expectedAssetRows,
+  }});
+  t.diagnostic(JSON.stringify(restarted));
   t.diagnostic(JSON.stringify({engine:"MySQL", version:probe.serverVersion, sourceTable:table, metadataFields:fields.length,
     fullRows:baseline.finalCount, inserted:change.inserted, updated:change.updated, unchanged:change.unchanged,
     finalRows:landed.length, totalMarketValue:"1900.00", watermark:change.watermark, originalRequestRecovered:true,
