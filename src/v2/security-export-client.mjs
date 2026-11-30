@@ -3,12 +3,21 @@ export const secureCsvByteLimit = 1024 * 1024;
 export const validSecurityPreviewId = value =>
   typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 
-export async function exportSecureQueryCsv(client, {actorId, assetId, previewAuditId}) {
+export function exportSecureQueryCsv(client, selection) {
+  return exportSecurityCsv(client, selection, false);
+}
+
+export function exportMemberSecurityCsv(client, selection) {
+  return exportSecurityCsv(client, selection, true);
+}
+
+async function exportSecurityCsv(client, {actorId, assetId, previewAuditId}, member) {
   if (typeof actorId !== 'string' || !/^[a-z0-9-]{3,80}$/.test(actorId) ||
       typeof assetId !== 'string' || !assetId || assetId.length > 160 || !validSecurityPreviewId(previewAuditId))
     throw Error('请先核对原身份、资产及安全查询预览');
-  const value = await client.request('/security/query/'+encodeURIComponent(assetId)+'/export', {
-    method:'POST', actorId, body:{previewAuditId},
+  const path=member ? '/security/member/export' : '/security/query/'+encodeURIComponent(assetId)+'/export';
+  const value = await client.request(path, {
+    method:'POST', ...(!member?{actorId}:{}), body:{previewAuditId},
   });
   const invalid = () => Error('CSV 回执与原资产、身份或预览不一致，请重新查询');
   if (value?.schema !== secureCsvSchema || value.actorId !== actorId || value.assetId !== assetId ||

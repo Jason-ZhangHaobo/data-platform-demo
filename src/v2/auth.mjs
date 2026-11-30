@@ -4,6 +4,7 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
+import { isMemberSecurityReadAction } from "./member-security.mjs";
 
 const fail = (status, message, code) =>
   Object.assign(new Error(message), { status, code });
@@ -557,6 +558,7 @@ function csrfCookie(token, secure) {
 }
 
 function permissionForPath(path) {
+  if (isMemberSecurityReadAction(path)) return "SESSION";
   if (path === "/api/v2/auth/logout") return "SESSION";
   if (path === "/api/v2/auth/password") return "SESSION";
   if (path.startsWith("/api/v2/auth/invitations")) return "ADMIN";

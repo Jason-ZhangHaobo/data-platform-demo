@@ -60,6 +60,10 @@ const PERSONAS = Object.freeze([
 ]);
 const ACTIONS = new Set(["ALLOW", "MASK_PARTIAL", "MASK_FULL", "HASH", "DENY"]);
 const ROW_SCOPES = new Set(["ALL", "ADVISOR_CLIENTS", "DENY"]);
+const memberFields = Object.freeze({
+  position_id:"MASK_FULL", client_id:"MASK_PARTIAL", security_code:"ALLOW",
+  asset_class:"ALLOW", market_value:"ALLOW", trade_date:"ALLOW",
+});
 
 export class SecurityManager {
   constructor({ store, assets, project, now = () => Date.now() }) {
@@ -218,11 +222,22 @@ export class SecurityManager {
     return { ...view.result, auditId: audit.id };
   }
 
-  exportCsv(actorId, assetId, previewAuditId) {
+  memberQuery(user, scope) {
+    const action="SECURE_QUERY", started=this.now();
+    const view=this.#secureView(user.id,scope.assetId,action,{user,scope});
+    const audit=this.#recordSecureRead(view,action,started);
+    return {...view.result,auditId:audit.id};
+  }
+
+  memberExport(user, scope, previewAuditId) {
+    return this.exportCsv(user.id,scope.assetId,previewAuditId,{user,scope});
+  }
+
+  exportCsv(actorId, assetId, previewAuditId, member) {
     if (!validSecurityPreviewId(previewAuditId))
       throw fail(422, "请提供本次安全查询的审计编号", "SECURITY_EXPORT_PREVIEW_REQUIRED");
     const started = this.now(), action = "SECURE_EXPORT";
-    const view = this.#secureView(actorId, assetId, action);
+    const view = this.#secureView(actorId, assetId, action, member);
     const { evaluation, result } = view;
     const preview = this.store.get("security_audit", previewAuditId, this.project);
     if (preview?.action !== "SECURE_QUERY" || preview.decision !== "ALLOW" ||
@@ -244,14 +259,27 @@ export class SecurityManager {
       rowCount:result.rowCount, byteCount, sha256, csv };
   }
 
-  #secureView(actorId, assetId, action) {
-    const actor = this.#actor(actorId);
+  #secureView(actorId, assetId, action, member) {
+    const actor = member
+      ? {id:member.user.id,displayName:member.user.displayName,role:member.user.role}
+      : this.#actor(actorId);
     const { asset, rows } = this.assets.executionRows(assetId);
-    const evaluation = this.#evaluateForAsset(actor, asset);
+    const evaluation = member ? {
+      actor,assetId,decision:"ALLOW",reason:"服务端已核对受邀会话与客户范围",
+      rowScope:"ASSIGNED_CUSTOMER",grantId:stableHash(member.scope),fieldActions:memberFields,
+    } : this.#evaluateForAsset(actor, asset);
     if (evaluation.decision !== "ALLOW")
       this.#rejectSecureRead(evaluation, action, 403, "当前虚构身份无权查询该资产",
         "SECURITY_ACCESS_DENIED", evaluation.reason);
-    const scoped = this.#scopeRows(actor, evaluation.rowScope, rows),
+    if (member) {
+      const source=asset.syncSource?.status==="VERIFIED" &&
+        this.store.get("ingestion_source",asset.syncSource.sourceId,this.project);
+      if (source?.sourceType!=="LOCAL_CSV" || source.classification!=="SYNTHETIC_ONLY" ||
+          !Object.keys(memberFields).every(field=>asset.fields.some(item=>item.name===field)))
+        this.#rejectSecureRead(evaluation,action,409,"资产尚未达到受邀查询的样例与字段要求","MEMBER_SECURITY_SCHEMA_UNAVAILABLE");
+    }
+    const scoped = member ? rows.filter(row=>row.client_id===member.scope.clientId)
+      : this.#scopeRows(actor, evaluation.rowScope, rows),
       allowedFields = asset.fields
         .map((field) => field.name)
         .filter(
@@ -273,7 +301,7 @@ export class SecurityManager {
     const result = {
       actor: evaluation.actor,
       assetId: asset.id,
-      assetEvidenceHash: asset.evidenceHash,
+      ...(!member ? {assetEvidenceHash:asset.evidenceHash} : {}),
       decision: "ALLOW",
       policyId: evaluation.policyId,
       policyVersionId: evaluation.policyVersionId,
@@ -283,8 +311,8 @@ export class SecurityManager {
       maskedFields,
       rowCount: output.length,
       rows: output,
-      authentication: "LOCAL_SYNTHETIC_HEADER",
-      publicEnforced: false,
+      authentication: member ? "INVITED_MEMBER_SESSION" : "LOCAL_SYNTHETIC_HEADER",
+      publicEnforced: Boolean(member),
     };
     const resultHash = stableHash(output);
     const viewHash = stableHash({actorId:actor.id,assetId:asset.id,policyId:evaluation.policyId,

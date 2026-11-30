@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { isMemberSecurityReadAction } from "./member-security.mjs";
 
 const internalHeader = "x-shuduo-process-hop";
 export const ingressDenialReasons = Object.freeze([
@@ -16,7 +17,7 @@ const deny = (ingressReason) => {
 // Event invocations require the FC control marker and exact private path.
 // Custom-domain HTTP may have no marker. It is admitted only to explicit
 // public routes; absence of a marker can never grant private-event access.
-export function createFcIngress({ publicHttpEnabled = false, publicReadOnly = false } = {}) {
+export function createFcIngress({ publicHttpEnabled = false, publicReadOnly = false, memberSecurityEnabled = false } = {}) {
   const token = randomBytes(32).toString("hex");
   const internalHeaders = Object.freeze({ [internalHeader]: token });
   const matches = value => typeof value === "string" &&
@@ -25,6 +26,7 @@ export function createFcIngress({ publicHttpEnabled = false, publicReadOnly = fa
   return Object.freeze({
     internalHeaders,
     status: Object.freeze({ mode: "FC_CONTROL_PATH", publicHttpEnabled: publicHttpEnabled === true,
+      ...(memberSecurityEnabled ? { memberSecurityEnabled: true } : {}),
       ...(publicReadOnly ? { publicReadOnly: true } : {}) }),
     assertRequest(req) {
       const target = req.url;
@@ -52,6 +54,7 @@ export function createFcIngress({ publicHttpEnabled = false, publicReadOnly = fa
         page = path === "/" || path === "/v2" || path.startsWith("/v2/");
       if (!((api && ["GET", "POST"].includes(req.method)) || (page && req.method === "GET"))) deny("ROUTE_METHOD");
       if (publicReadOnly && req.method !== "GET" &&
+          !(memberSecurityEnabled && isMemberSecurityReadAction(path)) &&
           !["/api/v2/auth/login", "/api/v2/auth/logout", "/api/v2/auth/password"].includes(path))
         throw Object.assign(new Error("当前业务入口只读，可登录、查看、修改本人密码和退出；任务执行与发布尚未开放"),
           { status: 403, code: "PUBLIC_READ_ONLY" });
