@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { exportSecureQueryCsv } from "../../src/v2/security-export-client.mjs";
+import { requestTextDownload } from "./EvidenceDownload";
 import {
   AlertTriangle,
   Bot,
   CheckCircle2,
   ChevronRight,
   Clock3,
+  Download,
   Eye,
   EyeOff,
   FileCheck2,
@@ -166,6 +169,12 @@ export function SecurityWorkbench({ api, canWrite }: { api: Api; canWrite: boole
   const [actorId, setActorId] = useState("user-wealth-advisor"),
     [assetId, setAssetId] = useState("landing:raw_positions"),
     [queryResult, setQueryResult] = useState<QueryResult>();
+  const currentResult = queryResult?.actor.id === actorId && queryResult.assetId === assetId ? queryResult : undefined;
+  const selection = useRef({actorId,assetId,auditId:currentResult?.auditId});
+  selection.current = {actorId,assetId,auditId:currentResult?.auditId};
+  const active = useRef(true);
+  const currentSelection = (actor: string, asset: string) =>
+    active.current && selection.current.actorId === actor && selection.current.assetId === asset;
   const [busy, setBusy] = useState(""),
     [notice, setNotice] = useState(""),
     [error, setError] = useState("");
@@ -207,7 +216,9 @@ export function SecurityWorkbench({ api, canWrite }: { api: Api; canWrite: boole
     if (!agentPlan && nextPlans[0]) setAgentPlan(nextPlans[0]);
   };
   useEffect(() => {
+    active.current = true;
     reload().catch((cause) => setError((cause as Error).message));
+    return () => { active.current = false; };
   }, []);
   useEffect(() => {
     setQueryResult(undefined);
@@ -250,16 +261,29 @@ export function SecurityWorkbench({ api, canWrite }: { api: Api; canWrite: boole
     action(
       "query",
       async () => {
-        setQueryResult(
-          await api<QueryResult>(
-            `/security/query/${encodeURIComponent(assetId)}`,
-            {},
-            { actorId },
-          ),
-        );
+        const result = await api<QueryResult>(`/security/query/${encodeURIComponent(assetId)}`, {}, { actorId });
+        if (currentSelection(actorId,assetId) && result.actor.id === actorId && result.assetId === assetId)
+          setQueryResult(result);
       },
       "策略已在实际资产行上执行，审计记录已保存",
     );
+  const exportPreview = () => {
+    if (!canWrite || busy || !currentResult?.columns.length) return;
+    return action("export",async () => {
+      try {
+        const attachment = await exportSecureQueryCsv({request:(path,options)=>api(path,options.body,{actorId:options.actorId})},
+          {actorId,assetId,previewAuditId:currentResult.auditId});
+        if (!currentSelection(actorId,assetId) || selection.current.auditId !== currentResult.auditId)
+          throw Error("查询预览已切换，请重新查询后导出。");
+        requestTextDownload(attachment.fileName,attachment.csv,"text/csv;charset=utf-8");
+      } catch (cause) {
+        const code = (cause as {code?: string})?.code;
+        if (currentSelection(actorId,assetId) && (code === "SECURITY_ACCESS_DENIED" || code === "SECURITY_EXPORT_PREVIEW_CHANGED"))
+          setQueryResult(undefined);
+        throw cause;
+      }
+    },"已向浏览器提交 CSV 下载，导出审计已保存。");
+  };
   const requestAccess = () =>
     action(
       "request",
@@ -371,10 +395,14 @@ export function SecurityWorkbench({ api, canWrite }: { api: Api; canWrite: boole
         <section className="security-simulator-v2">
           <header><div><span className="eyebrow">POLICY SIMULATOR · ACTUAL ROWS</span><h3>身份视角预览</h3></div><Fingerprint size={19} /></header>
           <div className="security-selector-v2"><label>虚构身份<select value={actorId} onChange={(event) => setActorId(event.target.value)}>{personas.map((persona) => <option key={persona.id} value={persona.id}>{persona.displayName} · {roleLabels[persona.role]}</option>)}</select></label><label>实际资产<select value={assetId} onChange={(event) => setAssetId(event.target.value)}>{executableAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.businessName} · {asset.rowCount ?? 0}行</option>)}</select></label><button className="button primary" onClick={preview} disabled={!canWrite || !!busy}>{busy === "query" ? <LoaderCircle className="spin" size={15} /> : <Eye size={15} />}执行安全查询</button></div>
-          {queryResult ? <>
-            <div className="security-query-proof-v2"><div><span>决策</span><strong>允许</strong></div><div><span>行范围</span><strong>{queryResult.rowScope}</strong></div><div><span>返回行</span><strong>{queryResult.rowCount}</strong></div><div><span>脱敏字段</span><strong>{queryResult.maskedFields.length}</strong></div><div><span>凭据</span><strong>{queryResult.policyVersionId ? "策略版本" : "临时授权"}</strong></div></div>
-            <div className="security-table-v2"><table><thead><tr>{queryResult.columns.map((column) => <th key={column}>{column}{queryResult.maskedFields.includes(column) && <EyeOff size={11} />}</th>)}</tr></thead><tbody>{queryResult.rows.map((row, index) => <tr key={index}>{queryResult.columns.map((column) => <td key={column}>{String(row[column] ?? "NULL")}</td>)}</tr>)}</tbody></table></div>
-            <small className="security-audit-line-v2">审计 {queryResult.auditId.slice(0, 8)} · publicEnforced=false · 不保存业务行</small>
+          {currentResult ? <>
+            <div className="security-query-proof-v2"><div><span>决策</span><strong>允许</strong></div><div><span>行范围</span><strong>{currentResult.rowScope}</strong></div><div><span>返回行</span><strong>{currentResult.rowCount}</strong></div><div><span>脱敏字段</span><strong>{currentResult.maskedFields.length}</strong></div><div><span>凭据</span><strong>{currentResult.policyVersionId ? "策略版本" : "临时授权"}</strong></div></div>
+            <div className="security-table-v2"><table><thead><tr>{currentResult.columns.map((column) => <th key={column}>{column}{currentResult.maskedFields.includes(column) && <EyeOff size={11} />}</th>)}</tr></thead><tbody>{currentResult.rows.map((row, index) => <tr key={index}>{currentResult.columns.map((column) => <td key={column}>{String(row[column] ?? "NULL")}</td>)}</tr>)}</tbody></table></div>
+            <footer className="security-audit-line-v2">
+              <small>查询审计 {currentResult.auditId.slice(0, 8)}</small>
+              <button className="button" disabled={!canWrite || !!busy || !currentResult.columns.length}
+                onClick={() => void exportPreview()}>{busy === "export" ? <LoaderCircle className="spin" size={14} /> : <Download size={14} />}导出可见 CSV</button>
+            </footer>
           </> : <div className="security-empty-v2"><Eye size={23} /><strong>选择身份后执行</strong><p>无策略时会拒绝并留审计；不会默认回退为明文访问。</p></div>}
         </section>
       </div>
@@ -383,7 +411,7 @@ export function SecurityWorkbench({ api, canWrite }: { api: Api; canWrite: boole
 
       <div className="security-lower-v2">
         <section className="security-requests-v2"><header><div><Users size={17} /><h3>权限申请</h3></div><span>{requests.length}</span></header><div className="security-request-create-v2"><label>申请身份<select value={actorId} onChange={(event) => setActorId(event.target.value)}>{personas.filter((persona) => persona.role !== "DATA_OWNER").map((persona) => <option key={persona.id} value={persona.id}>{persona.displayName}</option>)}</select></label><label>范围<select value={requestScope} onChange={(event) => setRequestScope(event.target.value)}><option>READ_MASKED</option><option>READ_FULL</option></select></label><label className="wide">理由<input value={requestReason} onChange={(event) => setRequestReason(event.target.value)} /></label><button className="button" onClick={requestAccess} disabled={!canWrite || !!busy}><KeyRound size={13} />提交申请</button></div>{requests.map((request) => <article key={request.id}><span className={`status-pill ${request.status.toLowerCase()}`}>{labels[request.status] ?? request.status}</span><div><strong>{request.requesterId} · {request.scope}</strong><p>{request.reason}</p><code>{request.assetId}</code></div>{request.status === "PENDING" && <div><button className="button" onClick={() => review(request.id, "REJECT")} disabled={!canWrite || !!busy}>拒绝</button><button className="button primary" onClick={() => review(request.id, "APPROVE")} disabled={!canWrite || !!busy}><UserCheck size={13} />批准24h</button></div>}</article>)}</section>
-        <section className="security-audits-v2"><header><div><FileCheck2 size={17} /><h3>安全审计</h3></div><span>{overview?.recentAudits.length ?? 0}</span></header>{overview?.recentAudits.slice(0, 8).map((audit) => <article key={audit.id}><span className={`status-pill ${audit.decision.toLowerCase()}`}>{labels[audit.decision] ?? audit.decision}</span><div><strong>{audit.action} · {audit.actorId}</strong><p>{audit.assetId ?? "—"} · {audit.rowCount ?? 0}行 · 脱敏{audit.maskedFields?.length ?? 0}字段</p></div><code>{audit.id.slice(0, 8)}</code></article>)}</section>
+        <section className="security-audits-v2"><header><div><FileCheck2 size={17} /><h3>安全审计</h3></div><span>{overview?.recentAudits.length ?? 0}</span></header>{overview?.recentAudits.slice(0, 8).map((audit) => <article key={audit.id}><span className={`status-pill ${audit.decision.toLowerCase()}`}>{labels[audit.decision] ?? audit.decision}</span><div><strong>{audit.action === "SECURE_EXPORT" ? "导出" : audit.action === "SECURE_QUERY" ? "查询" : audit.action} · {audit.actorId}</strong><p>{audit.assetId ?? "—"} · {audit.rowCount ?? 0}行 · 脱敏{audit.maskedFields?.length ?? 0}字段</p></div><code>{audit.id.slice(0, 8)}</code></article>)}</section>
       </div>
 
       <details className="security-create-policy-v2"><summary><ShieldCheck size={14} />手动创建最小权限策略</summary><div><label>名称<input value={policyName} onChange={(event) => setPolicyName(event.target.value)} /></label><label>代码<input value={policyCode} onChange={(event) => setPolicyCode(event.target.value)} /></label><label>角色<select value={policyRole} onChange={(event) => { setPolicyRole(event.target.value); setRowScope(event.target.value === "WEALTH_ADVISOR" ? "ADVISOR_CLIENTS" : "ALL"); }}>{personas.map((persona) => <option key={persona.role} value={persona.role}>{roleLabels[persona.role]}</option>)}</select></label><label>行范围<select value={rowScope} onChange={(event) => setRowScope(event.target.value)}><option>ADVISOR_CLIENTS</option><option>ALL</option><option>DENY</option></select></label><label className="wide">说明<input value={policyDescription} onChange={(event) => setPolicyDescription(event.target.value)} /></label><button className="button" onClick={createPolicy} disabled={!canWrite || !!busy}><LockKeyhole size={13} />创建策略V1</button></div><small>默认：position_id全遮盖、client_id部分脱敏、其余已登记字段允许；未声明字段拒绝。</small></details>

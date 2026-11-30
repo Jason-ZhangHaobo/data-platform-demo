@@ -6350,10 +6350,14 @@ kbd {
   color: #9a7139;
 }
 .security-audit-line-v2 {
-  display: block;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-top: 8px;
   color: #778477;
-  font-size: 8px;
+  font-size: 12px;
 }
 .security-empty-v2 {
   display: grid;

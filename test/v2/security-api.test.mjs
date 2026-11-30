@@ -1,12 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MetadataStore } from "../../src/v2/store.mjs";
 import { LandingStore, identityPositionMapping } from "../../src/v2/ingestion.mjs";
 import { StreamStateStore } from "../../src/v2/realtime.mjs";
 import { createV2Server } from "../../src/v2/server.mjs";
+import { V2Client } from "../../src/v2/client.mjs";
+import { runV2Cli } from "../../bin/shuduo.mjs";
+import { handleV2Mcp } from "../../bin/shuduo-mcp.mjs";
 
 const csv =
   "position_id,client_id,security_code,asset_class,industry,market_value,trade_date\n" +
@@ -25,7 +29,7 @@ async function request(base, path, body, key = "security-api", actorId) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  return { status: response.status, body: await response.json() };
+  return { status: response.status, body: await response.json(), headers:response.headers };
 }
 async function waitForPlan(base, id) {
   for (let index = 0; index < 100; index++) {
@@ -46,6 +50,7 @@ test("V2 security API enforces masking, denial, approved grant and Agent no-exec
   mkdirSync(fixtureRoot, { recursive: true });
   mkdirSync(streamRoot, { recursive: true });
   writeFileSync(join(fixtureRoot, "positions.csv"), csv);
+  let clock=Date.now();
   const app = createV2Server({
     store,
     landingStore,
@@ -53,6 +58,7 @@ test("V2 security API enforces masking, denial, approved grant and Agent no-exec
     fixtureRoot,
     streamFixtureRoot: streamRoot,
     env: { V2_LOCAL_DEVELOPMENT: "true" },
+    now:()=>clock,
     securityPlanner: async ({ assets }) => ({
       plan: {
         kind: "SECURITY_POLICY",
@@ -184,6 +190,60 @@ test("V2 security API enforces masking, denial, approved grant and Agent no-exec
     assert.equal(granted.body.rowCount, 3);
     assert.equal(granted.body.grantId, approved.body.grant.id);
     assert.equal(granted.body.publicEnforced, false);
+    const assetId = "landing:secure_positions", actorId = "user-wealth-advisor";
+    const previewAuditId = advisor.body.auditId;
+    const exportPath = "/security/query/"+encodeURIComponent(assetId)+"/export";
+    const download = (id, actor=actorId) => request(base,exportPath,{previewAuditId:id},"security-export",actor);
+    const exported = await download(previewAuditId);
+    assert.equal(exported.status,200);
+    assert.equal(exported.headers.get("cache-control"),"no-store");
+    assert.equal(exported.body.rowCount,2);
+    assert.equal(exported.body.byteCount,Buffer.byteLength(exported.body.csv));
+    assert.equal(exported.body.sha256,createHash("sha256").update(exported.body.csv).digest("hex"));
+    assert.match(exported.body.csv,/position_id,client_id,security_code,asset_class,market_value,trade_date\n/);
+    assert.match(exported.body.csv,/\*{6},CLI\*{3}001,SEC-DEMO-001,股票,1000\.00,2026-09-10/);
+    assert.doesNotMatch(exported.body.csv,/industry|金融|POS-001|CLIENT-001|SEC-DEMO-003|9000/);
+    for (const boundary of [
+      {"Authorization":"Bearer fictional-service-client"},
+      {"X-Project-Id":"another-fixture-project"},
+    ]) {
+      const forbidden = await fetch(base+exportPath,{method:"POST",headers:{
+        "Content-Type":"application/json","X-Shuduo-Client":"workbench","X-Actor-Id":actorId,...boundary,
+      },body:JSON.stringify({previewAuditId})});
+      assert.equal(forbidden.status,403);
+      assert(!Object.hasOwn(await forbidden.json(),"csv"));
+    }
+    const client = new V2Client({baseUrl:base,client:"cli"});
+    const output = [], errors = [], outFile = join(root,"advisor-scope.csv");
+    const cliArgs = ["security","export","--asset-id",assetId,"--actor-id",actorId,"--preview-audit-id",previewAuditId,"--out-file",outFile];
+    const runCli = () => runV2Cli(cliArgs,{},{client,output:s=>output.push(s),error:s=>errors.push(s)});
+    assert.equal(await runCli(),0,errors.join(" "));
+    assert.equal(readFileSync(outFile,"utf8"),exported.body.csv);
+    assert.equal(statSync(outFile).mode & 0o777,0o600);
+    assert(!Object.hasOwn(JSON.parse(output[0]),"csv"));
+    assert.equal(await runCli(),1);
+    const response=JSON.parse(await handleV2Mcp({jsonrpc:"2.0",id:1,method:"tools/call",
+      params:{name:"security_export_csv",arguments:{actorId,assetId,previewAuditId}}},{client}));
+    assert.equal(response.result.structuredContent.sha256,exported.body.sha256);
+    assert.equal(response.result.structuredContent.csv,exported.body.csv);
+    const foreign = await download(granted.body.auditId);
+    assert.equal(foreign.status,409);
+    assert.equal(foreign.body.code,"SECURITY_EXPORT_PREVIEW_CHANGED");
+    assert(!Object.hasOwn(foreign.body,"csv"));
+    assert.equal((await download(granted.body.auditId,"user-auditor")).status,200);
+    clock+=25*60*60*1000;
+    const expired = await download(granted.body.auditId,"user-auditor");
+    assert.equal(expired.status,403);
+    assert(!Object.hasOwn(expired.body,"csv"));
+    const updated = await request(base,"/security/policies/"+policy.body.id+"/versions",
+      {description:"新版本隐藏证券代码",fieldActions:{position_id:"MASK_FULL",client_id:"MASK_PARTIAL"}},
+      "security-policy-v2");
+    assert.equal(updated.status,201);
+    assert.equal((await download(previewAuditId)).body.code,"SECURITY_EXPORT_PREVIEW_CHANGED");
+    const exportAudits=store.list("security_audit","project-securities-lab").filter(audit=>audit.action==="SECURE_EXPORT");
+    assert(exportAudits.every(audit=>audit.containsRowData===false&&!Object.hasOwn(audit,"csv")&&!Object.hasOwn(audit,"rows")));
+    assert.doesNotMatch(JSON.stringify(exportAudits),/CLIENT-001|SEC-DEMO-001|1000\.00/);
+    assert.equal(exportAudits.find(audit=>audit.id===exported.body.auditId).previewAuditId,previewAuditId);
 
     const started = await request(
         base,

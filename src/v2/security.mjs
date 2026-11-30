@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { getContext } from "./context.mjs";
+import { encodeSpreadsheetSafeCsv } from "./report-csv.mjs";
+import { secureCsvByteLimit, secureCsvSchema, validSecurityPreviewId } from "./security-export-client.mjs";
 
 const fail = (status, message, code, extra = {}) =>
   Object.assign(new Error(message), { status, code, ...extra });
@@ -166,9 +168,12 @@ export class SecurityManager {
   }
 
   evaluate(actorId, assetId) {
-    const actor = this.#actor(actorId),
-      { asset } = this.assets.executionRows(assetId),
-      policy = this.listPolicies().find(
+    const actor = this.#actor(actorId);
+    return this.#evaluateForAsset(actor, this.assets.executionRows(assetId).asset);
+  }
+
+  #evaluateForAsset(actor, asset) {
+    const policy = this.listPolicies().find(
         (item) =>
           item.assetId === asset.id &&
           item.status === "ACTIVE" &&
@@ -207,23 +212,46 @@ export class SecurityManager {
   }
 
   query(actorId, assetId) {
-    const evaluation = this.evaluate(actorId, assetId),
-      started = this.now();
-    if (evaluation.decision !== "ALLOW") {
-      const audit = this.#audit({
-        actorId: evaluation.actor.id,
-        action: "SECURE_QUERY",
-        assetId: evaluation.assetId,
-        decision: "DENY",
-        reason: evaluation.reason,
-        rowCount: 0,
-      });
-      throw fail(403, "当前虚构身份无权查询该资产", "SECURITY_ACCESS_DENIED", {
-        auditId: audit.id,
-      });
-    }
-    const { asset, rows } = this.assets.executionRows(assetId),
-      scoped = this.#scopeRows(evaluation.actor, evaluation.rowScope, rows),
+    const started = this.now(), action = "SECURE_QUERY";
+    const view = this.#secureView(actorId, assetId, action);
+    const audit = this.#recordSecureRead(view, action, started);
+    return { ...view.result, auditId: audit.id };
+  }
+
+  exportCsv(actorId, assetId, previewAuditId) {
+    if (!validSecurityPreviewId(previewAuditId))
+      throw fail(422, "请提供本次安全查询的审计编号", "SECURITY_EXPORT_PREVIEW_REQUIRED");
+    const started = this.now(), action = "SECURE_EXPORT";
+    const view = this.#secureView(actorId, assetId, action);
+    const { evaluation, result } = view;
+    const preview = this.store.get("security_audit", previewAuditId, this.project);
+    if (preview?.action !== "SECURE_QUERY" || preview.decision !== "ALLOW" ||
+        preview.actorId !== evaluation.actor.id || preview.assetId !== result.assetId ||
+        preview.viewHash !== view.viewHash)
+      this.#rejectSecureRead(evaluation, action, 409, "预览、策略版本或可见结果已变化，请重新查询",
+        "SECURITY_EXPORT_PREVIEW_CHANGED");
+    if (!result.columns.length)
+      this.#rejectSecureRead(evaluation, action, 403, "当前策略没有可导出的字段", "SECURITY_EXPORT_EMPTY_COLUMNS");
+    const csv = encodeSpreadsheetSafeCsv([result.columns, ...result.rows.map(row =>
+      result.columns.map(column => row[column]))]);
+    const byteCount = Buffer.byteLength(csv);
+    if (byteCount > secureCsvByteLimit)
+      this.#rejectSecureRead(evaluation, action, 413, "导出超出本机文件大小上限", "SECURITY_EXPORT_LIMIT");
+    const sha256 = hash(csv);
+    const audit = this.#recordSecureRead(view, action, started, { previewAuditId, exportSha256: sha256, exportBytes: byteCount });
+    return { schema:secureCsvSchema, actorId:evaluation.actor.id, assetId:result.assetId,
+      previewAuditId, auditId:audit.id, fileName:`secure-query-${audit.id.slice(0,8)}.csv`,
+      rowCount:result.rowCount, byteCount, sha256, csv };
+  }
+
+  #secureView(actorId, assetId, action) {
+    const actor = this.#actor(actorId);
+    const { asset, rows } = this.assets.executionRows(assetId);
+    const evaluation = this.#evaluateForAsset(actor, asset);
+    if (evaluation.decision !== "ALLOW")
+      this.#rejectSecureRead(evaluation, action, 403, "当前虚构身份无权查询该资产",
+        "SECURITY_ACCESS_DENIED", evaluation.reason);
+    const scoped = this.#scopeRows(actor, evaluation.rowScope, rows),
       allowedFields = asset.fields
         .map((field) => field.name)
         .filter(
@@ -241,22 +269,8 @@ export class SecurityManager {
             mask(row[field], evaluation.fieldActions[field] ?? "DENY"),
           ]),
         ),
-      ),
-      audit = this.#audit({
-        actorId: evaluation.actor.id,
-        action: "SECURE_QUERY",
-        assetId: asset.id,
-        decision: "ALLOW",
-        reason: evaluation.reason,
-        policyId: evaluation.policyId,
-        policyVersionId: evaluation.policyVersionId,
-        grantId: evaluation.grantId,
-        rowCount: output.length,
-        maskedFields,
-        durationMs: this.now() - started,
-        resultHash: stableHash(output),
-      });
-    return {
+      );
+    const result = {
       actor: evaluation.actor,
       assetId: asset.id,
       assetEvidenceHash: asset.evidenceHash,
@@ -269,10 +283,27 @@ export class SecurityManager {
       maskedFields,
       rowCount: output.length,
       rows: output,
-      auditId: audit.id,
       authentication: "LOCAL_SYNTHETIC_HEADER",
       publicEnforced: false,
     };
+    const resultHash = stableHash(output);
+    const viewHash = stableHash({actorId:actor.id,assetId:asset.id,policyId:evaluation.policyId,
+      policyVersionId:evaluation.policyVersionId,grantId:evaluation.grantId,rowScope:evaluation.rowScope,
+      columns:allowedFields,maskedFields,resultHash});
+    return {evaluation,result,resultHash,viewHash};
+  }
+
+  #rejectSecureRead(evaluation, action, status, message, code, reason = message) {
+    const audit = this.#audit({actorId:evaluation.actor.id,action,assetId:evaluation.assetId,
+      decision:"DENY",reason,rowCount:0});
+    throw fail(status,message,code,{auditId:audit.id});
+  }
+
+  #recordSecureRead({evaluation,result,resultHash,viewHash}, action, started, extra = {}) {
+    return this.#audit({actorId:evaluation.actor.id,action,assetId:result.assetId,decision:"ALLOW",
+      reason:evaluation.reason,policyId:evaluation.policyId,policyVersionId:evaluation.policyVersionId,
+      grantId:evaluation.grantId,rowCount:result.rowCount,maskedFields:result.maskedFields,
+      durationMs:this.now()-started,resultHash,viewHash,...extra});
   }
 
   createRequest(actorId, input) {

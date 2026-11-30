@@ -5,6 +5,7 @@ import {readPackageInputCheck} from '../src/v2/package-input-check-client.mjs';
 import {readNativeSyncReview} from '../src/v2/native-sync-review-client.mjs';
 import {readInputEvidence} from '../src/v2/input-evidence-client.mjs';
 import {csvChangeConfig,csvChangeRequestId} from '../src/v2/csv-changelog-client.mjs';
+import {exportSecureQueryCsv} from '../src/v2/security-export-client.mjs';
 import {qualityRunBody,qualityArchiveInputsPath,qualityRunRequestPath} from '../src/v2/quality-input-client.mjs';
 import {readFrozenSchedule} from '../src/v2/frozen-schedule-client.mjs';
 import {readTradingCalendars,readTradingCalendarVersion,readTradingDay} from '../src/v2/trading-calendar-client.mjs';
@@ -351,6 +352,7 @@ const tools = [
   { name: "security_policy_create", description: "创建绑定实际合成资产的最小权限策略，不自动查询。", inputSchema: { type: "object", properties: { name: { type: "string" }, code: { type: "string" }, assetId: { type: "string" }, roles: { type: "array", items: { type: "string" } }, rowScope: { type: "string", enum: ["ALL", "ADVISOR_CLIENTS", "DENY"] }, defaultAction: { type: "string", enum: ["ALLOW", "MASK_PARTIAL", "MASK_FULL", "HASH", "DENY"] }, fieldActions: { type: "object", additionalProperties: { type: "string" } }, description: { type: "string" } }, required: ["name", "code", "assetId", "roles", "rowScope", "fieldActions", "description"] } },
   { name: "security_policy_version", description: "创建安全策略新版本并保留旧版本。", inputSchema: { type: "object", properties: { policyId: { type: "string" }, roles: { type: "array", items: { type: "string" } }, rowScope: { type: "string" }, defaultAction: { type: "string" }, fieldActions: { type: "object" }, description: { type: "string" } }, required: ["policyId", "description"] } },
   { name: "security_query", description: "以指定本机合成身份实际执行行过滤和列脱敏，并写审计。", inputSchema: { type: "object", properties: { assetId: { type: "string" }, actorId: { type: "string" } }, required: ["assetId", "actorId"] } },
+  { name: "security_export_csv", description: "按本机原安全查询预览重新核对身份、策略和可见结果后导出有界合成数据 CSV，并写独立审计。", inputSchema: {type:"object",additionalProperties:false,properties:{assetId:{type:"string"},actorId:{type:"string"},previewAuditId:{type:"string",format:"uuid"}},required:["assetId","actorId","previewAuditId"]} },
   { name: "security_request_list", description: "列出权限申请及审批状态。", inputSchema: { type: "object", properties: {} } },
   { name: "security_request_create", description: "以本机合成身份申请临时READ_MASKED或READ_FULL访问。", inputSchema: { type: "object", properties: { actorId: { type: "string" }, assetId: { type: "string" }, scope: { type: "string", enum: ["READ_MASKED", "READ_FULL"] }, reason: { type: "string" } }, required: ["actorId", "assetId", "scope", "reason"] } },
   { name: "security_request_review", description: "由user-data-owner审批权限申请并创建有期限授权。", inputSchema: { type: "object", properties: { actorId: { type: "string" }, requestId: { type: "string" }, decision: { type: "string", enum: ["APPROVE", "REJECT"] }, durationHours: { type: "integer", minimum: 1, maximum: 168 }, reviewNote: { type: "string" } }, required: ["actorId", "requestId", "decision", "reviewNote"] } },
@@ -1038,6 +1040,7 @@ async function callTool(name, args = {}, client=defaultClient) {
       body: {},
       actorId: args.actorId,
     });
+  if (name === "security_export_csv") return exportSecureQueryCsv(client,args);
   if (name === "security_request_list") return client.request("/security/requests");
   if (name === "security_request_create") {
     const { actorId, ...body } = args;
