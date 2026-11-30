@@ -1227,9 +1227,11 @@ LIMIT :limit OFFSET :offset`}</pre>
               {(customerAccessAvailable||currentDraft)&&canWrite&&<section className="service-definition" aria-label="应用数据范围">
                 <header><h4>应用数据范围</h4>{customerAccess&&<span>授权线上 V{grantVersion?.versionNumber}</span>}</header>
                 <div className="service-customer-access">
-                {currentDraft&&!customerAccess ? <div className="service-feedback error" role="alert">已发布版本或来源已变化。请核对新版本后重选授权范围。
+                {currentDraft&&!customerAccess ? <div className="service-feedback error" role="alert"><div>
+                  <p>接口版本或来源已变化，请核对后再签发。</p>
                   {customerAccessAvailable&&grantVersion&&<button type="button" className="button" disabled={!!busy}
-                    onClick={()=>setCustomerDraft({...currentDraft,versionId:grantVersion.id})}>审阅 V{grantVersion.versionNumber} 的授权范围</button>}
+                    onClick={()=>setCustomerDraft({...currentDraft,versionId:grantVersion.id})}>审阅 V{grantVersion.versionNumber}</button>}
+                </div>
                 </div> : <div className="service-form-grid">
                   <label>客户范围<select value={customerAccess?'single':'service'} disabled={!!busy} onChange={event=>{
                   setCustomerDraft(event.currentTarget.value==='single'&&grantVersion
