@@ -47,7 +47,7 @@ function rowEvent(value, config, snapshot) {
   const {op,source,before,after}=value;
   if (source?.connector!=='mysql' || source.name!==config.connectorName || source.db!==config.database || source.table!==config.table)
     throw fail('MYSQL_CDC_SOURCE_MISMATCH','日志记录与已登记连接器或库表不同');
-  if (snapshot ? op!=='r' || !['true','last'].includes(String(source.snapshot)) :
+  if (snapshot ? op!=='r' || !['first','true','last'].includes(String(source.snapshot)) :
       !['c','u','d'].includes(op) || String(source.snapshot)!=='false')
     throw fail('MYSQL_CDC_PHASE_MISMATCH','快照与日志操作须在各自批次处理');
   if ((op==='d' ? after!==null : op==='u' ? before?.position_id!==after?.position_id : before!==null))
@@ -55,7 +55,7 @@ function rowEvent(value, config, snapshot) {
   const values=rowValues(op==='d'?before:after);
   if(op==='u') rowValues(before);
   const position=acceptedPosition(source,config);
-  return {position,anchor:source.file+':'+source.pos,op:op==='d'?'DELETE':'UPSERT',values,last:String(source.snapshot)==='last'};
+  return {position,anchor:source.file+':'+source.pos,op:op==='d'?'DELETE':'UPSERT',values,snapshot:String(source.snapshot)};
 }
 
 export function prepareMysqlCdcCsv(text, config, kind) {
@@ -98,15 +98,16 @@ export function prepareMysqlCdcCsv(text, config, kind) {
         throw fail('MYSQL_CDC_POSITION_INVALID','日志批次须提交有序且互异的事件位置');
       transaction.seen++;
     }else{
-      if(events.at(-1)?.last || keys.has(event.values[0]) ||
-          (events.length && events[0].anchor!==event.anchor))
+      if(events.at(-1)?.snapshot==='last' || keys.has(event.values[0]) ||
+          (events.length && (event.snapshot==='first' || events[0].anchor!==event.anchor)))
         throw fail('MYSQL_CDC_SNAPSHOT_INVALID','初始快照记录重复、位置不一致或已经结束');
       keys.add(event.values[0]);
     }
     events.push(event);
     if(events.length>1000) throw fail('MYSQL_CDC_JOURNAL_INVALID','业务变更记录数超过本机上限');
   }
-  if(transaction || !events.length || (kind==='SNAPSHOT' && !events.at(-1).last))
+  if(transaction || !events.length || (kind==='SNAPSHOT' && (events.at(-1).snapshot!=='last' ||
+      (events.length>1 && events[0].snapshot!=='first'))))
     throw fail('MYSQL_CDC_JOURNAL_INCOMPLETE','初始快照或末尾事务未完整结束，未生成可落地文件');
   const csv=encodeReportCsv([[...fields,'op','seq'],...events.map(event=>[
     ...event.values,event.op,kind==='SNAPSHOT'?'0':event.position,

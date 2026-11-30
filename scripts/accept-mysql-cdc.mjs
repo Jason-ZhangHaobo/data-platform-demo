@@ -96,14 +96,20 @@ test('real Debezium transactions apply to a recoverable holdings target with ori
       const layout=readFileSync(join(root,input),'utf8').trimEnd().split('\n').map(line=>{
         const value=JSON.parse(line);
         return {op:value.op,boundary:value.status,snapshot:value.source?.snapshot,keys:Object.keys(value.after??value.before??{}),
+          position:value.source?.pos, row:value.source?.row,
           dateType:typeof (value.after??value.before)?.trade_date,order:value.transaction?.total_order,events:value.event_count};
       });
       assert.fail(errors.join(' ')+' '+JSON.stringify(layout));
     }
     return JSON.parse(messages[0]);
   };
-  const seed=await prepare('SNAPSHOT','seed.jsonl','cdc_seed.csv');
-  const changes=await prepare('CHANGES','changes.jsonl','cdc_delta.csv');
+  const prepared=await Promise.allSettled([
+    prepare('SNAPSHOT','seed.jsonl','cdc_seed.csv'),
+    prepare('CHANGES','changes.jsonl','cdc_delta.csv'),
+  ]);
+  const errors=prepared.filter(result=>result.status==='rejected').map(result=>result.reason.message);
+  assert.equal(errors.length,0,errors.join('\n'));
+  const [seed,changes]=prepared.map(result=>result.value);
   assert.equal(seed.rowEvents,2);
   assert.deepEqual([changes.transactions,changes.rowEvents,changes.deleteEvents],[2,4,1]);
 

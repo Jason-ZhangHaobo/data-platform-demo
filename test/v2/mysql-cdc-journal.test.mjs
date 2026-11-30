@@ -15,7 +15,7 @@ const holdings=position_id=>({position_id,client_id:'CLIENT-002',security_code:'
 const source=(pos,snapshot='false',row=0)=>({connector:'mysql',name:config.connectorName,db:config.database,
   table:config.table,file:'mysql-bin.000014',pos,row,snapshot});
 const jsonl=records=>records.map(value=>JSON.stringify(value)).join('\n')+'\n';
-const s1={op:'r',before:null,after:holdings('POS-1'),source:source(100,'true')};
+const s1={op:'r',before:null,after:holdings('POS-1'),source:source(100,'first')};
 const s2={...s1,after:holdings('POS-2'),source:source(100,'last',1)};
 const tx=id=>({status:'BEGIN',id});
 const end=(id,event_count)=>({status:'END',id,event_count});
@@ -48,6 +48,8 @@ test('missing commits, partial rows, out-of-scope sources and reordered position
     [[tx('tx-1'),edit,{...deletion,source:source(125)},end('tx-1',2)],'MYSQL_CDC_POSITION_INVALID'],
   ])assert.throws(()=>prepareMysqlCdcCsv(jsonl(records),config,'CHANGES'),{code});
   assert.throws(()=>prepareMysqlCdcCsv(jsonl([s1]),config,'SNAPSHOT'),{code:'MYSQL_CDC_JOURNAL_INCOMPLETE'});
+  assert.throws(()=>prepareMysqlCdcCsv(jsonl([{...s1,source:source(100,'true')},s2]),config,'SNAPSHOT'),
+    {code:'MYSQL_CDC_JOURNAL_INCOMPLETE'});
   assert.throws(()=>prepareMysqlCdcCsv(jsonl([s1,{...s2,source:source(210,'last')}]),config,'SNAPSHOT'),{code:'MYSQL_CDC_SNAPSHOT_INVALID'});
 });
 
