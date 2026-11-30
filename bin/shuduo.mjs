@@ -44,6 +44,7 @@ import {readCloudV3Run} from "../scripts/cloud-v3-run.mjs";
 import {cloudWindowCheckpointBinding} from "../scripts/first-cloud-v3-window.mjs";
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
+import {isServiceGrantRequestId,serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 import {agentConsumptionPath,agentConsumptionReceiptPath,readAgentConsumption} from '../src/v2/agent-consumption-request.mjs';
 import {createContextDerivedTask,readChatScopeChanges,submitChatScopeChange} from "../src/v2/agent-derivation-client.mjs";
@@ -243,6 +244,8 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo services invoke --type dapi|xapi --slug path [--client-id CLIENT-001 | --portfolio-id ID --trade-date YYYY-MM-DD --asset-class 类别] [--page N --page-size N]
   shuduo apps list
   shuduo apps create --name 名称 --service-ids ID,ID [--ttl-seconds 300] [--customer-id CLIENT-001 --mask-fields client_id,available_cash]
+      [--expected-versions SERVICE_ID=VERSION_ID,SERVICE_ID=VERSION_ID --request-id UUID]
+  shuduo apps request --request-id UUID
   shuduo apps revoke --id ID
   shuduo sources list
   shuduo sources create --name 名称 --file positions_baseline.csv
@@ -1292,9 +1295,21 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       );
     } else if (resource === "apps" && action === "list")
       result = await client.request("/data-services/applications");
+    else if (resource === "apps" && action === "request")
+      result = await client.request(serviceGrantRequestPath(required(parsed.options,"request_id")));
     else if (resource === "apps" && action === "create") {
       const customer = parsed.options.customer_id, masks = parsed.options.mask_fields;
       if (masks !== undefined && customer === undefined) throw new Error("--mask-fields 需要 --customer-id");
+      const serviceIds=list(required(parsed.options,"service_ids"),"--service-ids"), requestId=parsed.options.request_id;
+      let expectedVersionGrants;
+      if(parsed.options.expected_versions!==undefined) {
+        serviceGrantRequestPath(requestId);
+        const entries=list(required(parsed.options,"expected_versions"),"--expected-versions").map(pair=>pair.split("="));
+        if(entries.some(pair=>pair.length!==2||!pair.every(isServiceGrantRequestId))||new Set(entries.map(pair=>pair[0])).size!==entries.length||
+          entries.length!==serviceIds.length||serviceIds.some(id=>!entries.some(pair=>pair[0]===id)))
+          throw Error("--expected-versions 必须为每个授权服务指定一个确切的版本 UUID");
+        expectedVersionGrants=Object.fromEntries(entries);
+      }
       let ttlSeconds;
       if (parsed.options.ttl_seconds!==undefined) {
         const seconds=required(parsed.options,"ttl_seconds");
@@ -1303,13 +1318,12 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       }
       result = await client.request("/data-services/applications", {
         method: "POST",
+        ...(requestId===undefined?{}:{idempotencyKey:requestId}),
         body: {
           name: required(parsed.options, "name"),
           ...(ttlSeconds===undefined?{}:{ttlSeconds}),
-          serviceIds: list(
-            required(parsed.options, "service_ids"),
-            "--service-ids",
-          ),
+          serviceIds,
+          ...(expectedVersionGrants===undefined?{}:{expectedVersionGrants}),
           ...(customer === undefined ? {} : { customerAccess: {
             clientId: required(parsed.options, "customer_id"),
             maskedFields: masks === undefined ? [] : list(masks, "--mask-fields"),

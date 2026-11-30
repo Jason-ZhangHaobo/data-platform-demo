@@ -2,6 +2,7 @@ import {distributionMetadataById} from "../../src/v2/output-contract-metadata.mj
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 const ServiceContractGatesPanel=lazy(async()=>({default:(await import('./ServiceContractGatesPanel')).ServiceContractGatesPanel}));
 import { EvidenceDownload, requestTextDownload } from "./EvidenceDownload";
+import { loadReviewedGrant, readReviewedGrant, saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
 import {agentConsumptionTarget} from "./agent-consumption-view";
 const AgentConsumptionPanel=lazy(()=>import('./AgentConsumptionPanel'));
 import { isFundContext } from "../../src/v2/fund-contexts.mjs";
@@ -100,6 +101,7 @@ type Application = {
   scope: string;
   pilotId?: string;
   expiresAt?: string;
+  versionGrants?: Record<string,string>;
   customerAccess?: {clientId:string;maskedFields:string[]};
 };
 const customerMaskFields = [
@@ -220,6 +222,7 @@ export function DataServicesWorkbench({
   servicePlanningTransport=false,
   servicePlanningOnly=false,
   servicePlanning,
+  grantRecoveryScope,
 }: {
   api: Api;
   canWrite: boolean;
@@ -238,6 +241,7 @@ export function DataServicesWorkbench({
   servicePlanningTransport?:boolean;
   servicePlanningOnly?:boolean;
   servicePlanning?:ServicePlanningAccess;
+  grantRecoveryScope?:string;
 }) {
   const scopePlan=consumptionPlanAvailable(consumptionScope)?consumptionScope.plan:undefined;
   const binding=validServiceSourceBinding(sourceBinding)?sourceBinding:undefined;
@@ -274,6 +278,12 @@ export function DataServicesWorkbench({
     [busy, setBusy] = useState(""),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
+  const grantStorageKey = `shuduo:reviewed-grant:${grantRecoveryScope ?? "local"}`;
+  const [pendingGrant,setPendingGrant]=useState(()=>loadReviewedGrant(grantStorageKey));
+  const [grantNotFound,setGrantNotFound]=useState(false);
+  function rememberGrant(value?:ReviewedGrantRequest) {
+    saveReviewedGrant(grantStorageKey,value);setPendingGrant(value);setGrantNotFound(false);
+  }
   const [plannedDapiIndex,setPlannedDapiIndex]=useState(0);
   const [dapiName, setDapiName] = useState(scopePlan?.dapis[0]?.name??"客户持仓查询"),
     [dapiSlug, setDapiSlug] = useState(scopePlan?.dapis[0]?.slug??(sourceAgentTaskId?`customer-holdings-${sourceAgentTaskId.slice(0,8)}`:"customer-holdings")),
@@ -355,6 +365,8 @@ export function DataServicesWorkbench({
   const currentDraft=customerDraft?.serviceId===selected?.id ? customerDraft : undefined;
   const customerAccess=customerAccessAvailable&&currentDraft?.versionId===grantVersion?.id?currentDraft:undefined;
   const customerAccessInvalid=Boolean(currentDraft&&(!customerAccess||!/^[A-Z0-9][A-Z0-9-]{2,63}$/.test(customerAccess.clientId.trim())));
+  const retryOriginalGrant=Boolean(grantNotFound&&customerAccess&&pendingGrant?.serviceId===selected?.id);
+  const pendingGrantBlocksIssue=Boolean(!consumptionScope&&pendingGrant&&!retryOriginalGrant);
   const [fundQuery, setFundQuery] = useState<Record<string, string>>({});
   function fieldsFor(choice: keyof typeof fieldProfiles, id?: string) {
     if (id === fundContractId) {
@@ -720,25 +732,46 @@ export function DataServicesWorkbench({
       setBusy("");
     }
   };
+  async function recoverApplication() {
+    if (!pendingGrant || busy || consumptionScope) return;
+    setBusy("application-recovery");setError("");
+    try {
+      const original=await readReviewedGrant(api,pendingGrant);
+      rememberGrant();setIssuedAppId(original.id);
+      setNotice(original.status==="ACTIVE" ? "已找到原签发记录。令牌仅在首次响应显示，遗失时请撤销原凭证。" : "已找到原签发记录，凭证已失效。");
+      await reload().catch(()=>{});
+    } catch(cause) {
+      const failure=cause as Error&{status?:number};
+      if(failure.status===404) {
+        setGrantNotFound(true);
+        setError("暂未查到原签发结果。核对原服务和授权范围后，可用同一请求号重新提交。");
+      } else setError(failure.message);
+    } finally {setBusy("");}
+  }
   const createApplication = async () => {
-    if (!selected || !canWrite || appAlreadyExists || consumptionScope&&!plannedApplicationBody || customerAccessInvalid) return;
+    if (!selected || busy || !canWrite || appAlreadyExists || consumptionScope&&!plannedApplicationBody || customerAccessInvalid || pendingGrantBlocksIssue) return;
     setBusy("application");
     setError("");
     setIssuedToken("");
+    const reviewed = customerAccess && grantVersion ? pendingGrant ?? {
+      requestId:crypto.randomUUID(),serviceId:selected.id,versionId:grantVersion.id,
+    } : undefined;
     try {
       const lifetime=lifetimeOptions.find(option=>option.value===applicationLifetime);
       const body=consumptionScope?consumptionApplicationInput(consumptionScope,services):{name:"证券财富分析演示系统",serviceIds:[selected.id],...lifetime?.grant,
-        ...(customerAccess?{customerAccess:{clientId:customerAccess.clientId.trim(),maskedFields:customerAccess.maskedFields}}:{})};
+        ...(reviewed&&customerAccess?{expectedVersionGrants:{[selected.id]:reviewed.versionId},
+          customerAccess:{clientId:customerAccess.clientId.trim(),maskedFields:[...customerAccess.maskedFields].sort()}}:{})};
       const action=consumptionScope?"scoped-app":"app:"+selected.id;
       const previous=requestKeys.current[action];
-      const timed=Boolean(lifetime&&lifetime.value!=='default');
+      const timed=Boolean(!reviewed&&lifetime&&lifetime.value!=='default');
       if(timed&&previous?.issuedId&&previous.signature===JSON.stringify(body)){
         const latest=await api<Application[]>("/data-services/applications");
         if(activeServiceRef.current!==selected.id||sourceContext.current!==scopeKey)return;
         if(confirmedApplicationClosed(latest,previous.issuedId,selected.id)&&requestKeys.current[action]===previous)
           delete requestKeys.current[action];
       }
-      const key=keyFor(action,body);
+      const key=reviewed?.requestId??keyFor(action,body);
+      if(reviewed) rememberGrant(reviewed);
       if(timed)requestKeys.current[action].localTimed=true;
       const issued = await api<{
         application: Application;
@@ -746,12 +779,23 @@ export function DataServicesWorkbench({
         tokenShownOnce: boolean;
       }>("/data-services/applications", body,{idempotencyKey:key});
       if(timed&&requestKeys.current[action]?.key===key)requestKeys.current[action].issuedId=issued.application.id;
-      setIssuedToken(issued.token ?? "");
+      if(reviewed){
+        if(issued.application.versionGrants?.[selected.id]!==reviewed.versionId)
+          throw Error("签发响应与所审阅版本不一致，请查询原请求。");
+        rememberGrant();
+      }
+      if(activeServiceRef.current===selected.id)setIssuedToken(issued.token ?? "");
       setIssuedAppId(issued.application.id);setTokenVisible(false);
-      await reload();
-      setNotice(`${privateCloud ? cloudScopeLabel : "本机"}应用凭证已创建；令牌只显示这一次`);
+      await reload().catch(()=>{});
+      setNotice(issued.tokenShownOnce?`${privateCloud ? cloudScopeLabel : "本机"}应用凭证已创建；令牌只显示这一次`:
+        "已找到原签发记录。令牌仅在首次响应显示，遗失时请撤销原凭证。");
     } catch (cause) {
-      setError((cause as Error).message);
+      const failure=cause as Error&{code?:string};
+      if(reviewed&&["APPLICATION_GRANT_VERSION_CHANGED","UNPUBLISHED_GRANT","INVALID_APPLICATION_VERSION_GRANTS","INVALID_CUSTOMER_ACCESS"].includes(failure.code??"")) {
+        rememberGrant();
+        if(failure.code==="APPLICATION_GRANT_VERSION_CHANGED"||failure.code==="UNPUBLISHED_GRANT") await reload().catch(()=>{});
+      }
+      setError(failure.message);
     } finally {
       setBusy("");
     }
@@ -827,6 +871,13 @@ export function DataServicesWorkbench({
           <small>未读取成功不代表没有数据；确认前不显示零项或使用旧目录操作。原方案、待确认请求与草稿保留。</small>
           {sourceRead.loginRequired&&<p>请通过右上角“受邀用户登录”进入已有账号，再重新读取目录。</p>}
           <button className="button" disabled={!readFailed||!!busy||Boolean(bindingError)} onClick={()=>void reload().catch(()=>{})}>重新读取目录</button>
+        </div>
+      </section>}
+      {pendingGrant&&!consumptionScope&&<section className="service-feedback" role="status" aria-label="原凭证签发">
+        <div><strong>原凭证签发待核对</strong><p>请求号 {pendingGrant.requestId}</p>
+          <button className="button" disabled={!!busy} onClick={recoverApplication}>查看原签发结果</button>
+          {grantNotFound&&services.some(item=>item.id===pendingGrant.serviceId)&&selectedId!==pendingGrant.serviceId&&
+            <button className="button" disabled={!!busy} onClick={()=>setSelectedId(pendingGrant.serviceId)}>打开原接口</button>}
         </div>
       </section>}
       {bindingDeclared&&<section className={"service-feedback service-source-feedback"+(bindingError||readFailed?" error":"")} role="status" aria-label="确切发布来源">
@@ -1174,10 +1225,11 @@ LIMIT :limit OFFSET :offset`}</pre>
                 </label>)}
               </div>}
               {(customerAccessAvailable||currentDraft)&&canWrite&&<section className="service-definition" aria-label="应用数据范围">
-                <header><h4>应用数据范围</h4>{customerAccess&&<span>固定已发布版本</span>}</header>
+                <header><h4>应用数据范围</h4>{customerAccess&&<span>授权线上 V{grantVersion?.versionNumber}</span>}</header>
                 <div className="service-customer-access">
                 {currentDraft&&!customerAccess ? <div className="service-feedback error" role="alert">已发布版本或来源已变化。请核对新版本后重选授权范围。
-                  <button type="button" className="button" disabled={!!busy} onClick={()=>setCustomerDraft(undefined)}>清除原授权草稿</button>
+                  {customerAccessAvailable&&grantVersion&&<button type="button" className="button" disabled={!!busy}
+                    onClick={()=>setCustomerDraft({...currentDraft,versionId:grantVersion.id})}>审阅 V{grantVersion.versionNumber} 的授权范围</button>}
                 </div> : <div className="service-form-grid">
                   <label>客户范围<select value={customerAccess?'single':'service'} disabled={!!busy} onChange={event=>{
                   setCustomerDraft(event.currentTarget.value==='single'&&grantVersion
@@ -1222,10 +1274,10 @@ LIMIT :limit OFFSET :offset`}</pre>
                 <button
                   className="button"
                   onClick={createApplication}
-                  disabled={!canWrite || selected.status !== "PUBLISHED" || !!busy || appAlreadyExists || customerAccessInvalid || Boolean(consumptionScope&&!plannedApplicationBody)}
+                  disabled={!canWrite || selected.status !== "PUBLISHED" || !!busy || appAlreadyExists || customerAccessInvalid || pendingGrantBlocksIssue || Boolean(consumptionScope&&!plannedApplicationBody)}
                 >
                   <KeyRound size={15} />
-                  {consumptionScope?appAlreadyExists?"本次应用已发行，不再补发":"创建唯一测试凭证":"创建调用凭证"}
+                  {consumptionScope?appAlreadyExists?"本次应用已发行，不再补发":"创建唯一测试凭证":retryOriginalGrant?"用原请求号签发":"创建调用凭证"}
                 </button>
               </div>
               {consumptionScope&&<p>三项接口均发布后，仅发放1个测试应用：直接查询持仓DAPI和XAPI组合资产；现金DAPI未单独授权，用于检验越权拒绝。到期或撤销后不能再补发。</p>}

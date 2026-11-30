@@ -13,6 +13,7 @@ import { validateDeliveryPackage, sha256, validationMatchesFamily } from "./deli
 import { syncServiceProtocol } from "./sync-sql-service-source.mjs";
 import { mask } from "./security.mjs";
 import {consumerParametersDigest,consumerWireQueryDigest} from './consumer-source.mjs';
+import {isServiceGrantRequestId} from './service-grant-request.mjs';
 
 const fail = (status, message, code) =>
   Object.assign(new Error(message), { status, code });
@@ -741,7 +742,7 @@ export class DataServiceManager {
     });
   }
 
-  createApplication(input, { expiresAt } = {}) {
+  createApplication(input, { expiresAt, createdBy = "local-engineer" } = {}) {
     const name = text(input.name, "应用名称", 2, 80),
       serviceIds = input.serviceIds;
     const ttl = input.ttlSeconds;
@@ -755,12 +756,20 @@ export class DataServiceManager {
     )
       throw fail(400, "应用必须授权1—20个不重复的数据服务", "INVALID_GRANTS");
     const customerAccess = Object.hasOwn(input, "customerAccess") ? normalizeCustomerAccess(input.customerAccess) : undefined;
+    const expected = input.expectedVersionGrants;
+    if (Object.hasOwn(input,"expectedVersionGrants") && (!expected || typeof expected !== "object" || Array.isArray(expected) ||
+        Object.keys(expected).length !== serviceIds.length ||
+        !serviceIds.every(id => isServiceGrantRequestId(id) && Object.hasOwn(expected,id) && isServiceGrantRequestId(expected[id]))))
+      throw fail(422,"审阅版本必须与授权服务严格一一对应","INVALID_APPLICATION_VERSION_GRANTS");
     const grants = [], customerVersions = {};
     for (const id of serviceIds) {
       const service = this.#service(id);
       if (service.status !== "PUBLISHED")
         throw fail(409, "应用只能授权已发布的数据服务", "UNPUBLISHED_GRANT");
       const version = this.#version(service.publishedVersionId);
+      if (expected && (expected[id] !== version.id || version.serviceId !== id ||
+          version.status !== "PUBLISHED" || !serviceVersionConfigValid(version)))
+        throw fail(409,"已发布版本与审阅不一致，未签发凭证。请核对最新版本后重新确认。","APPLICATION_GRANT_VERSION_CHANGED");
       if (customerAccess) {
         const sources = version.serviceType === "DAPI" ? [version] : version.steps.map(step => this.#version(step.dapiVersionId));
         if (sources.some(item => item.outputContractId || !item.sourceReleaseRunId ||
@@ -795,9 +804,10 @@ export class DataServiceManager {
         serviceIds,
         tokenHash: serviceHash(token),
         tokenPrefix: token.slice(0, 17),
-        createdBy: "local-engineer",
+        createdBy,
         scope: this.scope,
-        ...(customerAccess ? { customerAccess, versionGrants: customerVersions } :
+        ...(expected ? { versionGrants: expected, reviewedVersionGrants: true, ...(customerAccess && { customerAccess }) } :
+          customerAccess ? { customerAccess, versionGrants: customerVersions } :
           grants.length ? { versionGrants: Object.fromEntries(grants.map(grant => [grant.id, grant.versionId])) } : {}),
         ...(expiresAt === undefined ? {} : { expiresAt }),
       });

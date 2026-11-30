@@ -94,3 +94,11 @@ V2 仍从受保护计划读取独立 `expectedRows`，不得从服务响应反�
 全量CI为92/92通过，V2页面构建通过。本机M3已验收；超时由受控延迟执行器验证，当前真实SQLite查询约1—2ms，没有伪造线上慢查询。
 
 云端数据库、受邀身份、公网端点、多实例限流一致性和生产密钥管理仍属于后续门槛；本机M3不能替代这些验收。
+
+## 按审阅版本签发并恢复原凭证请求
+
+在已发布的客户资产接口选择「仅指定客户」后，签发面板显示拟授权的线上版本。签发事务检查实际线上版本和版本配置摘要。如果版本已变更，服务返回 `409 APPLICATION_GRANT_VERSION_CHANGED`，应用记录保持原样。页面刷新目录后显示新版本，保留原客户与脱敏字段供重新审阅。
+
+`POST /api/v2/data-services/applications` 可用 `expectedVersionGrants` 提交服务 UUID 到所审阅版本 UUID 的映射。映射须与 `serviceIds` 一一对应，需同时传 UUID 格式的 `Idempotency-Key`。受控试点仍沿各自的冻结授权合同。CLI 使用 `shuduo apps create --expected-versions SERVICE_ID=VERSION_ID --request-id UUID`，MCP `service_application_create` 接受 `expectedVersionGrants` 和 `requestId`。
+
+首次签发响应丢失时，在原工作台选择「查看原签发结果」，或以原账号调用 `GET /api/v2/data-services/applications/requests/{requestId}`、`shuduo apps request --request-id UUID`、MCP `service_application_request`。回查显示应用编号、授权版本、状态和时间，令牌、客户编号、脱敏字段及令牌哈希不进入回执。原请求已受理时沿用原应用。浏览器只保留请求、服务与版本编号供刷新后恢复。原凭证仍有效但令牌遗失时，先撤销原凭证，再按审阅流程发起新的申请。

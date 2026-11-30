@@ -7,6 +7,7 @@ import { MetadataStore } from "../../src/v2/store.mjs";
 import { BusinessQueryStore } from "../../src/v2/data-services.mjs";
 import { createV2Server, PROJECT } from "../../src/v2/server.mjs";
 import { getContext } from "../../src/v2/context.mjs";
+import { randomUUID } from "node:crypto";
 
 async function listen({ store, businessStore, local = true, ...options }) {
   const app = createV2Server({
@@ -434,5 +435,54 @@ test("a local application TTL is enforced by the HTTP query path and replay cann
   assert.equal((await request(base,path,{key,body:{...grant,ttlSeconds:300}})).status,409);
   assert.equal((await request(base,path+"/"+id+"/revoke",{key:"revoke-expired-grant",body:{}})).status,200);
   assert.equal((await query()).status,401);
+  assert.equal(store.list("service_app",PROJECT).length,1);
+});
+
+test("a reviewed application grant is rejected on version drift and an accepted request is recoverable", async t => {
+  const store = new MetadataStore(":memory:"), businessStore = new BusinessQueryStore();
+  const source = store.create("release_run", PROJECT, {releaseId:"grant-fixture",status:"SUCCEEDED",published:true,publicDeployed:false,
+    schedulerTriggered:true,engine:"Apache Spark",engineVersion:"3.5.9",mainSqlExecuted:true,testSqlValidation:{passed:true},
+    rows:getContext("holdings-t1").expected,validation:{passed:true}});
+  const {app,base} = await listen({store,businessStore});
+  t.after(async () => {
+    app.server.closeAllConnections(); await new Promise(resolve => app.server.close(resolve));
+    app.dispose(); store.close(); businessStore.close();
+  });
+  const service = await createAndPublishDapi(base,{name:"审阅版本客户查询",slug:"version-pinned-assets",sourceReleaseRunId:source.id,
+    fields:["client_id","total_assets"]},"grant-service");
+  const path = "/api/v2/data-services/applications", draftPath = `/api/v2/data-services/dapis/${service.id}`;
+  const grant = {name:"虚构受限调用应用",serviceIds:[service.id],customerAccess:{clientId:"CLIENT-001",maskedFields:["client_id"]},
+    expectedVersionGrants:{[service.id]:service.publishedVersionId}};
+  const draft = await request(base,draftPath+"/versions",{key:"grant-version",body:{sourceReleaseRunId:source.id,
+    fields:["client_id","available_cash"]}});
+  assert.equal(draft.status,201);
+  assert.equal((await request(base,draftPath+"/test",{body:{}})).status,200);
+  assert.equal((await request(base,draftPath+"/publish",{body:{configHash:draft.body.configHash}})).status,200);
+  const staleKey = randomUUID();
+  const stale = await request(base,path,{key:staleKey,body:grant});
+  assert.equal(stale.status,409);
+  assert.equal(stale.body.code,"APPLICATION_GRANT_VERSION_CHANGED");
+  assert.equal(store.list("service_app",PROJECT).length,0);
+  assert.equal((await request(base,path+"/requests/"+staleKey)).status,404);
+  const malformed = await request(base,path,{key:randomUUID(),body:{...grant,expectedVersionGrants:{}}});
+  assert.equal(malformed.status,422);
+
+  const key = randomUUID(), reviewed = {...grant,expectedVersionGrants:{[service.id]:draft.body.id}};
+  const first = await request(base,path,{key,body:reviewed});
+  assert.equal(first.status,201);
+  assert.deepEqual(first.body.application.versionGrants,reviewed.expectedVersionGrants);
+  const receipt = await request(base,path+"/requests/"+key);
+  assert.equal(receipt.status,200);
+  assert.equal(receipt.body.application.id,first.body.application.id);
+  assert.deepEqual(receipt.body.application.versionGrants,reviewed.expectedVersionGrants);
+  assert.equal(receipt.body.token,null);
+  assert.equal(receipt.body.tokenShownOnce,false);
+  assert.equal(receipt.body.application.customerAccess,undefined);
+  const replay = await request(base,path,{key,body:reviewed});
+  assert.equal(replay.body.application.id,first.body.application.id);
+  assert.equal(replay.body.token,null);
+  assert.equal((await request(base,path,{key,body:grant})).status,409);
+  const {expectedVersionGrants,...unreviewed}=reviewed;
+  assert.equal((await request(base,path,{key,body:unreviewed})).status,409);
   assert.equal(store.list("service_app",PROJECT).length,1);
 });

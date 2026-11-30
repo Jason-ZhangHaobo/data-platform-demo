@@ -3,6 +3,7 @@ import { readPrivateReleaseBatch } from "./private-release-source.mjs";
 import {servicePlanSourceBinding,servicePlanSourceQuery} from './service-plan-request.mjs';
 import {getContext,validationFamilyForContext} from './context.mjs';
 import { privateServiceRoute, privateServiceSourceSelection } from "./private-service-routes.mjs";
+import { serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
 import { privateServiceRecovery } from "./private-service-recovery.mjs";
 import { publishServiceReviewed, activateServiceReviewed } from "./service-version-governance.mjs";
 import { fundDapiContract } from "./fund-dapi-contract.mjs";
@@ -360,8 +361,20 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(method==="GET" && path.endsWith("/calls") && !path.match(new RegExp(`/${uuid}/calls$`))){const id=url.searchParams.get("service_id");if(id)service(a,id);return {status:200,body:manager.listCalls(id??undefined).filter(c=>owned(a,get("data_service",c.serviceId))&&callOwned(a,c))};}
     const key=req.headers["idempotency-key"];
     const dedup=(namespace,b,create)=>{if(typeof key!=="string"||key.length<1||key.length>100)throw fail(422,"缺少幂等键");return store.deduplicate(`${project}:private-service:${owner}:${namespace}:${key}`,serviceHash(b),create);};
+    const reviewedRequest=path.match(new RegExp(`^/api/v2/data-services/applications/requests/(${uuid})$`));
+    if (method==="GET" && reviewedRequest) {
+      const id=store.deduplicatedId(`${project}:private-service:${owner}:app:${reviewedRequest[1]}`);
+      if (!id) throw fail(404,"未找到原凭证签发请求");
+      const application=requireOwned(a,manager.application(id));
+      if (!application.reviewedVersionGrants) throw fail(404,"未找到原凭证签发请求");
+      pilot?.assertApplication(application);
+      return {status:200,body:serviceGrantReceipt(application)};
+    }
     if(method==="POST" && path.endsWith("/applications")){
-      const b=bodyKeys(await readBody(req),["name","serviceIds","customerAccess"]);if(!Array.isArray(b.serviceIds))throw fail(422,"授权服务列表无效");for(const id of b.serviceIds){
+      const b=bodyKeys(await readBody(req),["name","serviceIds","customerAccess","expectedVersionGrants"]);
+      const reviewed=Object.hasOwn(b,"expectedVersionGrants");
+      if (reviewed) serviceGrantRequestPath(key);
+      if(!Array.isArray(b.serviceIds))throw fail(422,"授权服务列表无效");for(const id of b.serviceIds){
         const item=service(a,id);
         if (!pilot && item.publishedVersion?.outputContractId===fundDapiContract.id)
           throw fail(403,"基金凭证须在确切的消费窗口签发","PUBLIC_SERVICE_TARGET_MISMATCH");
