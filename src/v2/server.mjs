@@ -75,6 +75,7 @@ import { frozenAssetQuality } from "./frozen-asset-quality.mjs";
 import { createPrivateDataServices } from "./private-data-services.mjs";
 import {privateServiceAgentProfile,assertServiceAgentMutation,assertServiceAgentIngress,serviceAgentSession} from './private-service-agent-policy.mjs';
 import { privateServiceSourceSelection } from "./private-service-routes.mjs";
+import { isServiceGrantRequestId, serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
 import { publishServiceReviewed, activateServiceReviewed } from "./service-version-governance.mjs";
 import { privateReleaseConfig, validatePrivateReleaseTimer } from "./private-release-timer.mjs";
 import { createAgentDispatcher } from "./agent-dispatcher.mjs";
@@ -162,6 +163,7 @@ import {
 import {
   BusinessQueryStore,
   DataServiceManager,
+  serviceHash,
   verifiedPrivateServiceSource,
 } from "./data-services.mjs";
 import {
@@ -5631,25 +5633,44 @@ export function createV2Server(options = {}) {
         const body = await readBody(req),
           key = text(req.headers["idempotency-key"], 1, 100);
         let issued;
+        const reviewed = Object.hasOwn(body,"expectedVersionGrants");
+        const actor = reviewed ? workspaceReadActor(req) : undefined;
+        if (reviewed) {
+          serviceGrantRequestPath(key);
+          if (!actor || !local) throw fail(403,"当前身份无法签发审阅过的调用凭证");
+        }
         if (Array.isArray(body.serviceIds) && body.serviceIds.length <= 20)
           for (const id of body.serviceIds) assertFundServiceAccess(dataServices.detail(id));
         const dedup = store.deduplicate(
           `${PROJECT}:service-application:${key}`,
-          hash(JSON.stringify(body)),
+          reviewed ? serviceHash(body) : hash(JSON.stringify(body)),
           () => {
-            issued = dataServices.createApplication(body);
+            issued = dataServices.createApplication(body,{createdBy:actor});
             return issued.application;
           },
         );
-        if (dedup.replayed)
+        if (dedup.replayed) {
+          const application = dataServices.application(dedup.id);
+          if (reviewed && application.createdBy !== actor) throw fail(404,"未找到原凭证签发请求");
           return json(res, 200, {
-            application: dataServices.application(dedup.id),
+            application,
             token: null,
             tokenShownOnce: false,
             notice:
               "幂等请求已创建过应用，平台不保存明文令牌；如令牌丢失请撤销并新建应用。",
           });
+        }
         return json(res, 201, issued);
+      }
+      const reviewedApplicationPrefix = "/api/v2/data-services/applications/requests/";
+      if (method === "GET" && path.startsWith(reviewedApplicationPrefix)) {
+        const key = path.slice(reviewedApplicationPrefix.length), actor = workspaceReadActor(req);
+        if (!local || !actor || url.search || !isServiceGrantRequestId(key)) throw fail(404,"未找到原凭证签发请求");
+        const id = store.deduplicatedId(`${PROJECT}:service-application:${key}`);
+        const application = id && dataServices.application(id);
+        if (!application?.reviewedVersionGrants || application.createdBy !== actor) throw fail(404,"未找到原凭证签发请求");
+        for (const serviceId of application.serviceIds) assertFundServiceAccess(dataServices.detail(serviceId));
+        return json(res,200,serviceGrantReceipt(application));
       }
       const applicationRecord = path.match(
         /^\/api\/v2\/data-services\/applications\/([a-f0-9-]+)\/(revoke)$/,

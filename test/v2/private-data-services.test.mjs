@@ -10,6 +10,7 @@ import {createDeliveryPackage,sha256} from '../../src/v2/delivery.mjs';
 import {getContext,contextIds,referenceSql,validationContractId} from '../../src/v2/context.mjs';
 import {privateServiceRoute} from '../../src/v2/private-service-routes.mjs';
 import {validatePrivateApplicationRequest} from '../../src/v2/private-application.mjs';
+import {randomUUID} from 'node:crypto';
 
 async function setup(t,{offlineCompute=false}={}) {
   let flushes=0;const runner=async()=>{throw Error('must not recompute');};runner.durable={prepare(){throw Error('must not compute');},submit(){throw Error('must not compute');},read(){},cancel(){}};
@@ -31,6 +32,31 @@ async function setup(t,{offlineCompute=false}={}) {
   const create=async(slug,fields)=>{const r=await call('/data-services/dapis',{name:slug,slug,sourceReleaseRunId:run.id,fields,rateLimitPerMinute:2},a,slug);assert.equal(r.status,201,JSON.stringify(r.body));const test=await call(`/data-services/dapis/${r.body.id}/test`,{client_id:'CLIENT-001'},a);assert.equal(test.status,200);const pub=await call(`/data-services/dapis/${r.body.id}/publish`,{configHash:r.body.currentVersion.configHash},a);assert.equal(pub.status,200);return pub.body.service;};
   return{app,s,agent,bundle,release,run,a,b,base,call,create,flushes:()=>flushes};
 }
+
+test('a reviewed private grant returns the original minimal receipt only to its applicant',async t=>{
+  const f=await setup(t,{offlineCompute:true});
+  const service=await f.create('reviewed-holdings',['client_id','total_assets']);
+  const path='/data-services/applications',requestId=randomUUID(),recovery=path+'/requests/'+requestId;
+  const body={name:'虚构受限应用',serviceIds:[service.id],expectedVersionGrants:{[service.id]:service.publishedVersionId},
+    customerAccess:{clientId:'CLIENT-001',maskedFields:['client_id']}};
+  const wrong=await f.call(path,{...body,expectedVersionGrants:{[service.id]:randomUUID()}},f.a,requestId);
+  assert.deepEqual([wrong.status,wrong.body.code],[409,'APPLICATION_GRANT_VERSION_CHANGED']);
+  const created=await f.call(path,body,f.a,requestId);
+  assert.equal(created.status,201);
+  const flushes=f.flushes();
+  const recovered=await f.call(recovery,undefined,f.a);
+  assert.equal(recovered.status,200);
+  assert.equal(recovered.body.application.id,created.body.application.id);
+  assert.deepEqual(recovered.body.application.versionGrants,body.expectedVersionGrants);
+  assert.equal(recovered.body.application.customerAccess,undefined);
+  assert.equal(recovered.body.token,null);
+  assert.equal((await f.call(recovery,undefined,f.b)).status,404);
+  assert.equal((await f.call(recovery,undefined,{authorization:'Bearer '+created.body.token})).status,401);
+  assert.equal(f.flushes(),flushes);
+  const replay=await f.call(path,body,f.a,requestId);
+  assert.deepEqual([replay.status,replay.body.application.id,replay.body.token],[200,created.body.application.id,null]);
+  assert.equal(f.s.list('service_app',PROJECT).length,1);
+});
 
 test('task consumption reads existing authorized calls without issuing tokens or mutating logs',async t=>{
   const f=await setup(t,{offlineCompute:true});
