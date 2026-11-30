@@ -9,11 +9,11 @@ import { parseCsv } from '../../src/v2/ingestion.mjs';
 import { prepareMysqlCdcCsv } from '../../src/v2/mysql-cdc-journal.mjs';
 
 const config={epochId:'44444444-4444-4444-8444-444444444444',connectorName:'shuduo_cdc',database:'fixture_db',
-  table:'positions',logPrefix:'binlog'};
+  table:'positions',logPrefix:'mysql-bin'};
 const holdings=position_id=>({position_id,client_id:'CLIENT-002',security_code:'SEC-DEMO-1',asset_class:'股票',
   industry:'金融',market_value:'1100.25',trade_date:20706});
 const source=(pos,snapshot='false',row=0)=>({connector:'mysql',name:config.connectorName,db:config.database,
-  table:config.table,file:'binlog.000014',pos,row,snapshot});
+  table:config.table,file:'mysql-bin.000014',pos,row,snapshot});
 const jsonl=records=>records.map(value=>JSON.stringify(value)).join('\n')+'\n';
 const s1={op:'r',before:null,after:holdings('POS-1'),source:source(100,'true')};
 const s2={...s1,after:holdings('POS-2'),source:source(100,'last',1)};

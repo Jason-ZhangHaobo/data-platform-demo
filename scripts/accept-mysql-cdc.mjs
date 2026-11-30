@@ -41,11 +41,8 @@ test('real Debezium transactions apply to a recoverable holdings target with ori
   assert.equal(Number(settings.enabled),1);
   assert.equal(settings.format,'ROW');
   assert.equal(settings.row_image,'FULL');
-  await writer.query(`CREATE TABLE fixture_positions(
-    position_id VARCHAR(32) PRIMARY KEY, client_id VARCHAR(32) NOT NULL,
-    security_code VARCHAR(32) NOT NULL, asset_class VARCHAR(32) NOT NULL, industry VARCHAR(32) NOT NULL,
-    market_value DECIMAL(18,2) NOT NULL, trade_date DATE NOT NULL
-  ) ENGINE=InnoDB`);
+  const [[empty]]=await writer.query("SELECT COUNT(*) AS rows_before FROM fixture_positions");
+  assert.equal(Number(empty.rows_before),0);
   const insert="INSERT INTO fixture_positions VALUES (?,?,?,?,?,?,?)";
   await writer.execute(insert,['POS-CDC-1','CLIENT-001','SEC-DEMO-1','股票','金融','1000.00','2026-09-10']);
   await writer.execute(insert,['POS-CDC-2','CLIENT-002','SEC-DEMO-2','债券','公用事业','500.00','2026-09-10']);
@@ -53,7 +50,7 @@ test('real Debezium transactions apply to a recoverable holdings target with ori
   const fd=openSync(engineLog,'wx',0o600);
   const engine=join(process.env.JAVA_HOME,'bin','java');
   capture=spawn(engine,['-cp',classpath,'cn.shuduo.lab.CaptureMysqlCdc',root],{
-    env:{...process.env,SHUDUO_CDC_CAPTURE_PASSWORD:capturePassword},stdio:['ignore',fd,fd],
+    env:{PATH:process.env.PATH,SHUDUO_CDC_CAPTURE_PASSWORD:capturePassword},stdio:['ignore',fd,fd],
   });
   closeSync(fd);
   const exited=new Promise(resolve=>capture.once('exit',resolve));

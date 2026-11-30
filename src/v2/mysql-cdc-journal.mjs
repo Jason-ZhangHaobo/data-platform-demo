@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { encodeReportCsv } from './report-csv.mjs';
 
 const identifier=/^[a-z][a-z0-9_]{0,62}$/;
+const sourceName=/^[a-z][a-z0-9_-]{0,62}$/;
 const epochID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const fields=['position_id','client_id','security_code','asset_class','industry','market_value','trade_date'];
 const maxBytes=2*1024*1024;
@@ -12,12 +13,13 @@ const digest=text=>createHash('sha256').update(text).digest('hex');
 
 function checkConfig(config){
   if (!exact(config,['epochId','connectorName','database','table','logPrefix']) || !epochID.test(config.epochId) ||
-      ![config.connectorName,config.database,config.table,config.logPrefix].every(value=>typeof value==='string'&&identifier.test(value)))
+      ![config.database,config.table].every(value=>typeof value==='string'&&identifier.test(value)) ||
+      ![config.connectorName,config.logPrefix].every(value=>typeof value==='string'&&sourceName.test(value)))
     throw fail('MYSQL_CDC_CONFIG_INVALID','请提供唯一变更代号、连接器、库表及日志前缀');
 }
 
 function acceptedPosition(source, config) {
-  const file=typeof source?.file==='string' && /^([a-z][a-z0-9_]{0,62})\.([0-9]{6})$/.exec(source.file);
+  const file=typeof source?.file==='string' && /^([a-z][a-z0-9_-]{0,62})\.([0-9]{6})$/.exec(source.file);
   const b=source?.pos, row=source?.row;
   if (!file || file[1]!==config.logPrefix || !Number.isSafeInteger(b) || b<4 || b>=1e12 ||
       !Number.isSafeInteger(row) || row<0 || row>=1e6)

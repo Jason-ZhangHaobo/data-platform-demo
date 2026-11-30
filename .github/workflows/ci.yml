@@ -36,9 +36,14 @@ jobs:
           printf '::add-mask::%s\n' "$writer_password" "$capture_password"
           MYSQL_PWD=root mysql --no-defaults --protocol=socket --user=root --batch <<SQL
           CREATE DATABASE shuduo_cdc_test CHARACTER SET utf8mb4;
+          CREATE TABLE shuduo_cdc_test.fixture_positions (
+            position_id VARCHAR(32) PRIMARY KEY, client_id VARCHAR(32) NOT NULL,
+            security_code VARCHAR(32) NOT NULL, asset_class VARCHAR(32) NOT NULL, industry VARCHAR(32) NOT NULL,
+            market_value DECIMAL(18,2) NOT NULL, trade_date DATE NOT NULL
+          ) ENGINE=InnoDB;
           CREATE USER 'shuduo_cdc_writer'@'127.0.0.1' IDENTIFIED BY '$writer_password';
           CREATE USER 'shuduo_cdc_reader'@'127.0.0.1' IDENTIFIED BY '$capture_password';
-          GRANT CREATE, INSERT, UPDATE, DELETE, SELECT ON shuduo_cdc_test.fixture_positions TO 'shuduo_cdc_writer'@'127.0.0.1';
+          GRANT INSERT, UPDATE, DELETE, SELECT ON shuduo_cdc_test.fixture_positions TO 'shuduo_cdc_writer'@'127.0.0.1';
           GRANT SELECT ON shuduo_cdc_test.fixture_positions TO 'shuduo_cdc_reader'@'127.0.0.1';
           GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'shuduo_cdc_reader'@'127.0.0.1';
           SQL
