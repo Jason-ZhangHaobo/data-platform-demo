@@ -3,9 +3,10 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, rea
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { gzipSync, gunzipSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants, gzipSync, gunzipSync } from "node:zlib";
 
 const hashedAsset = /^[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\.(?:js|css|svg)$/;
+const startupAsset = /^(?:index|AgentCenter|AgentDevelopmentWorkbench|agent-development)-[A-Za-z0-9_-]{8,}\.(?:js|css)$/;
 const failure = (code) => Object.assign(new Error(code), { code, safeCompressionError: true });
 const requireThat = (condition, code) => { if (!condition) throw failure(code); };
 function optionalStat(file) {
@@ -29,15 +30,33 @@ function readAsset(file) {
   } finally { closeSync(descriptor); }
 }
 
-export function verifyStaticGzip(source, compressed) {
-  requireThat(Buffer.isBuffer(source) && source.byteLength > 0 && Buffer.isBuffer(compressed), "INVALID_STATIC_GZIP_INPUT");
+function verifyStaticEncoding(source, compressed, decode, encoding) {
+  requireThat(Buffer.isBuffer(source) && source.byteLength > 0 && Buffer.isBuffer(compressed), `INVALID_STATIC_${encoding}_INPUT`);
   let restored;
   try {
-    // Never allocate beyond the known source size, including concatenated gzip
-    // members or malformed compressor output. Verification runs only at build.
-    restored = gunzipSync(compressed, { maxOutputLength: source.byteLength });
-  } catch { throw failure("STATIC_GZIP_VERIFICATION_FAILED"); }
-  requireThat(restored.equals(source), "STATIC_GZIP_CONTENT_MISMATCH");
+    restored = decode(compressed, { maxOutputLength: source.byteLength });
+  } catch { throw failure(`STATIC_${encoding}_VERIFICATION_FAILED`); }
+  requireThat(restored.equals(source), `STATIC_${encoding}_CONTENT_MISMATCH`);
+}
+
+export const verifyStaticGzip = (source, compressed) => verifyStaticEncoding(source, compressed, gunzipSync, "GZIP");
+export const verifyStaticBrotli = (source, compressed) => verifyStaticEncoding(source, compressed, brotliDecompressSync, "BROTLI");
+
+function saveSidecar(directory, sidecar, bytes) {
+  const existing = optionalStat(sidecar);
+  requireThat(!existing || regularFile(existing), "STATIC_SIDECAR_INVALID");
+  if (!bytes) {
+    if (existing) unlinkSync(sidecar);
+    return Boolean(existing);
+  }
+  if (existing && readAsset(sidecar).equals(bytes)) return false;
+  const temporary = `${sidecar}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, bytes, { mode: 0o644, flag: "wx" });
+    assertDirectory(directory);
+    renameSync(temporary, sidecar);
+  } finally { if (optionalStat(temporary)) unlinkSync(temporary); }
+  return false;
 }
 
 // Only immediate, content-hashed text assets are eligible. Sidecars for unrelated
@@ -57,37 +76,44 @@ export function compressV2Static({ webDistDirectory, minBytes = 1024 } = {}) {
       requireThat(!info.isSymbolicLink(), "STATIC_SYMLINK_REFUSED");
       if (!hashedAsset.test(name)) continue;
       requireThat(regularFile(info), "STATIC_FILE_REQUIRED");
-      const sidecar = `${file}.gz`, sidecarInfo = optionalStat(sidecar);
-      requireThat(!sidecarInfo || regularFile(sidecarInfo), "STATIC_SIDECAR_INVALID");
-      candidates.push({ file, sidecar });
+      const sidecar = `${file}.gz`, brotliSidecar = startupAsset.test(name) ? `${file}.br` : undefined;
+      for (const target of [sidecar, brotliSidecar].filter(Boolean)) {
+        const sidecarInfo = optionalStat(target);
+        requireThat(!sidecarInfo || regularFile(sidecarInfo), "STATIC_SIDECAR_INVALID");
+      }
+      candidates.push({ file, sidecar, brotliSidecar });
     }
     const summary = { eligibleFiles: candidates.length, compressedFiles: 0, skippedSmallFiles: 0,
-      skippedNoBenefitFiles: 0, removedSidecars: 0, sourceBytes: 0, compressedBytes: 0, savedBytes: 0 };
-    for (const { file, sidecar } of candidates) {
+      skippedNoBenefitFiles: 0, removedSidecars: 0, sourceBytes: 0, compressedBytes: 0, savedBytes: 0,
+      brotliFiles: 0, brotliBytes: 0, brotliSavedOverGzipBytes: 0, removedBrotliSidecars: 0 };
+    for (const { file, sidecar, brotliSidecar } of candidates) {
       assertDirectory(assetsDirectory);
       const source = readAsset(file);
       summary.sourceBytes += source.byteLength;
       const compressed = source.byteLength >= minBytes ? gzipSync(source, { level: 9 }) : undefined;
-      const useful = compressed && compressed.byteLength < source.byteLength;
-      const existing = optionalStat(sidecar);
-      requireThat(!existing || regularFile(existing), "STATIC_SIDECAR_INVALID");
-      if (!useful) {
+      const gzip = compressed && compressed.byteLength < source.byteLength ? compressed : undefined;
+      if (!gzip) {
         if (!compressed) summary.skippedSmallFiles++;
         else summary.skippedNoBenefitFiles++;
-        if (existing) { unlinkSync(sidecar); summary.removedSidecars++; }
-        continue;
+      } else {
+        verifyStaticGzip(source, gzip);
+        summary.compressedFiles++;
+        summary.compressedBytes += gzip.byteLength;
+        summary.savedBytes += source.byteLength - gzip.byteLength;
       }
-      verifyStaticGzip(source, compressed);
-      summary.compressedFiles++;
-      summary.compressedBytes += compressed.byteLength;
-      summary.savedBytes += source.byteLength - compressed.byteLength;
-      if (existing && readAsset(sidecar).equals(compressed)) continue;
-      const temporary = `${sidecar}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(temporary, compressed, { mode: 0o644, flag: "wx" });
-        assertDirectory(assetsDirectory);
-        renameSync(temporary, sidecar);
-      } finally { if (optionalStat(temporary)) unlinkSync(temporary); }
+      let brotli;
+      if (brotliSidecar && gzip) {
+        const candidate = brotliCompressSync(source, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 } });
+        if (candidate.byteLength < gzip.byteLength) {
+          verifyStaticBrotli(source, candidate);
+          brotli = candidate;
+          summary.brotliFiles++;
+          summary.brotliBytes += brotli.byteLength;
+          summary.brotliSavedOverGzipBytes += gzip.byteLength - brotli.byteLength;
+        }
+      }
+      if (saveSidecar(assetsDirectory, sidecar, gzip)) summary.removedSidecars++;
+      if (brotliSidecar && saveSidecar(assetsDirectory, brotliSidecar, brotli)) summary.removedBrotliSidecars++;
     }
     return summary;
   } catch (error) {

@@ -4,7 +4,7 @@ import { createServer, request } from "node:http";
 import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { gzipSync, gunzipSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, gzipSync, gunzipSync } from "node:zlib";
 import { serveV2Static } from "../../src/v2/static-response.mjs";
 
 async function fixture(t) {
@@ -67,6 +67,34 @@ test("encoding negotiation respects explicit rejection, wildcard, case and prefe
   }
 });
 
+test("Brotli negotiates by weight, preserves the asset contract and falls back to an accepted representation", async t => {
+  const { call, file, source, root } = await fixture(t);
+  const sidecar = `${file}.br`, encoded = brotliCompressSync(source);
+  await writeFile(sidecar, encoded);
+  const result = await call("gzip, Br");
+  assert.equal(result.headers["content-encoding"], "br");
+  assert.equal(result.headers["content-type"], "text/javascript");
+  assert.equal(result.headers["content-length"], String(encoded.length));
+  assert.equal(result.headers.vary, "Accept-Encoding");
+  assert.match(result.headers["cache-control"], /immutable/);
+  assert.deepEqual(brotliDecompressSync(result.body), source);
+  for (const [header, expected] of [["br;q=0.3, gzip;q=0.8", "gzip"], ["*;q=0.5, gzip;q=0", "br"],
+    ["br, br;q=0, gzip", "gzip"], ["br;q=bad, gzip", "gzip"], ["br;q=0.4, gzip;q=0.3, identity;q=0.8", undefined]])
+    assert.equal((await call(header)).headers["content-encoding"], expected, header);
+  for (const bytes of [Buffer.from("invalid Brotli"), brotliCompressSync(Buffer.from("stale build")),
+    brotliCompressSync(Buffer.alloc(source.length * 2, 65))]) {
+    await writeFile(sidecar, bytes);
+    assert.equal((await call("br, gzip")).headers["content-encoding"], "gzip");
+    assert.deepEqual((await call("br")).body, source);
+    assert.equal((await call("br, identity;q=0")).status, 406);
+  }
+  await rm(sidecar);
+  const outside = join(root, "outside.br");
+  await writeFile(outside, encoded); await symlink(outside, sidecar);
+  assert.equal((await call("br, gzip")).headers["content-encoding"], "gzip");
+  assert.equal((await call("br", "/v2/assets/fixture-abcd1234.js.br")).status, 404);
+});
+
 test("missing sidecar safely falls back unless identity is explicitly forbidden", async t => {
   const { call, file, source } = await fixture(t); await rm(`${file}.gz`);
   assert.deepEqual((await call("gzip")).body, source);
@@ -102,9 +130,10 @@ test("HTML, SPA fallback, unhashed files and fonts remain uncompressed", async t
   for (const name of ["plain.js", "font-abcd1234.woff2"]) {
     await writeFile(join(assets, name), "unchanged".repeat(200));
     await writeFile(join(assets, `${name}.gz`), gzipSync(Buffer.from("unchanged".repeat(200))));
+    await writeFile(join(assets, `${name}.br`), brotliCompressSync(Buffer.from("unchanged".repeat(200))));
   }
   for (const path of ["/v2/", "/v2/fictional-route", "/v2/assets/plain.js", "/v2/assets/font-abcd1234.woff2"]) {
-    const response = await call("gzip", path); assert.equal(response.status, 200, path);
+    const response = await call("br, gzip", path); assert.equal(response.status, 200, path);
     assert.equal(response.headers["content-encoding"], undefined, path);
     assert.equal(response.headers["cache-control"], path.endsWith("woff2") ? "public, max-age=31536000, immutable" : "no-cache");
   }

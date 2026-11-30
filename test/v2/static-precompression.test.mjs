@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import zlib, { gunzipSync, gzipSync } from "node:zlib";
+import zlib, { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { syncBuiltinESMExports } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync,
   statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { compressV2Static, verifyStaticGzip } from "../../scripts/compress-v2-static.mjs";
+import { compressV2Static, verifyStaticBrotli, verifyStaticGzip } from "../../scripts/compress-v2-static.mjs";
 
 function fixture(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "shuduo-precompression-")));
@@ -51,6 +51,34 @@ test("gzip bytes are deterministic across source timestamps and repeated builds 
   rmSync(sidecar); f.run(); assert.deepEqual(readFileSync(sidecar), first);
 });
 
+test("startup Brotli sidecars are smaller than gzip, lossless, deterministic and confined to the startup chunks", t => {
+  const f = fixture(t), critical = ["index-Abc123_x.js", "index-Abc123_x.css", "AgentCenter-Abc123_x.js",
+    "AgentDevelopmentWorkbench-Abc123_x.js", "agent-development-Abc123_x.css"];
+  const bytes = Buffer.from("synthetic widget source with area and evidence fields\n".repeat(300));
+  for (const name of [...critical, "ReportsWorkbench-Abc123_x.js"]) writeFileSync(join(f.assets, name), bytes);
+  const first = f.run();
+  assert.equal(first.brotliFiles, critical.length);
+  assert.equal(existsSync(join(f.assets, "ReportsWorkbench-Abc123_x.js.br")), false);
+  let totalSaved = 0;
+  const stats = critical.map(name => {
+    const base = join(f.assets, name), sidecar = `${base}.br`, result = readFileSync(sidecar);
+    assert.deepEqual(brotliDecompressSync(result), bytes);
+    const saved = statSync(`${base}.gz`).size - result.length;
+    assert.ok(saved > 0);
+    totalSaved += saved;
+    return {sidecar, result, mtime:statSync(sidecar).mtimeMs};
+  });
+  assert.equal(first.brotliSavedOverGzipBytes, totalSaved);
+  assert.deepEqual(f.run(), first);
+  for (const {sidecar, result, mtime} of stats) {
+    assert.deepEqual(readFileSync(sidecar), result);
+    assert.equal(statSync(sidecar).mtimeMs, mtime);
+  }
+  writeFileSync(join(f.assets, critical[0]), "too small for a representation");
+  assert.equal(f.run().removedBrotliSidecars, 1);
+  assert.equal(existsSync(stats[0].sidecar), false);
+});
+
 test("default threshold is 1024 bytes and non-beneficial gzip falls back to the original asset", t => {
   const f = fixture(t);
   writeFileSync(join(f.assets, "small-Abc123_x.js"), "s".repeat(1023));
@@ -85,7 +113,7 @@ test("changed eligible content replaces its precise sidecar without leaving temp
   writeFileSync(source, "b".repeat(6000)); f.run();
   assert.notDeepEqual(readFileSync(`${source}.gz`), first);
   assert.deepEqual(gunzipSync(readFileSync(`${source}.gz`)), readFileSync(source));
-  assert.deepEqual(readdirSync(f.assets).sort(), ["index-Abc123_x.js", "index-Abc123_x.js.gz"]);
+  assert.deepEqual(readdirSync(f.assets).sort(), ["index-Abc123_x.js", "index-Abc123_x.js.br", "index-Abc123_x.js.gz"]);
 });
 
 test("missing, broad or malformed directories and thresholds are rejected without creating output", t => {
@@ -135,6 +163,14 @@ test("build gzip verification rejects corrupt, different and oversized decoded c
   assert.throws(() => verifyStaticGzip(source, gzipSync(Buffer.alloc(1024 * 1024, 97))), { code: "STATIC_GZIP_VERIFICATION_FAILED" });
   assert.throws(() => verifyStaticGzip(source, Buffer.concat([compressed, compressed])), { code: "STATIC_GZIP_VERIFICATION_FAILED" });
   assert.throws(() => verifyStaticGzip(Buffer.alloc(0), gzipSync(Buffer.alloc(0))), { code: "INVALID_STATIC_GZIP_INPUT" });
+});
+
+test("Brotli build verification is bounded and rejects stale or damaged bytes", () => {
+  const source = Buffer.from("a".repeat(1024)), encoded = brotliCompressSync(source);
+  assert.doesNotThrow(() => verifyStaticBrotli(source, encoded));
+  assert.throws(() => verifyStaticBrotli(source, encoded.subarray(0, -1)), {code:"STATIC_BROTLI_VERIFICATION_FAILED"});
+  assert.throws(() => verifyStaticBrotli(source, brotliCompressSync(Buffer.alloc(1024, 98))), {code:"STATIC_BROTLI_CONTENT_MISMATCH"});
+  assert.throws(() => verifyStaticBrotli(source, brotliCompressSync(Buffer.alloc(1025, 97))), {code:"STATIC_BROTLI_VERIFICATION_FAILED"});
 });
 
 test("a failed build verification preserves the original asset and existing sidecar before any output write", t => {
