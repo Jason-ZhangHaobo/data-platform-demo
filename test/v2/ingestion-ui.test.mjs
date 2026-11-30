@@ -20,12 +20,16 @@ test("ingestion UI reflects actual server MySQL capability and never labels snap
 
 test("sync workbench keeps read-only reconciliation separate from explicit execution", async () => {
   const workbench = await readFile(new URL("../../web/src/IngestionWorkbench.tsx", import.meta.url), "utf8");
-  const read = workbench.slice(workbench.indexOf("async function readOriginalRun("), workbench.indexOf("function runTask()"));
-  const execute = workbench.slice(workbench.indexOf("function runTask()"), workbench.indexOf("function settleOriginalRun()"));
+  const run = workbench.indexOf("function runTask(");
+  assert(run > 0);
+  const read = workbench.slice(workbench.indexOf("async function readOriginalRun("), run);
+  const execute = workbench.slice(run, workbench.indexOf("function settleOriginalRun()"));
   assert.match(read, /readSyncRunRequest\(\{ request: path => api\(path\) \}, selection\)/);
   assert.doesNotMatch(read, /canWrite|\/run\x60|idempotencyKey|\.runs\.find/);
   assert.match(execute, /rememberOriginalRun\(selection\);\s+const run = await api<SyncRun>/);
   assert.match(execute, /idempotencyKey: selection\.requestKey/);
+  assert.match(execute, /resume && original \? original\.requestKey : crypto\.randomUUID\(\)/);
+  assert.match(workbench, /canWrite && mayResumeMirror && <button/);
   assert.match(workbench, /disabled=\{original\.reading \|\| originalOperationBusy\}/);
   assert.match(workbench, /runs=\{\[\{ id: original\.receipt\.run\.id, status: "SUCCEEDED" \}\]\}/);
   assert.match(workbench, /\{!original && <SyncRunSnapshotPanel/);

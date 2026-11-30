@@ -15,7 +15,7 @@ const env = {
   V2_MYSQL_SOURCE_SYNC_ENABLED: "true",
 };
 
-function loaderFor(rows, calls, failure) {
+function loaderFor(rows, calls, failure, {rowCount = rows.length, engine = "InnoDB"} = {}) {
   return async () => ({
     createConnection(config) {
       calls.push(["connect", config]);
@@ -23,17 +23,20 @@ function loaderFor(rows, calls, failure) {
       return {
         async query(statement) {
           calls.push(["query", statement]);
-          if (statement === "START TRANSACTION READ ONLY") return [];
+          if (["START TRANSACTION READ ONLY","SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"].includes(statement)) return [];
           if (statement === "SELECT VERSION() AS server_version")
             return [[{ server_version: "8.0.synthetic" }]];
           if (statement.sql?.startsWith("SELECT COUNT"))
-            return [[{ row_count: rows.length }]];
+            return [[{ row_count: rowCount }]];
           if (typeof statement === "object" && statement.sql.startsWith("SELECT *"))
             return [structuredClone(rows)];
           throw new Error("unexpected query");
         },
         async execute(statement, values) {
           calls.push(["execute", statement, values]);
+          if (statement.sql.includes("information_schema.TABLES")) return [[{
+            table_type:"BASE TABLE",engine,schema_name:"business_demo",server_uuid:"11111111-1111-4111-8111-111111111111",
+          }]];
           return [[
             { name: "position_id", type: "varchar", nullable: "NO", ordinal: 1 },
             { name: "market_value", type: "decimal(18,2)", nullable: "NO", ordinal: 2 },
@@ -99,6 +102,23 @@ test("server MySQL source enforces row limits and sanitizes connection failures"
     assert.equal(error.message.includes(env.V2_MYSQL_SOURCE_HOST), false);
     return true;
   });
+});
+
+test("mirror reads require matching counts and a transactional base table inside the same read-only snapshot", async () => {
+  const rows=[{position_id:"POS-001", market_value:"1000.00"}], calls=[];
+  const adapter=createServerMysqlSourceAdapter(env,{loader:loaderFor(rows,calls)});
+  const result=await adapter.readRows("synthetic_positions",{mirror:true});
+  assert.deepEqual(calls.slice(1,3),[
+    ["query","SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"],["query","START TRANSACTION READ ONLY"],
+  ]);
+  assert.equal(result.mirrorEvidence.complete,true);
+  assert.match(result.mirrorEvidence.sourceIdentity,/^[a-f0-9]{64}$/);
+  assert.equal(result.rowCount,1);
+  for (const [options,code] of [[{rowCount:2},"MYSQL_MIRROR_SNAPSHOT_INCOMPLETE"],
+    [{engine:"MyISAM"},"MYSQL_MIRROR_SOURCE_UNCONFIRMED"]]) {
+    const refused=createServerMysqlSourceAdapter(env,{loader:loaderFor(rows,[],undefined,options)});
+    await assert.rejects(refused.readRows("synthetic_positions",{mirror:true}),{code});
+  }
 });
 
 test("server MySQL source rejects oversized or unsupported row values", async () => {

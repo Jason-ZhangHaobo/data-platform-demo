@@ -1,6 +1,7 @@
 import { syncSnapshotDigest } from './sync-run-snapshot.mjs';
 
 export const standardSyncReceiptProtocol = 'shuduo-standard-sync-commit/v1';
+export const mysqlMirrorMode = 'INCREMENTAL_MIRROR';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -43,9 +44,11 @@ export function checkedStandardSyncReceipt(row, projectId) {
   if (!record(value)) throw invalid();
   const binding = value.binding;
   const retained = value.snapshotStatus === 'RETAINED';
+  const mirror = value.mode === mysqlMirrorMode;
   const fields = ['protocol', 'runId', 'targetTable', 'binding', 'mode', 'sourceType', 'requestHash', 'landedAt',
     ...counts, 'targetHash', 'snapshotStatus'];
   if (retained) fields.push('landingSnapshotHash');
+  if (mirror) fields.push('sourceIdentity');
   if (Object.hasOwn(value, 'watermark')) fields.push('watermark');
   if (
     !exact(value, fields) || value.protocol !== standardSyncReceiptProtocol ||
@@ -55,14 +58,17 @@ export function checkedStandardSyncReceipt(row, projectId) {
     (projectId !== undefined && binding.projectId !== projectId) ||
     !['taskId', 'sourceId', 'sourceRevisionId', 'metadataVersionId'].every(key => matches(binding[key], uuid)) ||
     !['configHash', 'sourceHash'].every(key => matches(binding[key], digest)) ||
-    !['FULL', 'INCREMENTAL_UPSERT'].includes(value.mode) ||
+    !['FULL', 'INCREMENTAL_UPSERT', mysqlMirrorMode].includes(value.mode) ||
     !['LOCAL_CSV', 'SERVER_MYSQL'].includes(value.sourceType) ||
+    (mirror && (value.sourceType !== 'SERVER_MYSQL' || !matches(value.sourceIdentity, digest) ||
+      !retained || Object.hasOwn(value, 'watermark'))) ||
     !matches(value.requestHash, digest) || !matches(value.targetHash, digest) ||
     typeof value.landedAt !== 'string' || !Number.isFinite(Date.parse(value.landedAt)) ||
     new Date(value.landedAt).toISOString() !== value.landedAt ||
     !counts.every(key => count(value[key])) ||
     value.readCount !== value.inserted + value.updated + value.unchanged || value.finalCount < value.readCount ||
-    (value.mode === 'FULL' ? value.finalCount !== value.inserted : value.deleted !== 0) ||
+    (value.mode === 'FULL' ? value.finalCount !== value.inserted :
+      mirror ? value.finalCount !== value.readCount : value.deleted !== 0) ||
     (retained ? !matches(value.landingSnapshotHash, digest) : value.snapshotStatus !== 'NOT_RETAINED_LIMIT') ||
     (Object.hasOwn(value, 'watermark') && typeof value.watermark !== 'string') ||
     !matches(row.receipt_hash, digest) || syncSnapshotDigest(value) !== row.receipt_hash

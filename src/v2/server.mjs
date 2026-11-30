@@ -7,6 +7,7 @@ import {nativeSyncReceiptPath,publicationBinding} from './native-sync-publicatio
 import { validSyncRunRequestKey } from "./sync-run-request.mjs";
 import {buildInputEvidence} from './input-evidence.mjs';
 import {changeHash} from './csv-changelog.mjs';
+import {mysqlMirrorMode} from './sync-standard-receipt.mjs';
 import {createQualityArchiveSource,qualityArchiveSelection} from './quality-source.mjs';
 import {frozenSchedulePreview} from './frozen-schedule-preview.mjs';
 import {runBudgetedPlanning} from './budgeted-planning.mjs';
@@ -1377,6 +1378,7 @@ export function createV2Server(options = {}) {
     options.serverMysqlAdapter ?? createServerMysqlSourceAdapter(env);
   const ingestion = new IngestionManager({
     allowChangelog:local&&!options.ingress,
+    allowMysqlMirror:local&&!options.ingress,
     store,
     landingStore,
     project: PROJECT,
@@ -2664,6 +2666,10 @@ export function createV2Server(options = {}) {
       if (path === "/api/v2/sync/tasks" && method === "POST") {
         const body = await readBody(req);
         if(!body||typeof body!=='object'||Array.isArray(body))throw fail(422,'同步任务配置须为对象');
+        if(body.mode===mysqlMirrorMode&&(!local||options.ingress||!isLoopbackRequest(req)))
+          throw fail(403,'MySQL 镜像任务仅在本机回环开放');
+        if(body.mode===mysqlMirrorMode&&Object.keys(body).some(key=>!['name','sourceId','sourceRevisionId','metadataVersionId','targetTable','mode','mapping','keyFields'].includes(key)))
+          throw fail(422,'MySQL 镜像只接受固定的源、目标及字段映射');
         if(body.mode==='INCREMENTAL_CHANGELOG'&&(!local||options.ingress||!isLoopbackRequest(req)))throw fail(403,'CSV变更任务仅在本机回环开放');
         if(body.mode==='INCREMENTAL_CHANGELOG'&&Object.keys(body).some(k=>!['name','sourceId','sourceRevisionId','metadataVersionId','targetTable','mode','mapping','keyFields','watermarkField','changeConfig'].includes(k)))throw fail(422,'变更任务含未支持的参数，不会忽略覆盖或删除控项');
         const
@@ -2730,8 +2736,9 @@ export function createV2Server(options = {}) {
         }
         if (method === "POST" && action === "run") {
           if(task.mode==='INCREMENTAL_CHANGELOG'&&(!local||options.ingress||!isLoopbackRequest(req)))throw fail(403,'CSV变更执行仅在本机回环开放');
+          if(task.mode===mysqlMirrorMode&&(!local||options.ingress||!isLoopbackRequest(req)))throw fail(403,'MySQL 镜像执行仅在本机回环开放');
           const runBody=await readBody(req);
-          if(task.mode==='INCREMENTAL_CHANGELOG'&&(!runBody||typeof runBody!=='object'||Array.isArray(runBody)||Object.keys(runBody).length))throw fail(422,'变更执行只使用原任务配置，不接受覆盖或重置参数');
+          if((task.mode==='INCREMENTAL_CHANGELOG'||task.mode===mysqlMirrorMode)&&(!runBody||typeof runBody!=='object'||Array.isArray(runBody)||Object.keys(runBody).length))throw fail(422,'删除同步只使用原任务配置，不接受覆盖或重置参数');
           const requestKey = text(req.headers["idempotency-key"], 1, 100),
             requestSignature = hash(
               JSON.stringify({

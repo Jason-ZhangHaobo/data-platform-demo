@@ -101,6 +101,7 @@ type SyncTask = {
   targetTable: string;
   mode: string;
   status: string;
+  lastRunId?: string;
   keyFields: string[];
   mapping?: Record<string,string>;
   watermarkField?: string;
@@ -116,6 +117,7 @@ type OriginalRun = {
   error?: string;
   showSnapshot?: boolean;
 };
+const mysqlMirrorMode = 'INCREMENTAL_MIRROR';
 const originalRunLabels = {
   SUCCEEDED: "同步已成功",
   FAILED: "同步失败已确认",
@@ -262,10 +264,15 @@ export function IngestionWorkbench({
   const originalOperationBusy = busy === "run-task" || busy === "settle-original-run";
   const waitingForOriginal = Boolean(original && !terminalReceipt(original.receipt));
   const hasOutstandingRun = selectedTask?.runs.some(run => ["RUNNING", "UNCONFIRMED"].includes(run.status));
+  const mayResumeMirror = selectedTask?.mode === mysqlMirrorMode && !!original?.receipt &&
+    original.receipt.state === 'UNCONFIRMED' && original.receipt.run.status === 'INTERRUPTED' &&
+    selectedTask.lastRunId === original.receipt.run.id;
+  const mirrorAvailable = localChangelog && sourceForTask?.sourceType === 'SERVER_MYSQL';
   const mappingDraft=mappingDrafts[taskSourceId]??(metadataForTask?newSyncMappingDraft(taskSourceId,metadataForTask):undefined);
   let changeProblem:string|undefined;
   if(taskMode===csvChangeMode){try{const cfg=csvChangeConfig({epochId:changeEpoch,operationField,sequenceField});if(!localChangelog||sourceForTask?.sourceType!=='LOCAL_CSV')throw Error('此模式仅支持本机CSV');const fields=new Set(metadataForTask?.columns.map(c=>c.name));if(!fields.has(cfg.operationField)||!fields.has(cfg.sequenceField))throw Error('请在当前源选择操作与序号字段');if(mappingDraft?.mapping[cfg.operationField]?.trim()||mappingDraft?.mapping[cfg.sequenceField]?.trim())throw Error('操作与序号字段仅作控制，目标映射须留空');}catch(cause){changeProblem=(cause as Error).message;}}
-  const mappingProblem=syncMappingProblem(mappingDraft,taskSourceId,metadataForTask)||changeProblem;
+  const mappingProblem=syncMappingProblem(mappingDraft,taskSourceId,metadataForTask)||changeProblem||
+    (taskMode===mysqlMirrorMode&&!mirrorAvailable?'请选择本机 MySQL 数据源。':undefined);
   useEffect(()=>{if(taskMode!==csvChangeMode||!mappingDraft)return;const d=mappingDraft;if(d.mapping[operationField]?.trim()||d.mapping[sequenceField]?.trim()||d.watermarkSource)setMappingDrafts(previous=>({...previous,[taskSourceId]:{...d,mapping:{...d.mapping,...(Object.hasOwn(d.mapping,operationField)?{[operationField]:''}:{}),...(Object.hasOwn(d.mapping,sequenceField)?{[sequenceField]:''}:{})},watermarkSource:undefined}}));},[taskMode,taskSourceId,metadataForTask?.id,operationField,sequenceField,mappingDraft]);
   const recoverableFailure = selectedTask?.mode!==csvChangeMode&&selectedTaskSource?.sourceType === "LOCAL_CSV" && lastRun?.status === "FAILED" &&
     (lastRun.errorCode ? ["SOURCE_REVISION_STALE","METADATA_STALE"].includes(lastRun.errorCode)
@@ -365,13 +372,15 @@ export function IngestionWorkbench({
       "create-task",
       async () => {
         if(!mappingDraft||mappingProblem)throw Error(mappingProblem??'请先配置字段映射。');
+        const {watermarkField,...fields}=syncTaskMappingFields(mappingDraft,taskSourceId,metadataForTask);
         const body={
           name: taskName,
           sourceId: taskSourceId,
           targetTable,
           mode: taskMode,
           ...(taskMode===csvChangeMode?{changeConfig:csvChangeConfig({epochId:changeEpoch,operationField,sequenceField})}:{}),
-          ...syncTaskMappingFields(mappingDraft,taskSourceId,metadataForTask),
+          ...fields,
+          ...(taskMode!==mysqlMirrorMode&&watermarkField?{watermarkField}:{}),
         };
         const signature=JSON.stringify(body);
         if(taskCreateRequest.current?.signature!==signature)taskCreateRequest.current={signature,key:crypto.randomUUID()};
@@ -415,12 +424,12 @@ export function IngestionWorkbench({
       if (originalReads.current.get(taskId) === token) originalReads.current.delete(taskId);
     }
   }
-  function runTask() {
-    if (!selectedTask || waitingForOriginal || hasOutstandingRun || recoverableFailure ||
+  function runTask(resume = false) {
+    if (!selectedTask || (resume ? !mayResumeMirror || !original : waitingForOriginal || hasOutstandingRun) || recoverableFailure ||
       originalReads.current.has(selectedTask.id)) return;
     const task = selectedTask;
     return action("run-task", async () => {
-      const selection = { taskId: task.id, requestKey: crypto.randomUUID() };
+      const selection = { taskId: task.id, requestKey: resume && original ? original.requestKey : crypto.randomUUID() };
       rememberOriginalRun(selection);
       const run = await api<SyncRun>(`/sync/tasks/${task.id}/run`, {}, { idempotencyKey: selection.requestKey });
       if (run?.taskId !== task.id || run.requestKey !== selection.requestKey || run.configHash !== task.configHash) {
@@ -651,6 +660,8 @@ export function IngestionWorkbench({
               original.error ? <p role="alert">{original.error} 可继续核对原请求。</p> :
               original.receipt ? <>
                 <p role="status"><strong>{originalRunLabels[original.receipt.state]}</strong> · 运行 <code>{original.receipt.run.id}</code></p>
+                {canWrite && mayResumeMirror && <button className="button" disabled={!!busy}
+                  onClick={() => void runTask(true)}>沿原编号恢复镜像</button>}
                 {original.receipt.state !== "UNCONFIRMED" && (originalReadCount !== undefined || originalFinalCount !== undefined) &&
                   <p>读取 {originalReadCount ?? "—"} 行 · 批次落地后 {originalFinalCount ?? "—"} 行</p>}
                 {original.receipt.state === "LANDING_COMMITTED" && <>
@@ -678,7 +689,8 @@ export function IngestionWorkbench({
             </aside>
             <section className="sync-detail">
               {selectedTask ? <>
-                <header className="sync-detail-head"><div><span className="eyebrow">{selectedTask.mode} · VERSION BOUND</span><h3>{selectedTask.name}</h3><p>{selectedTaskSource?.name} → {selectedTask.targetTable}</p></div><button className="button primary" onClick={runTask} disabled={!canWrite || !!busy || recoverableFailure || waitingForOriginal || hasOutstandingRun}>{busy === "run-task" ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}实际执行</button></header>
+                <header className="sync-detail-head"><div><span className="eyebrow">{selectedTask.mode===mysqlMirrorMode?'MySQL 快照镜像':selectedTask.mode}</span><h3>{selectedTask.name}</h3><p>{selectedTaskSource?.name} → {selectedTask.targetTable}</p></div><button className="button primary" onClick={() => void runTask()} disabled={!canWrite || !!busy || recoverableFailure || waitingForOriginal || hasOutstandingRun}>{busy === "run-task" ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}实际执行</button></header>
+                {selectedTask.mode===mysqlMirrorMode&&<p>每批按完整快照同步源端删除，并保留原批次快照。</p>}
                 {hasOutstandingRun && !original && <p role="status">有运行待核对，请先读取原执行回执。</p>}
                 <div className="sync-proof"><div><span>源版本</span><code>{selectedTask.sourceRevisionId.slice(0, 8)}</code></div><div><span>元数据版本</span><code>{selectedTask.metadataVersionId.slice(0, 8)}</code></div><div><span>主键</span><strong>{selectedTask.keyFields.join(", ")}</strong></div><div><span>{selectedTask.changeConfig?"精确序号字段":"水位"}</span><strong>{selectedTask.changeConfig?.sequenceField??selectedTask.watermarkField??"无"}</strong></div></div>
                 {selectedTask.changeConfig&&<section className="sync-change-info"><strong>CSV显式变更 · 非数据库CDC</strong><p>变更代号 {selectedTask.changeConfig.epochId.slice(0,8)} · {selectedTask.changeConfig.operationField} / {selectedTask.changeConfig.sequenceField}</p><button className="button" disabled={!canWrite||!!busy} onClick={()=>{setTaskMode(csvChangeMode);setChangeEpoch(selectedTask.changeConfig!.epochId);setOperationField(selectedTask.changeConfig!.operationField);setSequenceField(selectedTask.changeConfig!.sequenceField);setTargetTable(selectedTask.targetTable);setTaskName('下一批 · '+selectedTask.name.slice(0,65));setNotice('已复用变更代号与目标；请选择下一份已采集CSV，核对映射后创建新任务。');document.querySelector('.sync-create-panel')?.scrollIntoView({behavior:'smooth'});}}>复用此配置创建下一批</button></section>}
@@ -710,9 +722,13 @@ export function IngestionWorkbench({
           </div>
           <section className="sync-create-panel">
             <header><div><span className="eyebrow">MANUAL CONFIGURATION</span><h3>手动创建同步任务</h3></div><ArrowRight size={20} /></header>
-            <div><label>任务名称<input value={taskName} onChange={(event) => setTaskName(event.target.value)} /></label><label>可同步数据源<select value={taskSourceId} onChange={(event) => setTaskSourceId(event.target.value)}>{sources.filter((source) => source.supportsOfflineSync).map((source) => <option value={source.id} key={source.id}>{source.name} · V{source.currentRevision.revisionNumber}{source.currentMetadataId?"":" · 待采集元数据"}</option>)}</select></label><label>同步模式<select value={taskMode} onChange={(event) => setTaskMode(event.target.value)}><option value="FULL">FULL全量</option><option value="INCREMENTAL_UPSERT">{sourceForTask?.sourceType === "SERVER_MYSQL" ? "快照差异UPSERT（非CDC）" : "增量UPSERT"}</option>{localChangelog&&<option value="INCREMENTAL_CHANGELOG">CSV显式变更</option>}</select></label><label>目标表<input value={targetTable} onChange={(event) => setTargetTable(event.target.value)} /></label></div>
+            <div><label>任务名称<input value={taskName} onChange={(event) => setTaskName(event.target.value)} /></label><label>可同步数据源<select value={taskSourceId} onChange={(event) => {
+              setTaskSourceId(event.target.value);
+              if(taskMode===mysqlMirrorMode&&sources.find(source=>source.id===event.target.value)?.sourceType!=='SERVER_MYSQL')setTaskMode('FULL');
+            }}>{sources.filter((source) => source.supportsOfflineSync).map((source) => <option value={source.id} key={source.id}>{source.name} · V{source.currentRevision.revisionNumber}{source.currentMetadataId?"":" · 待采集元数据"}</option>)}</select></label><label>同步模式<select value={taskMode} onChange={(event) => setTaskMode(event.target.value)}><option value="FULL">FULL全量</option><option value="INCREMENTAL_UPSERT">{sourceForTask?.sourceType === "SERVER_MYSQL" ? "快照差异UPSERT（非CDC）" : "增量UPSERT"}</option>{localChangelog&&<option value="INCREMENTAL_CHANGELOG">CSV显式变更</option>}{mirrorAvailable&&<option value={mysqlMirrorMode}>MySQL 快照镜像（含删除）</option>}</select></label><label>目标表<input value={targetTable} onChange={(event) => setTargetTable(event.target.value)} /></label></div>
+            {taskMode===mysqlMirrorMode&&<p role="status">请选择没有历史任务的新目标。每次读取完整 InnoDB 快照，源表中已删除的持仓会同步从目标移除。</p>}
             {taskMode===csvChangeMode&&<section className="sync-change-config" aria-label="CSV变更控制配置"><h4>操作与精确序号</h4><p>仅本机CSV；首次必须是空的新目标和全UPSERT种子批，后续沿用同一变更代号。操作只接受UPSERT/DELETE，序号为规范非负整数文本。删除保留墓碑，旧事件不能复活仓位；冲突整批回滚。</p><div><label>操作源字段<select aria-label="变更操作字段" value={operationField} onChange={e=>setOperationField(e.target.value)}>{!metadataForTask?.columns.some(c=>c.name===operationField)&&<option value={operationField}>{operationField}（当前源缺少）</option>}{metadataForTask?.columns.map(c=><option key={c.name}>{c.name}</option>)}</select></label><label>精确序号源字段<select aria-label="变更序号字段" value={sequenceField} onChange={e=>setSequenceField(e.target.value)}>{!metadataForTask?.columns.some(c=>c.name===sequenceField)&&<option value={sequenceField}>{sequenceField}（当前源缺少）</option>}{metadataForTask?.columns.map(c=><option key={c.name}>{c.name}</option>)}</select></label></div><details><summary>变更代号 {changeEpoch.slice(0,8)}（同目标必须一致）</summary><input aria-label="变更代号" value={changeEpoch} onChange={e=>setChangeEpoch(e.target.value)}/><button className="button" onClick={()=>setChangeEpoch(crypto.randomUUID())}>为新目标生成新代号</button></details></section>}
-            <SyncTaskMappingEditor hideWatermark={taskMode===csvChangeMode} controlFields={taskMode===csvChangeMode?[operationField,sequenceField]:[]} draft={mappingDraft} sourceId={taskSourceId} metadata={metadataForTask} disabled={!canWrite||Boolean(busy)} onChange={draft=>setMappingDrafts(previous=>({...previous,[draft.sourceId]:draft}))}/>
+            <SyncTaskMappingEditor hideWatermark={taskMode===csvChangeMode||taskMode===mysqlMirrorMode} controlFields={taskMode===csvChangeMode?[operationField,sequenceField]:[]} draft={mappingDraft} sourceId={taskSourceId} metadata={metadataForTask} disabled={!canWrite||Boolean(busy)} onChange={draft=>setMappingDrafts(previous=>({...previous,[draft.sourceId]:draft}))}/>
             <footer><span>{mappingDraft?Object.values(mappingDraft.mapping).filter(value=>value.trim()).length:0}个映射字段 · {mappingDraft?.keySources.length??0}个主键 · 创建后尚未执行</span><button className="button" onClick={createTask} disabled={!canWrite || !metadataForTask || !!busy || Boolean(mappingProblem)}>创建版本化任务</button></footer>
           </section>
           </>}

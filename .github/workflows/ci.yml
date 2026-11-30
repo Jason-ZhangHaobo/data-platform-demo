@@ -50,7 +50,7 @@ jobs:
           CREATE USER 'shuduo_fixture_reader'@'127.0.0.1' IDENTIFIED BY '$reader_password';
           CREATE USER 'shuduo_fixture_writer'@'127.0.0.1' IDENTIFIED BY '$writer_password';
           GRANT SELECT ON \`shuduo\_ingestion\_test\`.* TO 'shuduo_fixture_reader'@'127.0.0.1';
-          GRANT CREATE, SELECT, INSERT, UPDATE, ALTER ON shuduo_ingestion_test.fixture_holdings TO 'shuduo_fixture_writer'@'127.0.0.1';
+          GRANT CREATE, SELECT, INSERT, UPDATE, ALTER, DELETE ON shuduo_ingestion_test.fixture_holdings TO 'shuduo_fixture_writer'@'127.0.0.1';
           SQL
           JAVA_HOME="${JAVA_HOME_17_X64:?Runner JDK 17 is required}" \
             V2_PYTHON="$(command -v python3)" \
