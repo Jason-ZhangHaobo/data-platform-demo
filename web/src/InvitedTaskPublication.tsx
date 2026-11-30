@@ -74,6 +74,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const latest=useRef({access,verified,workflow,checked,approval,saved,readError,reading});
   latest.current={access,verified,workflow,checked,approval,saved,readError,reading};
   const target=access.publicationTarget;
+  const observedWriteWindow=useRef(false);
   function activeWindow(){
     const {access,verified,readError}=latest.current,window=access.publicationTarget;
     return verified&&!readError&&access.publicationSupported&&window&&Date.now()<Date.parse(access.sessionExpiresAt??'')&&
@@ -81,7 +82,6 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   }
   const closeReview=useCallback(()=>{setReview(undefined);setSection('');setChecked({});setApproval(undefined);},[]);
   const dismiss=()=>{closeReview();requestAnimationFrame(()=>reviewButton.current?.focus());};
-  useEffect(()=>{closeReview();},[closeReview,target?.startsAt,target?.expiresAt,target?.taskId,target?.packageDigest,target?.verificationId]);
 
   const readSaved=useCallback(async():Promise<Saved>=>{
     setReading(true);
@@ -138,6 +138,12 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     void publicationReader.refresh();
     return()=>{mounted.current=false;publicationReader.close();reader.current=undefined;};
   },[readSaved,closeReview,deliveryId,exact,source.contextId,source.requestId]);
+  useEffect(()=>{
+    const closed=observedWriteWindow.current&&!target;
+    observedWriteWindow.current=Boolean(target);
+    closeReview();
+    if(closed)void load();
+  },[closeReview,load,target?.startsAt,target?.expiresAt,target?.taskId,target?.packageDigest,target?.verificationId]);
 
   const release=saved?.history.release,queued=approval?.background?.state==='QUEUED'||saved?.approval?.background?.state==='QUEUED';
   const consumptionSource=useMemo(()=>release?{sourceKind:'AGENT' as const,scope:'PRIVATE_CLOUD_TEST' as const,
