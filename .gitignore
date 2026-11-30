@@ -17,6 +17,7 @@ __pycache__/
 *.py[cod]
 v2-function.zip
 v2-spark-worker.zip
+/scripts/mysql-cdc-lab/target/
 # Machine-local operations and deployment evidence: never publish cloud identifiers.
 scripts/update-v2-control-code.py
 scripts/verify-v2-private-run-log.py

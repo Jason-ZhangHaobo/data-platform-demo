@@ -12,7 +12,7 @@ LOCAL_CSV 读取仓库中的虚构证券文件；SERVER_MYSQL 使用服务端只
 6. FULL在事务内替换目标；INCREMENTAL_UPSERT逐键区分新增、更新、未变化，批内重复主键整批回滚。
 7. 运行先写RUNNING平台记录，再写独立`v2-landing.sqlite`；终态保存读写计数、源/目标摘要、水位、耗时和失败。
 8. 相同幂等键/签名返回原终态运行；不同签名冲突，运行中或中断状态不自动重写。
-9. SERVER_MYSQL 在同一只读事务中读取源行及对应表结构，核对任务绑定的元数据后才写入目标。默认读取上限为 5,000 行、4 MiB。FULL 用该快照替换目标，INCREMENTAL_UPSERT 按主键与目标对照并合并。该机制读取有界快照，源端日志 CDC 待实现。
+9. SERVER_MYSQL 在同一只读事务中读取源行及对应表结构，核对任务绑定的元数据后才写入目标。默认读取上限为 5,000 行、4 MiB。FULL 用该快照替换目标，INCREMENTAL_UPSERT 按主键与目标对照并合并。日志变更批次走独立的 Debezium 归档入口。
 
 ## 用真实 MySQL 复核持仓同步
 
@@ -33,7 +33,7 @@ CI 的 `Verify MySQL source ingestion on the runner` 在独立 MySQL 8 测试库
 
 目标、当前运行标记、批次留存快照和落地回执在同一事务提交。来源变化、读不全、历史快照空间不足或当前目标被改动时，该次事务回滚。工作台显示删除数量和最终行数。完成的原请求始终读回原批次。已中断且尚无提交回执时，可在核对后按原请求编号恢复；已有落地回执时可直接补记。
 
-API 模式为 `INCREMENTAL_MIRROR`，CLI 用 `--mode mirror`，MCP 的 `sync_task_create` 使用相同模式和版本绑定。示例和验收均使用虚构证券持仓。运行方式为有界快照比对，MySQL 日志 CDC 另行验收。
+API 模式为 `INCREMENTAL_MIRROR`，CLI 用 `--mode mirror`，MCP 的 `sync_task_create` 使用相同模式和版本绑定。示例和验收均使用虚构证券持仓。运行方式为有界快照比对。[Debezium 日志归档](m4b-realtime.md#从归档接入已提交的-mysql-事务)
 
 ## 实际本机证据
 

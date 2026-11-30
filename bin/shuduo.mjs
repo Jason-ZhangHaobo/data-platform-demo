@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import {readNativeSyncPublication,submitNativeSyncPublication} from '../src/v2/native-sync-publication-client.mjs';
 import {exportMemberSecurityCsv,exportSecureQueryCsv} from '../src/v2/security-export-client.mjs';
+import {prepareMysqlCdcCsv} from '../src/v2/mysql-cdc-journal.mjs';
 import {prepareAgentCalendar,agentDeliveryWorkflowPath,agentCalendarRequestWorkflowPath} from '../src/v2/agent-calendar-client.mjs';
 import {readPackageInputCheck} from '../src/v2/package-input-check-client.mjs';
 import {readNativeSyncReview} from '../src/v2/native-sync-review-client.mjs';
@@ -249,6 +250,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo sources revision --id ID --file positions_schema_change.csv
   shuduo sync list
   shuduo sync create --name 名称 --source-id ID --target-table raw_positions --mode full|incremental|changelog|mirror --mapping from:to,... --keys position_id [--watermark trade_date] [--source-revision-id ID --metadata-version-id ID] [--change-epoch UUID --operation-field op --sequence-field seq] [--request-id UUID]
+  shuduo sync prepare-cdc --archive PATH --source-config PATH --kind SNAPSHOT|CHANGES --out-file PATH
   shuduo sync run --id ID [--request-id UUID]
   shuduo sync run-request --id TASK_UUID --request-id KEY
   shuduo sync settle-request --id TASK_UUID --request-id KEY --run-id RUN_UUID --receipt-hash SHA256 --confirm
@@ -1381,6 +1383,20 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         result = await client.request(path, { method:"POST", body:{ confirm:true,
           basisDigest:required(parsed.options,"basis_digest"), mapping:mapping(required(parsed.options,"mapping")) } });
       }
+    }
+    else if (resource === "sync" && action === "prepare-cdc") {
+      const archive=required(parsed.options,"archive"),config=required(parsed.options,"source_config"),
+        outFile=required(parsed.options,"out_file");
+      for (const [path,limit] of [[archive,2*1024*1024],[config,4096]]) {
+        const stat=lstatSync(path);
+        if(!stat.isFile()||stat.size>limit)throw Error("CDC 输入须为有效大小的本机普通文件");
+      }
+      if(lstatSync(outFile,{throwIfNoEntry:false}))throw Error("目标文件已存在，原文件未覆盖");
+      const decode=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
+      const {csv,receipt}=prepareMysqlCdcCsv(decode.decode(readFileSync(archive)),JSON.parse(decode.decode(readFileSync(config))),
+        required(parsed.options,"kind"));
+      saveNewAttachment(outFile,csv);
+      result={...receipt,saved:true};
     }
     else if (resource === "sync" && action === "create") {
       const mode = required(parsed.options, "mode");
