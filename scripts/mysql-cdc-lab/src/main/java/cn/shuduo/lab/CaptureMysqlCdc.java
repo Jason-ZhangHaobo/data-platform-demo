@@ -23,8 +23,12 @@ public final class CaptureMysqlCdc {
 
     public static void main(String[] args) throws Exception {
         Path root = Path.of(args[0]).toAbsolutePath();
+        Path journal = Path.of(args[1]).toAbsolutePath();
+        boolean resume = "resume".equals(args[2]);
         String password = System.getenv("SHUDUO_CDC_CAPTURE_PASSWORD");
-        if (password == null || password.isBlank() || !Files.isDirectory(root)) {
+        if (password == null || password.isBlank() || !Files.isDirectory(root) || !Files.isDirectory(journal)
+                || resume != Files.isRegularFile(root.resolve("offsets"))
+                || (resume && !Files.isRegularFile(root.resolve("schema-history")))) {
             throw new IllegalArgumentException("Fixture directory and capture credential required");
         }
         var config = new Properties();
@@ -66,12 +70,15 @@ public final class CaptureMysqlCdc {
                                 JsonNode decoded = JSON.readTree(event.value());
                                 JsonNode payload = decoded.has("payload") ? decoded.get("payload") : decoded;
                                 boolean snapshot = "r".equals(payload.path("op").asText());
-                                append(root.resolve(snapshot ? "seed.jsonl" : "changes.jsonl"), payload);
+                                if (snapshot && resume) {
+                                    throw new IllegalStateException("Resumed connector unexpectedly emitted a new snapshot");
+                                }
+                                append(journal.resolve(snapshot ? "seed.jsonl" : "changes.jsonl"), payload);
                                 if (snapshot && "last".equals(payload.path("source").path("snapshot").asText())) {
                                     seedReady = true;
                                 }
                                 if (TX.equals(event.destination()) && "END".equals(payload.path("status").asText())
-                                        && commits.incrementAndGet() == 2) {
+                                        && commits.incrementAndGet() == 1) {
                                     changesReady = true;
                                 }
                             }
@@ -81,17 +88,17 @@ public final class CaptureMysqlCdc {
                         committer.markProcessed(event);
                     }
                     committer.markBatchFinished();
-                    if (seedReady) marker(root.resolve("seed-ready"));
-                    if (changesReady) marker(root.resolve("changes-ready"));
+                    if (seedReady) marker(journal.resolve("seed-ready"));
+                    if (changesReady) marker(journal.resolve("changes-ready"));
                 }).build();
         try {
             var future = executor.submit(engine);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(100);
-            while (!future.isDone() && !Files.exists(root.resolve("stop")) && System.nanoTime() < deadline) {
+            while (!future.isDone() && !Files.exists(journal.resolve("stop")) && System.nanoTime() < deadline) {
                 Thread.sleep(100);
             }
-            if (!Files.exists(root.resolve("stop")) || commits.get() != 2) {
-                throw new IllegalStateException("Fixture did not capture two committed database transactions");
+            if (!Files.exists(journal.resolve("stop")) || commits.get() != 1) {
+                throw new IllegalStateException("Fixture did not capture the expected committed database transaction");
             }
             engine.close();
             future.get(12, TimeUnit.SECONDS);

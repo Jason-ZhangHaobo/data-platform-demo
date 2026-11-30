@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync,mkdtempSync,readFileSync,rmSync,statSync,writeFileSync } from 'node:fs';
+import { existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,statSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { runV2Cli } from '../../bin/shuduo.mjs';
 import { parseCsv } from '../../src/v2/ingestion.mjs';
 import { prepareMysqlCdcCsv } from '../../src/v2/mysql-cdc-journal.mjs';
+import { createV2Server } from '../../src/v2/server.mjs';
+import { V2Client } from '../../src/v2/client.mjs';
 
 const config={epochId:'44444444-4444-4444-8444-444444444444',connectorName:'shuduo_cdc',database:'fixture_db',
   table:'positions',logPrefix:'mysql-bin'};
@@ -71,4 +73,56 @@ test('the local archive command never writes incomplete results or replaces a pr
   assert(!Object.hasOwn(JSON.parse(out[0]),'csv'));
   assert.equal(await run(),1);
   assert.equal(readFileSync(output,'utf8'),bytes);
+});
+
+test('apply-cdc durably recovers a lost write receipt and refuses to overtake a pending or completed batch',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'shuduo-apply-cdc-')), fixtureDir=join(root,'sources');
+  mkdirSync(fixtureDir,{mode:0o700});
+  const app=createV2Server({root,fixtureRoot:fixtureDir,env:{V2_LOCAL_DEVELOPMENT:'true',V2_RELEASE_SCHEDULER_MODE:'DISABLED'}});
+  t.after(async()=>{app.server.closeAllConnections();await new Promise(done=>app.server.close(done));
+    app.dispose();app.store.close();rmSync(root,{force:true,recursive:true});});
+  await new Promise(done=>app.server.listen(0,'127.0.0.1',done));
+  const client=new V2Client({baseUrl:'http://127.0.0.1:'+app.server.address().port+'/api/v2',client:'cli'});
+  const seed=join(root,'seed.jsonl'), delta=join(root,'delta.jsonl'), next=join(root,'next.jsonl'),
+    checkpoint=join(root,'checkpoint.json'),binding=join(root,'binding.json');
+  writeFileSync(seed,jsonl([s1,s2])); writeFileSync(delta,jsonl(archive)); writeFileSync(binding,JSON.stringify(config));
+  writeFileSync(next,jsonl([tx('tx-2'),
+    change('tx-2',1,'u',holdings('POS-1'),{...holdings('POS-1'),market_value:'3000.15'},155),
+    end('tx-2',1)]));
+  const apply=async(kind,input,{connector=client,status=0}={})=>{
+    const out=[],errors=[];
+    assert.equal(await runV2Cli(['sync','apply-cdc','--source-config',binding,'--archive',input,'--kind',kind,
+      '--fixture-dir',fixtureDir,'--target-table','journal_positions','--checkpoint',checkpoint],
+    {},{client:connector,output:line=>out.push(line),error:line=>errors.push(line)}),status,errors.join(' '));
+    return status===0?JSON.parse(out[0]):errors.join(' ');
+  };
+  const initial=await apply('SNAPSHOT',seed);
+  assert.equal(initial.finalRows,2);
+  assert.equal(statSync(checkpoint).mode&0o777,0o600);
+  let lost;
+  assert.match(await apply('CHANGES',delta,{status:1,connector:{baseUrl:client.baseUrl,projectId:client.projectId,
+    async request(path,options){
+      const result=await client.request(path,options);
+      if(options?.method==='POST'&&path.endsWith('/run')){lost=result;throw Error('fixture response lost after commit');}
+      return result;
+    },
+  }}),/fixture response lost/);
+  assert.match(await apply('CHANGES',next,{status:1}),/相同的归档/);
+  const recovered=await apply('CHANGES',delta);
+  assert.equal(recovered.runId,lost.id);
+  assert.equal(recovered.recoveredOriginal,true);
+  assert.equal(recovered.deleted,1);
+  const last=await apply('CHANGES',next);
+  assert.equal(last.finalRows,1);
+  assert.equal((await apply('CHANGES',delta)).runId,lost.id);
+  const rows=await client.request('/sync/targets/journal_positions/rows');
+  assert.deepEqual(rows.map(row=>[row.position_id,row.market_value]),[['POS-1','3000.15']]);
+  const rejectedTask='/sync/tasks/'+recovered.taskId+'/run';
+  await assert.rejects(client.request(rejectedTask,{method:'POST',body:{expectedPreviousRunId:initial.runId}}),
+    {status:409,code:'CHANGE_PREVIOUS_RUN_CHANGED'});
+  const tasks=(await client.request('/sync/tasks')).filter(task=>task.targetTable==='journal_positions');
+  assert.equal(tasks.length,3);
+  assert(tasks.every(task=>task.runs.length===1));
+  const original=await client.request('/sync/tasks/'+initial.taskId+'/runs/'+initial.runId+'/snapshot');
+  assert.equal(original.rows.length,2);
 });
