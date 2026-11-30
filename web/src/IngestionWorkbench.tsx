@@ -88,6 +88,8 @@ type SyncRun = {
   durationMs: number;
   error?: string;
   errorCode?: string;
+  contractCheck?: { status: string; evaluatedRows?: number; rowFailureCount?: number; missing?: string[];
+    typeMismatch?: { field: string }[]; unexpected?: string[]; nullViolations?: string[]; freshnessPassed?: boolean };
   requestKey?:string;configHash?:string;taskId?:string;
   deleted?:number;changeState?:{epochId:string;changeStateHash:string;appliedEvents:number;deleteEvents:number;duplicateEvents:number;staleEvents:number};
   actualExecution: boolean;
@@ -106,6 +108,7 @@ type SyncTask = {
   mapping?: Record<string,string>;
   watermarkField?: string;
   configHash: string;
+  contractSelection?: {contractId:string;versionId:string};
   changeConfig?:{epochId:string;operationField:string;sequenceField:string};
   recovery?: { previousTaskId:string; failedRunId:string; basisDigest:string };
   runs: SyncRun[];
@@ -214,6 +217,10 @@ export function IngestionWorkbench({
     [taskSourceId, setTaskSourceId] = useState(""),
     [targetTable, setTargetTable] = useState("raw_positions_review");
   const [mappingDrafts,setMappingDrafts]=useState<Record<string,SyncMappingDraft>>({});
+  const [contractOptions,setContractOptions]=useState<{
+    scope:string; items:{id:string;name:string;currentVersion:{id:string;versionNumber:number}}[];
+  }>();
+  const [contractChoice,setContractChoice]=useState<{scope:string;contractId:string;versionId:string}>();
   const [changeEpoch,setChangeEpoch]=useState<string>(()=>crypto.randomUUID()),[operationField,setOperationField]=useState('op'),[sequenceField,setSequenceField]=useState('seq');
   const [originalLink] = useState(() => {
     try {
@@ -270,6 +277,10 @@ export function IngestionWorkbench({
     selectedTask.lastRunId === original.receipt.run.id;
   const mirrorAvailable = localChangelog && sourceForTask?.sourceType === 'SERVER_MYSQL';
   const mappingDraft=mappingDrafts[taskSourceId]??(metadataForTask?newSyncMappingDraft(taskSourceId,metadataForTask):undefined);
+  const contractScope=sourceForTask?.sourceType==='SERVER_MYSQL' && ['FULL','INCREMENTAL_UPSERT'].includes(taskMode) && targetTable
+    ? JSON.stringify([taskSourceId,taskMode,targetTable]) : '';
+  const currentContract=contractScope && contractChoice?.scope===contractScope ? contractChoice : undefined;
+  const currentContractOptions=contractScope && contractOptions?.scope===contractScope ? contractOptions.items : undefined;
   let changeProblem:string|undefined;
   if(taskMode===csvChangeMode){try{const cfg=csvChangeConfig({epochId:changeEpoch,operationField,sequenceField});if(!localChangelog||sourceForTask?.sourceType!=='LOCAL_CSV')throw Error('此模式仅支持本机CSV');const fields=new Set(metadataForTask?.columns.map(c=>c.name));if(!fields.has(cfg.operationField)||!fields.has(cfg.sequenceField))throw Error('请在当前源选择操作与序号字段');if(mappingDraft?.mapping[cfg.operationField]?.trim()||mappingDraft?.mapping[cfg.sequenceField]?.trim())throw Error('操作与序号字段仅作控制，目标映射须留空');}catch(cause){changeProblem=(cause as Error).message;}}
   const mappingProblem=syncMappingProblem(mappingDraft,taskSourceId,metadataForTask)||changeProblem||
@@ -381,6 +392,7 @@ export function IngestionWorkbench({
           sourceId: taskSourceId,
           targetTable,
           mode: taskMode,
+          ...(currentContract?{contractSelection:{contractId:currentContract.contractId,versionId:currentContract.versionId}}:{}),
           ...(taskMode===csvChangeMode?{changeConfig:csvChangeConfig({epochId:changeEpoch,operationField,sequenceField})}:{}),
           ...fields,
           ...(taskMode!==mysqlMirrorMode&&watermarkField?{watermarkField}:{}),
@@ -694,6 +706,7 @@ export function IngestionWorkbench({
               {selectedTask ? <>
                 <header className="sync-detail-head"><div><span className="eyebrow">{selectedTask.mode===mysqlMirrorMode?'MySQL 快照镜像':selectedTask.mode}</span><h3>{selectedTask.name}</h3><p>{selectedTaskSource?.name} → {selectedTask.targetTable}</p></div><button className="button primary" onClick={() => void runTask()} disabled={!canWrite || !!busy || recoverableFailure || waitingForOriginal || hasOutstandingRun}>{busy === "run-task" ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}实际执行</button></header>
                 {selectedTask.mode===mysqlMirrorMode&&<p>每批按完整快照同步源端删除，并保留原批次快照。</p>}
+                {selectedTask.contractSelection&&<p>落地契约版本 <code>{selectedTask.contractSelection.versionId.slice(0,8)}</code></p>}
                 {hasOutstandingRun && !original && <p role="status">有运行待核对，请先读取原执行回执。</p>}
                 <div className="sync-proof"><div><span>源版本</span><code>{selectedTask.sourceRevisionId.slice(0, 8)}</code></div><div><span>元数据版本</span><code>{selectedTask.metadataVersionId.slice(0, 8)}</code></div><div><span>主键</span><strong>{selectedTask.keyFields.join(", ")}</strong></div><div><span>{selectedTask.changeConfig?"精确序号字段":"水位"}</span><strong>{selectedTask.changeConfig?.sequenceField??selectedTask.watermarkField??"无"}</strong></div></div>
                 {selectedTask.changeConfig&&<section className="sync-change-info"><strong>变更批次 · CSV 落地</strong><p>变更代号 {selectedTask.changeConfig.epochId.slice(0,8)} · {selectedTask.changeConfig.operationField} / {selectedTask.changeConfig.sequenceField}</p><button className="button" disabled={!canWrite||!!busy} onClick={()=>{setTaskMode(csvChangeMode);setChangeEpoch(selectedTask.changeConfig!.epochId);setOperationField(selectedTask.changeConfig!.operationField);setSequenceField(selectedTask.changeConfig!.sequenceField);setTargetTable(selectedTask.targetTable);setTaskName('下一批 · '+selectedTask.name.slice(0,65));setNotice('已复用变更代号与目标；请选择下一份已采集CSV，核对映射后创建新任务。');document.querySelector('.sync-create-panel')?.scrollIntoView({behavior:'smooth'});}}>复用此配置创建下一批</button></section>}
@@ -703,6 +716,15 @@ export function IngestionWorkbench({
                     {validSyncRunRequestKey(run.requestKey) && !waitingForOriginal &&
                       <button className="button" disabled={original?.reading || originalOperationBusy}
                         onClick={() => void readOriginalRun({ taskId: selectedTask.id, requestKey: run.requestKey! })}>核对此请求</button>}
+                    {run.contractCheck&&<small>
+                      候选契约 {run.contractCheck.status==='PASSED'?'通过':run.contractCheck.status==='FAILED'?'未通过':'待核对'}
+                      {run.contractCheck.evaluatedRows!==undefined&&` · 检查 ${run.contractCheck.evaluatedRows} 行 · ${run.contractCheck.rowFailureCount} 行未通过`}
+                      {!!run.contractCheck.nullViolations?.length&&` · 缺值 ${run.contractCheck.nullViolations.join('、')}`}
+                      {!!run.contractCheck.missing?.length&&` · 缺少字段 ${run.contractCheck.missing.join('、')}`}
+                      {!!run.contractCheck.typeMismatch?.length&&` · 类型不符 ${run.contractCheck.typeMismatch.map(item=>item.field).join('、')}`}
+                      {!!run.contractCheck.unexpected?.length&&` · 额外字段 ${run.contractCheck.unexpected.join('、')}`}
+                      {run.contractCheck.freshnessPassed===false&&' · 落地时效未达标'}
+                    </small>}
                   </article>)}
                 </div>
                 {!original && <SyncRunSnapshotPanel key={selectedTask.id} api={api} taskId={selectedTask.id} runs={selectedTask.runs}/>}
@@ -732,6 +754,23 @@ export function IngestionWorkbench({
             {taskMode===mysqlMirrorMode&&<p role="status">请选择没有历史任务的新目标。每次读取完整 InnoDB 快照，源表中已删除的持仓会同步从目标移除。</p>}
             {taskMode===csvChangeMode&&<section className="sync-change-config" aria-label="CSV变更控制配置"><h4>操作与精确序号</h4><p>仅本机CSV；首次必须是空的新目标和全UPSERT种子批，后续沿用同一变更代号。操作只接受UPSERT/DELETE，序号为规范非负整数文本。删除保留墓碑，旧事件不能复活仓位；冲突整批回滚。</p><div><label>操作源字段<select aria-label="变更操作字段" value={operationField} onChange={e=>setOperationField(e.target.value)}>{!metadataForTask?.columns.some(c=>c.name===operationField)&&<option value={operationField}>{operationField}（当前源缺少）</option>}{metadataForTask?.columns.map(c=><option key={c.name}>{c.name}</option>)}</select></label><label>精确序号源字段<select aria-label="变更序号字段" value={sequenceField} onChange={e=>setSequenceField(e.target.value)}>{!metadataForTask?.columns.some(c=>c.name===sequenceField)&&<option value={sequenceField}>{sequenceField}（当前源缺少）</option>}{metadataForTask?.columns.map(c=><option key={c.name}>{c.name}</option>)}</select></label></div><details><summary>变更代号 {changeEpoch.slice(0,8)}（同目标必须一致）</summary><input aria-label="变更代号" value={changeEpoch} onChange={e=>setChangeEpoch(e.target.value)}/><button className="button" onClick={()=>setChangeEpoch(crypto.randomUUID())}>为新目标生成新代号</button></details></section>}
             <SyncTaskMappingEditor hideWatermark={taskMode===csvChangeMode||taskMode===mysqlMirrorMode} controlFields={taskMode===csvChangeMode?[operationField,sequenceField]:[]} draft={mappingDraft} sourceId={taskSourceId} metadata={metadataForTask} disabled={!canWrite||Boolean(busy)} onChange={draft=>setMappingDrafts(previous=>({...previous,[draft.sourceId]:draft}))}/>
+            {contractScope&&<section className="sync-change-config" aria-label="落地前契约">
+              <h4>落地前契约</h4>
+              <p>可为目标绑定一个已登记版本，逐批检查候选结果。</p>
+              <button className="button" type="button" disabled={!!busy||!canWrite} onClick={()=>void action("contract-choices",async()=>{
+                const matches=await api<{id:string;name:string;assetId:string;currentVersion:{id:string;versionNumber:number}}[]>("/contracts");
+                setContractOptions({scope:contractScope,items:matches.filter(item=>item.assetId==="landing:"+targetTable&&item.currentVersion)});
+              },"已读取目标契约")}>读取目标契约</button>
+              {currentContractOptions&&<label>落地契约版本<select value={currentContract?.versionId??""} disabled={!!busy||!canWrite}
+                onChange={event=>{
+                  const picked=currentContractOptions.find(item=>item.currentVersion.id===event.target.value);
+                  setContractChoice(picked?{scope:contractScope,contractId:picked.id,versionId:picked.currentVersion.id}:undefined);
+                }}>
+                <option value="">无绑定</option>
+                {currentContractOptions.map(item=><option value={item.currentVersion.id} key={item.id}>{item.name} · V{item.currentVersion.versionNumber}</option>)}
+              </select></label>}
+              {currentContractOptions?.length===0&&<p role="status">此目标暂无可用的数据契约。</p>}
+            </section>}
             <footer><span>{mappingDraft?Object.values(mappingDraft.mapping).filter(value=>value.trim()).length:0}个映射字段 · {mappingDraft?.keySources.length??0}个主键 · 创建后尚未执行</span><button className="button" onClick={createTask} disabled={!canWrite || !metadataForTask || !!busy || Boolean(mappingProblem)}>创建版本化任务</button></footer>
           </section>
           </>}

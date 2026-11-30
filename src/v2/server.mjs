@@ -1442,6 +1442,7 @@ export function createV2Server(options = {}) {
     project: PROJECT,
     now: options.now,
   });
+  if (local && !options.ingress) ingestion.dataContracts = dataContracts;
   const serviceContractGates=createServiceContractGates({store,project:PROJECT,contracts:dataContracts,businessStore,now:options.now});
   dataServices.contractGate=serviceContractGates;
   if(privateServiceRoutes)privateServiceRoutes.manager.contractGate=serviceContractGates;
@@ -2679,6 +2680,8 @@ export function createV2Server(options = {}) {
       }
       if (path === "/api/v2/sync/tasks" && method === "POST") {
         const body = await readBody(req);
+        if (body?.contractSelection !== undefined && (!local || options.ingress || !isLoopbackRequest(req) || !workspaceReadActor(req)))
+          throw fail(403, "同步契约仅供本机工程师绑定");
         if(!body||typeof body!=='object'||Array.isArray(body))throw fail(422,'同步任务配置须为对象');
         if(body.mode===mysqlMirrorMode&&(!local||options.ingress||!isLoopbackRequest(req)))
           throw fail(403,'MySQL 镜像任务仅在本机回环开放');

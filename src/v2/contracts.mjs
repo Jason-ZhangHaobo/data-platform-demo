@@ -162,7 +162,7 @@ export class DataContractManager {
         .filter((item) => item.contractId === contract.id),
       checks = this.store
         .list("data_contract_check", this.project)
-        .filter((item) => item.contractId === contract.id && item.trigger !== "DATA_SERVICE_GATE"),
+        .filter((item) => item.contractId === contract.id && !["DATA_SERVICE_GATE","SYNC_CONTRACT_GATE"].includes(item.trigger)),
       alerts = this.store
         .list("data_contract_alert", this.project)
         .filter((item) => item.contractId === contract.id);
@@ -425,7 +425,9 @@ export class DataContractManager {
         actualMetadata: true,
         actualRows,
         requiredFieldCount:version.fields.filter(field=>field.nullable===false).length,
-        ...(evidence?{trigger:'DATA_SERVICE_GATE',assetVersionId:asset.versionId,freshnessBasis:evidence.freshnessBasis,freshnessClockSkewDetected}:{}),
+        ...(evidence?{trigger:evidence.syncPolicyHash?'SYNC_CONTRACT_GATE':'DATA_SERVICE_GATE',
+          ...(evidence.syncPolicyHash ? {syncPolicyHash:evidence.syncPolicyHash} : {}),
+          assetVersionId:asset.versionId,freshnessBasis:evidence.freshnessBasis,freshnessClockSkewDetected}:{}),
       });
     if (failed && !evidence)
       this.store.create("data_contract_alert", this.project, {
@@ -453,7 +455,9 @@ export class DataContractManager {
           recoveryCheckId: check.id,
           resolvedAt: new Date(this.now()).toISOString(),
         });
-    return { contract: this.detail(contract.id), check };
+    // A pending landing transaction already supplies the candidate table and
+    // rows. Do not rebuild the current asset catalogue from that transaction.
+    return evidence?.syncPolicyHash ? { check } : { contract: this.detail(contract.id), check };
   }
 
   agentContext() {

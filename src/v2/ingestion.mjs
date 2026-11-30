@@ -40,9 +40,9 @@ const canonical = (value) =>
 const stableHash = (value) => hash(canonical(value));
 export const ingestionSchemaHash = columns => stableHash(columns.map(({ name, type, nullable }) => ({ name, type, nullable })));
 export function ingestionTaskConfigHash({sourceRevisionId,sourceType,metadataVersionId,targetTable,mode,mapping,keyFields,
-    watermarkField,changeConfig,changeSpecHash}) {
+    watermarkField,changeConfig,changeSpecHash,contractSelection}) {
   return stableHash({sourceRevisionId,sourceType,metadataVersionId,targetTable,mode,mapping,keyFields,watermarkField,
-    ...(changeConfig ? {changeConfig,changeSpecHash} : {})});
+    ...(changeConfig ? {changeConfig,changeSpecHash} : {}), ...(contractSelection ? {contractSelection} : {})});
 }
 
 // Legacy MySQL scans recorded only DECIMAL. Compare those frozen columns at
@@ -239,7 +239,7 @@ export class LandingStore {
     this.mutationListener = listener;
   }
 
-  sync({ targetTable, mode, rows, mapping, keyFields, sourceHash, syncedAt, runId, snapshotBinding,changeConfig,changeGuard,standardExecution,mysqlMirror,expectedTarget }) {
+  sync({ targetTable, mode, rows, mapping, keyFields, sourceHash, syncedAt, runId, snapshotBinding,changeConfig,changeGuard,standardExecution,mysqlMirror,expectedTarget,checkContract }) {
     const target = identifier(targetTable, "目标表"),
       normalizedMapping = normalizeMapping(mapping),
       keys = normalizeKeys(keyFields, normalizedMapping),
@@ -329,6 +329,7 @@ export class LandingStore {
       }
       finalRows = this.readTable(target);
       targetHash = landingHash(finalRows);
+      const contractCheckId = checkContract?.(finalRows, targetHash);
       if (runId) this.db.prepare(
         "INSERT INTO landing_commits VALUES(?,?,?) ON CONFLICT(target_table) DO UPDATE SET run_id=excluded.run_id,target_hash=excluded.target_hash",
       ).run(target, runId, targetHash);
@@ -359,6 +360,7 @@ export class LandingStore {
           landedAt: new Date(standardExecution.now()).toISOString(), readCount: rows.length,
           inserted, updated, unchanged, deleted, finalCount: finalRows.length, targetHash, ...snapshotReceipt,
           ...(mirror ? { sourceIdentity: mysqlMirror.sourceIdentity } : {}),
+          ...(contractCheckId ? { contractCheckId } : {}),
           ...(standardExecution.watermark === undefined ? {} : { watermark: standardExecution.watermark }) };
         const row = { run_id: runId, target_table: target, payload: canonical(receipt), receipt_hash: stableHash(receipt) };
         checkedStandardSyncReceipt(row, snapshotBinding.projectId);
@@ -762,8 +764,20 @@ export class IngestionManager {
       ...task,
       runs: this.store
         .list("offline_sync_run", this.project)
-        .filter((run) => run.taskId === task.id),
+        .filter((run) => run.taskId === task.id)
+        .map((run) => ({ ...run, ...this.#syncContractView(task, run) })),
     };
+  }
+
+  #syncContractView(task, run) {
+    if (!run.contractCheckId || !task.contractSelection) return;
+    const check = this.store.get("data_contract_check", run.contractCheckId, this.project);
+    const binding = task.contractSelection;
+    if (check?.trigger !== "SYNC_CONTRACT_GATE" || check.assetVersionId !== run.id ||
+        check.contractId !== binding.contractId || check.contractVersionId !== binding.versionId ||
+        check.syncPolicyHash !== binding.policyHash) return { contractCheck: { status: "UNCONFIRMED" } };
+    const { id, status, evaluatedRows, rowFailureCount, missing, typeMismatch, unexpected, nullViolations, freshnessPassed } = check;
+    return { contractCheck: { id, status, evaluatedRows, rowFailureCount, missing, typeMismatch, unexpected, nullViolations, freshnessPassed } };
   }
 
   taskRunRequest(taskId, requestKey) {
@@ -809,10 +823,11 @@ export class IngestionManager {
     const fields = ['id', 'taskId', 'status', 'configHash', 'sourceRevisionId', 'metadataVersionId', 'sourceHash',
       'readCount', 'inserted', 'updated', 'unchanged', 'deleted', 'finalCount', 'targetHash', 'snapshotStatus',
       'landingSnapshotHash', 'watermark', 'startedAt', 'finishedAt', 'durationMs'];
+    if (run.contractCheckId) fields.push('contractCheckId');
     const summary = Object.fromEntries(fields.filter(field => run[field] !== undefined).map(field => [field, run[field]]));
     return {
       schema: 'shuduo-sync-run-request/v1', taskId: task.id, requestKey: key, state,
-      run: { ...summary, sourceType: task.sourceType, targetTable: task.targetTable,
+      run: { ...summary, ...this.#syncContractView(task, run), sourceType: task.sourceType, targetTable: task.targetTable,
         ...(typeof run.errorCode === 'string' && /^[A-Z0-9_]{1,80}$/.test(run.errorCode) ? { errorCode: run.errorCode } : {}) },
       ...(proof ? { landingEvidence: { runId: proof.runId, ...standardLandingOutput(proof),
         landedAt: proof.landedAt, receiptHash: proof.receiptHash } } : {}),
@@ -1038,6 +1053,8 @@ export class IngestionManager {
       );
     if (value.mode === mysqlMirrorMode)
       throw fail(422, 'MySQL 镜像须在工作台或同步配置入口显式选择', 'MYSQL_MIRROR_MANUAL_ONLY');
+    if (value.contractSelection !== undefined)
+      throw fail(422, '同步契约须由工程师明确选择', 'SYNC_CONTRACT_MANUAL_ONLY');
     return { kind: "OFFLINE_SYNC", ...this.#normalizeTask(value) };
   }
 
@@ -1086,24 +1103,66 @@ export class IngestionManager {
       if(!sourceFields.has(changeConfig.operationField)||!sourceFields.has(changeConfig.sequenceField)||watermarkField)throw fail(422,'操作/序号源字段须存在，变更模式不使用旧记录水位','CHANGE_SOURCE_FIELDS_INVALID');
       changeSpec=changeSpecHash(changeConfig,mapping,keyFields);
     }else if(input.changeConfig!==undefined)throw fail(422,'changeConfig仅供独立变更模式','CHANGE_MODE_REQUIRED');
+    const targetTable = identifier(input.targetTable, "目标表");
+    if (input.contractSelection !== undefined && (source.sourceType !== "SERVER_MYSQL" || !syncRecoveryModes.has(mode)))
+      throw fail(422, "同步契约仅适用于本机 MySQL 全量及按键增量", "SYNC_CONTRACT_MODE_UNSUPPORTED");
+    const contractSelection = input.contractSelection !== undefined ? this.#syncContractBinding(input.contractSelection, targetTable) : undefined;
     const config = {
       name: text(input.name, "同步任务名称", 2, 80),
       sourceId: source.id,
       sourceType: source.sourceType,
       sourceRevisionId: revision.id,
       metadataVersionId: metadata.id,
-      targetTable: identifier(input.targetTable, "目标表"),
+      targetTable,
       mode,
       mapping,
       keyFields,
       watermarkField,
       ...(changeConfig?{changeConfig,changeSpecHash:changeSpec}:{}),
+      ...(contractSelection ? {contractSelection} : {}),
       status: "READY",
     };
     return {
       ...config,
       configHash: ingestionTaskConfigHash({...config,targetTable:input.targetTable}),
     };
+  }
+
+  #syncContractBinding(selection, targetTable) {
+    if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
+        Object.keys(selection).some(key => !['contractId','versionId','policyHash'].includes(key)) ||
+        ![selection.contractId,selection.versionId].every(id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)))
+      throw fail(422, "请选择明确的数据契约和版本", "SYNC_CONTRACT_INVALID");
+    const contract = this.store.get('data_contract', selection.contractId, this.project);
+    const version = this.store.get('data_contract_version', selection.versionId, this.project);
+    if (contract?.assetId !== 'landing:' + targetTable || version?.contractId !== contract.id)
+      throw fail(409, "选择的契约未绑定当前目标资产", "SYNC_CONTRACT_ASSET_MISMATCH");
+    const policyHash = stableHash({ fields:version.fields, schemaHash:version.schemaHash,
+      compatibility:contract.compatibility, qualitySlo:contract.qualitySlo });
+    if (!this.dataContracts || contract.status !== 'ACTIVE' || version.status !== 'ACTIVE' || contract.currentVersionId !== version.id ||
+        (selection.policyHash !== undefined && selection.policyHash !== policyHash))
+      throw fail(409, "当前数据契约已变化，请重新审阅并选择版本", "SYNC_CONTRACT_STALE");
+    return { contractId: contract.id, versionId: version.id, policyHash };
+  }
+
+  #checkSyncContract(task, pending, metadata, rows, targetHash) {
+    const binding = this.#syncContractBinding(task.contractSelection, task.targetTable);
+    const columns = new Map(metadata.columns.map(column => [column.name, column]));
+    const fields = Object.entries(task.mapping).map(([source, name]) => {
+      const original = columns.get(source);
+      return { name, type: original.type, nullable: original.nullable };
+    });
+    const mappedFields = new Set([...fields.map(field => field.name), "rowKey", "sourceHash", "syncedAt"]);
+    if (rows.some(row => Object.keys(row).some(field => !mappedFields.has(field))))
+      throw fail(409, "目标保留记录包含此映射之外的字段，未提交落地", "SYNC_CONTRACT_TARGET_SHAPE_CHANGED");
+    const { check } = this.dataContracts.check(binding.contractId, { evidence: {
+      asset: { id: 'landing:' + task.targetTable, evidenceHash: targetHash, versionId: pending.id, fields },
+      freshnessBasis: 'SOURCE_ROWS', syncPolicyHash: binding.policyHash, rows,
+    } });
+    if (check.status !== 'PASSED')
+      throw Object.assign(fail(409, "候选落地数据未通过契约检查，目标保留原状", "SYNC_CONTRACT_BLOCKED"),
+        { contractCheckId: check.id });
+    return check.id;
   }
 
   runTask(taskId, request = {}) {
@@ -1302,13 +1361,14 @@ export class IngestionManager {
       const metadata = this.store.get("source_metadata", task.metadataVersionId, this.project);
       if (!metadata || source.currentMetadataId !== metadata.id)
         throw fail(409, "元数据版本已变化，请重新配置同步任务", "METADATA_STALE");
+      if (task.contractSelection) this.#syncContractBinding(task.contractSelection, task.targetTable);
       const revision = this.#revision(task.sourceRevisionId),
         snapshot = await this.serverMysqlAdapter.readRows(revision.tableName, mirror ? {mirror:true} : undefined),
         currentColumns = snapshot.columns ?? (await this.serverMysqlAdapter.describe(revision.tableName)).columns;
       if (ingestionSchemaHash(metadata.columns) !== metadata.schemaHash ||
           ingestionSchemaHash(mirror ? currentColumns : mysqlColumnsForComparison(currentColumns, metadata.columns)) !== metadata.schemaHash)
         throw fail(409, "MySQL表结构在元数据采集后发生变化", "SOURCE_CHANGED");
-      if (mirror || expectedTarget) {
+      if (mirror || expectedTarget || task.contractSelection) {
         const current = this.#source(task.sourceId);
         if (current.currentRevisionId !== revision.id || current.currentMetadataId !== metadata.id)
           throw fail(409, '读取期间原 MySQL 配置已有变化，目标保留原状', mirror ? 'MYSQL_MIRROR_SOURCE_CHANGED' : 'METADATA_STALE');
@@ -1336,6 +1396,8 @@ export class IngestionManager {
       landingAttempted = true;
       this.landingStore.sync({
           expectedTarget,
+          ...(task.contractSelection ? { checkContract: (candidate, digest) =>
+            this.#checkSyncContract(task, pending, metadata, candidate, digest) } : {}),
           ...(mirror ? { mysqlMirror: {
             expectedRunId: originalTarget.recordedRunId ?? null,
             sourceIdentity: snapshot.mirrorEvidence.sourceIdentity,
@@ -1360,7 +1422,8 @@ export class IngestionManager {
         sourceRevisionId: task.sourceRevisionId,
         metadataVersionId: task.metadataVersionId,
         configHash: task.configHash,
-        error: typeof error.code === 'string' && error.code.startsWith('MYSQL_MIRROR_') ? error.message : "服务端MySQL同步失败",
+        error: typeof error.code === 'string' && /^(?:MYSQL_MIRROR_|SYNC_CONTRACT_)/.test(error.code) ? error.message : "服务端MySQL同步失败",
+        ...(error.contractCheckId ? {contractCheckId:error.contractCheckId} : {}),
         errorCode: error.code ?? "MYSQL_SYNC_FAILED",
         durationMs: this.now() - started,
         finishedAt: new Date(this.now()).toISOString(),

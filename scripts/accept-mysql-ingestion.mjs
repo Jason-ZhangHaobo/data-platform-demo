@@ -17,6 +17,7 @@ import { verifyMysqlReleaseServices } from "./accept-mysql-release-services.mjs"
 import { fixtureWealthReportPlanners } from "./accept-agent-wealth-report.mjs";
 import { verifyMysqlCustomerReports } from "./accept-mysql-customer-report.mjs";
 import { verifyMysqlLifecycleRestart } from "./accept-mysql-lifecycle-restart.mjs";
+import { verifyMysqlSyncContract } from "./accept-mysql-contract-gate.mjs";
 
 // An explicitly invoked test against a disposable loopback MySQL 8 instance.
 // The CI job provisions these two fixture users. The service only gets the reader.
@@ -506,6 +507,9 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   t.diagnostic(JSON.stringify({mysqlSchemaRecovery:true,unmappedColumn:"fixture_currency",recoveredMarketValue:"1101.2500",
     recoveredRows:recoveredBatch.finalCount,scaleDriftBlocked:true,recoveryDraftDeduplicated:true,targetAdvanceBlocked:true,
     originalFailedRunRetained:true,originalSnapshotRetained:true}));
+  const gated = await verifyMysqlSyncContract({ api, source, metadata:compatible, mapping:recoveryBody.mapping,
+    updateCurrency: currency => writer.execute("UPDATE fixture_holdings SET fixture_currency=? WHERE position_id=?", [currency, initial[0][0]]) });
+  t.diagnostic(JSON.stringify(gated));
 
   t.diagnostic(JSON.stringify({mirrorMySQLVersion:probe.serverVersion,mirrorSeed:mirrorSeed.finalCount,
     mirrorUpdates:mirrored.updated,mirrorDeletes:[mirrored.deleted,cleared.deleted],mirrorFinal:cleared.finalCount,

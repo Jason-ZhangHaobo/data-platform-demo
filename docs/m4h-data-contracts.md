@@ -25,6 +25,6 @@
 ## 尚未完成
 
 - 当前影响分析来自版本绑定表级血缘；Spark SQL字段级表达式解析未完成。
-- 契约尚未自动绑定同步任务、代码版本、交付包、DAPI/XAPI发布门；当前必须人工进入资产治理执行检查。
+- 本机 MySQL 可在任务上绑定[落地数据契约](m4a-ingestion.md#按确切数据契约检查-mysql-落地)；客户资产 DAPI／XAPI 支持[服务发布门禁](service-contract-gates.md)。代码和交付包的自动门禁另行验证。
 - 多项目契约审批、订阅通知、Webhook、Schema Registry互操作、真实Hive/Glue/DataWorks Catalog、跨环境推广和公网权限验收未完成。
 - 当前资产行来自本机SQLite落地区；不等于真实证券生产数仓或云端规模证明。
