@@ -37,6 +37,11 @@ type Overview = {
   caseCount: number;
   autonomousCompletionRate: null;
   cases: EvaluationCase[];
+  invitedCloud?: {status:"UNCONFIRMED"} | {
+    status:"VERIFIED"; caseCount:number; verifiedCaseCount:number; directAutonomousSuccesses:number;
+    directAutonomousCompletionRate:number|null; targetRequired:number; targetRate:number; nextCaseId:string|null;
+    cases:{caseId:string;status:string;stage?:string}[];
+  };
 };
 type Api = <T>(path: string) => Promise<T>;
 
@@ -56,6 +61,49 @@ const phases: Record<string, string> = {
 const measurement = {
   NOT_RUN:"未实测", TEST_HARNESS:"测试记录", RECORDED_EVIDENCE_ONLY:"本机记录",
 };
+
+const formalStatuses: Record<string,string> = {
+  CLOUD_CHAIN_VERIFIED:"正式链路已核验", CLOUD_FAILURE_SETTLED:"失败已结算", NOT_STARTED:"未启动",
+  SOURCE_VERIFIED:"来源已核验", SOURCE_FAILED:"来源未通过", WAITING_FOR_SOURCE:"待来源", ORIGINAL_CHECKPOINT:"已有原检查点",
+  PROVENANCE_UNCONFIRMED:"执行来源未确认", TEST_HARNESS:"测试记录", HUMAN_ASSISTED_OR_NON_NATIVE:"有人工介入或执行来源不符",
+};
+const formalStages: Record<string,string> = {
+  PREPARED:"待提交", CREATION_UNCONFIRMED:"原请求待对账", DEVELOPMENT_PENDING:"待开发结果", DELIVERY_PENDING:"待交付文件",
+  DELIVERY_UNCONFIRMED:"交付回执待核对", REHEARSAL_PENDING:"待文件演练", REHEARSAL_UNCONFIRMED:"演练回执待核对",
+  REHEARSAL_FAILURE_UNSETTLED:"演练失败待结算", REVIEW_PENDING:"待工程师审阅", CANCELLED:"已取消",
+  PUBLICATION_UNCONFIRMED:"发布回执待核对", MONITORING_PENDING:"原批次监控待核对", MONITORING_UNCONFIRMED:"监控回执待核对",
+  CONSUMPTION_PENDING:"待授权消费", CONSUMPTION_UNCONFIRMED:"原消费回执待核对", COMPLETION_RECEIPT_PENDING:"待核对完成回执",
+};
+
+function InvitedCloudReceipts({overview}:{overview:Overview}) {
+  const cloud=overview.invitedCloud;
+  if (!cloud) return null;
+  if (cloud.status==="UNCONFIRMED") return <section aria-label="正式受邀云端回执">
+    <h4>正式受邀云端回执</h4><p role="status">原回执暂未核验，请核对本机证据后重新读取。</p>
+  </section>;
+  const next=cloud.cases.find(row=>row.caseId===cloud.nextCaseId);
+  const catalog=new Map(overview.cases.map(row=>[row.caseId,row]));
+  const label=(id:string)=>catalog.get(id)?.context ?? "冻结案例";
+  const state=(row:typeof cloud.cases[number])=>row.stage
+    ? formalStages[row.stage]??"阶段待核对" : formalStatuses[row.status]??"证据未确认";
+  return <section aria-label="正式受邀云端回执">
+    <h4>正式受邀云端回执</h4>
+    <p>已保存的正式回执，经本机离线核验。</p>
+    <div className="ops-live-summary-v2">
+      <div><span>正式链路通过</span><strong>{cloud.verifiedCaseCount} / {cloud.caseCount}</strong></div>
+      <div><span>已证实自主完成</span><strong>{cloud.directAutonomousSuccesses}</strong></div>
+      <div><span>自主完成率</span><strong>{cloud.directAutonomousCompletionRate===null?"未测全":`${Math.round(cloud.directAutonomousCompletionRate*100)}%`}</strong></div>
+      <div><span>自主完成目标 {Math.round(cloud.targetRate*100)}%</span><strong>{cloud.targetRequired} / {cloud.caseCount}</strong></div>
+    </div>
+    {next&&<p><strong>续接 · {label(next.caseId)}</strong> · {state(next)}</p>}
+    <details><summary>查看 {cloud.caseCount} 例正式回执状态</summary><div className="ops-live-table-v2">
+      <table aria-label="正式受邀云端逐例回执"><thead><tr><th scope="col">案例</th><th scope="col">留存状态</th></tr></thead>
+        <tbody>{cloud.cases.map(row=><tr key={row.caseId}><th scope="row">{label(row.caseId)}<small>
+          {catalog.get(row.caseId)?.kind==="DERIVED"?"口径变更":"新任务"}</small></th><td>{state(row)}</td></tr>)}</tbody>
+      </table>
+    </div></details>
+  </section>;
+}
 
 function workbenchLink(href: string | undefined, module: string) {
   if (!href) return undefined;
@@ -171,6 +219,8 @@ export function LiveLifecycleEvaluationPanel({api}:{api:Api}) {
     {current?.error && <p role="alert">评测记录读取失败。{current.error}
       {selection && <button className="button" onClick={() => setSelection("")}>查看最新记录</button>}</p>}
     {overview && <>
+      <InvitedCloudReceipts overview={overview}/>
+      {overview.invitedCloud&&<h4>本机评测记录</h4>}
       <div className="ops-live-summary-v2">
         <div><span>记录核验通过</span><strong>{overview.verifiedCaseCount} / {overview.caseCount}</strong></div>
         <div><span>有提交记录</span><strong>{overview.attemptedCaseCount}</strong></div>

@@ -13,6 +13,7 @@ import { developmentRequestDigest } from "../../src/v2/public-development-access
 import { cloudWindowApplicationBinding, cloudWindowCheckpointBinding, nextCloudWindowReceiptProtocol } from "../../scripts/first-cloud-v3-window.mjs";
 import { continueCloudV3Start, prepareCloudV3Start } from "../../scripts/start-cloud-v3-case.mjs";
 import { cloudV3CompletionReceipt, nextCloudV3Definition, readCloudV3Run } from "../../scripts/cloud-v3-run.mjs";
+import { invitedCloudEvaluationOverview } from "../../src/v2/invited-cloud-evaluation-overview.mjs";
 import { sqlRequirementProtocol } from "../../src/v2/sql-requirement-contract.mjs";
 import { fixtureFirstCloudIndex, fixtureFirstCloudInspection } from "./fixtures/first-cloud-application-inspection.mjs";
 
@@ -102,6 +103,27 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   });
   assert.equal(report.cases.filter(candidate=>candidate.status==="SOURCE_VERIFIED").length,1);
   assert.equal(readFileSync(checkpoint,"utf8"),original);
+
+  const manifest=join(dir,"overview.json");
+  write(manifest,{checkpoint,completionPath});
+  const official=await invitedCloudEvaluationOverview(manifest);
+  assert.equal(official.status,"VERIFIED");
+  assert.equal(official.evidenceScope,"OFFLINE_INVITED_CLOUD_RECEIPTS");
+  assert.equal(official.caseCount,20);
+  assert.equal(official.verifiedCaseCount,1);
+  assert.equal(official.directAutonomousCompletionRate,null);
+  assert.equal(official.targetRequired,17);
+  assert.deepEqual(official.cases[0],{caseId:firstDefinition.id,status:"CLOUD_CHAIN_VERIFIED"});
+  assert.deepEqual(official.cases.find(candidate=>candidate.caseId===child.id),{caseId:child.id,status:"SOURCE_VERIFIED"});
+  const projection=JSON.stringify(official);
+  for(const privateValue of [actorId,state.origin,checkpoint,item.taskId,publication.id,publication.packageDigest,receipt.completionDigest])
+    assert.equal(projection.includes(privateValue),false);
+  write(completionPath,{...receipt,completionDigest:"c".repeat(64)});
+  assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
+  assert.equal(readFileSync(checkpoint,"utf8"),original);
+  write(completionPath,receipt);
+  write(manifest,{checkpoint,completionPath,publicUrl:"https://not-an-input.invalid"});
+  assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
 
   const partial=structuredClone(state);
   const incomplete=partial.outcomes[0].consumption[publication.batchIds[1]];
