@@ -195,6 +195,16 @@ test("the read-only listener serves the same public files with a returning sessi
   assert.equal(script.headers.get("server-timing"),null);
   const catalog=await (await read("/api/v2/contexts")).json();
   assert.ok(catalog.some(context=>context.id==="holdings-t1"));
+  const compactPath = "/api/v2/contexts?view=agent";
+  const compactInit = { headers: { "accept-encoding": "gzip" }, signal: AbortSignal.timeout(1000) };
+  const compactOpening = await read(compactPath, compactInit);
+  assert.equal(compactOpening.status, 200);
+  assert.equal(compactOpening.headers.get("content-encoding"), "gzip");
+  assert.equal(compactOpening.headers.get("cache-control"), "no-store");
+  const compactCatalog = await compactOpening.json();
+  assert.deepEqual(compactCatalog.map(context=>context.id), catalog.map(context=>context.id));
+  assert.ok(compactCatalog.every(context=>!Object.hasOwn(context,"referenceSql") &&
+    context.tables.every(table=>!Object.hasOwn(table,"rows"))));
   const [sessionCookie,csrfCookie]=session.cookies.map(cookie=>cookie.split(";",1)[0]);
   const returning={headers:{cookie:[sessionCookie,csrfCookie].join("; ")},signal:AbortSignal.timeout(1000)};
   const returningPage=await read("/v2/?module=agent-center",{
@@ -234,6 +244,10 @@ test("the read-only listener serves the same public files with a returning sessi
   assert.equal(await readyPage.text(),"<html>Fictional cloud startup</html>");
   assert.match(readyPage.headers.get("server-timing"),/^shuduo_index_ready;dur=\d+\.\d$/);
   assert.deepEqual(await (await read("/api/v2/contexts")).json(),catalog);
+  const compactReady = await read(compactPath, compactInit);
+  assert.equal(compactReady.headers.get("content-encoding"), "gzip");
+  assert.equal(compactReady.headers.get("content-length"), compactOpening.headers.get("content-length"));
+  assert.deepEqual(await compactReady.json(), compactCatalog);
   const delivered=await event;
   assert.equal(delivered.status,200);
   assert.equal((await delivered.json()).mode,"PRIVATE_CONTROL_PLANE");

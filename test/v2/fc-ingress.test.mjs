@@ -161,6 +161,28 @@ test("static assets and public fixture contexts remain readable while stateful r
  assert.deepEqual(await fixtures.json(), expected);
  assert.ok(expected.some(item => item.id === 'holdings-t1' && item.referenceSql && item.tables.length > 0));
  assert.ok(expected.every(item => !Object.hasOwn(item, 'expected')));
+ const compactPath=contextsPath+'?view=agent';
+ const summary=await read(compactPath,{headers:{...httpHeaders,origin,'accept-encoding':'gzip'}});
+ assert.equal(summary.status,200);
+ assert.equal(summary.headers.get('content-encoding'),'gzip');
+ assert.equal(summary.headers.get('vary'),'Accept-Encoding');
+ assert.equal(summary.headers.get('cache-control'),'no-store');
+ assert(Number(summary.headers.get('content-length'))<Buffer.byteLength(JSON.stringify(expected))/10);
+ const metadata=await summary.json();
+ assert.deepEqual(metadata.map(context=>context.id),expected.map(context=>context.id));
+ for(const [index,context] of metadata.entries()){
+   assert.equal(context.definition,expected[index].definition);
+   assert.equal(context.businessDate,expected[index].businessDate);
+   assert(!Object.hasOwn(context,'referenceSql')&&!Object.hasOwn(context,'expected'));
+   assert(context.tables.every(table=>!Object.hasOwn(table,'rows')));
+   assert.deepEqual(context.tables.map(table=>table.columns),expected[index].tables.map(table=>table.columns));
+ }
+ const identity=await read(compactPath,{headers:{'accept-encoding':'gzip;q=0, identity'}});
+ assert.equal(identity.headers.get('content-encoding'),null);
+ assert.deepEqual(await identity.json(),metadata);
+ const unsupported=await read(compactPath,{headers:{'accept-encoding':'gzip;q=0, identity;q=0'}});
+ assert.equal(unsupported.status,406);
+ await unsupported.text();
  const wrongOrigin = await read(contextsPath, {headers:{origin:'https://other.example.test'}});
  assert.equal(wrongOrigin.status, 403);
  await wrongOrigin.json();

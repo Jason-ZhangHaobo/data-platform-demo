@@ -162,7 +162,7 @@ test("the narrow viewport confirms only a visible guest login and the read-only 
         performance: {
           now: () => ms, timeOrigin,
           getEntriesByType: () => [{ responseStart: 100, domContentLoadedEventStart: 120 }],
-          getEntriesByName: () => [{ responseEnd: 100 }],
+          getEntriesByName: name => name === origin+"/api/v2/contexts?view=agent" ? [{ responseEnd: 100 }] : [],
         },
         setTimeout: callback => { ms += 50; callback(); },
       }));
@@ -170,6 +170,7 @@ test("the narrow viewport confirms only a visible guest login and the read-only 
     const sample = await measureAgentStartup(session, { origin, networkLabel: "wifi", entry });
     assert.equal(sample.threeSecondTargetMet, expected);
     assert.equal(sample.reads[0].status, expected ? "OBSERVED" : "SELECTION_OR_GUEST_UNCONFIRMED");
+    if (expected) assert.equal(sample.reads[0].contextsEndMs, 100);
   }
 });
 

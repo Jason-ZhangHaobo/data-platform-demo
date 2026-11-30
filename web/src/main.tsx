@@ -59,7 +59,7 @@ import { consumptionWindowOpen, type ConsumptionScope } from "./service-consumpt
 import{manualPublicationSourceConfirmed,manualPublicationSourceHref}from'./standalone-manual-publication-navigation';
 import {publicationSourceLocation,serviceSourceFromLocation,serviceHandoffLocation,serviceSourceKey,validServiceSourceBinding,sourceBindingEnvironmentMatches} from "./service-source-binding";
 import type {ServiceSourceBinding} from "./service-source-binding";
-import { loadModuleStartup, moduleStartupPaths, startupReadCurrent } from "./startup-loading";
+import { agentStartupContextsPath, loadModuleStartup, moduleStartupPaths, startupReadCurrent } from "./startup-loading";
 import type { StartupReadState } from "./startup-loading";
 const PlannedModuleCard = lazy(()=>import("./PlannedModuleCard"));
 const SqlEditor = lazy(() => import("./SqlEditor"));
@@ -102,14 +102,14 @@ type Context = {
   definition: string;
   advisorId?: string;
   businessDate: string;
-  referenceSql: string;
+  referenceSql?: string;
   capabilities?:{classicSql:boolean;agentDevelopment:boolean;delivery:boolean;scope:string};
   outputContract?:{id:string;name:string;grain:string;keyFields:string[];fields:{name:string;label:string}[];referenceFile?:string};
   tables: {
     name: string;
-    label: string;
+    label?: string;
     columns: [string, string][];
-    rows: (string | null)[][];
+    rows?: (string | null)[][];
   }[];
 };
 type Capability = {
@@ -406,7 +406,7 @@ function App() {
   const coreRequest = useRef(0), inputRequest = useRef(0);
   const openingContexts = useRef<{request?:Promise<Context[]>; consumed?:boolean; settled?:boolean}>({});
   const [openingContextId, setOpeningContextId] = useState(opening?.selection);
-  const readOpeningContexts = () => openingContexts.current.request ??= requestApi<Context[]>("/contexts");
+  const readOpeningContexts = () => openingContexts.current.request ??= requestApi<Context[]>(agentStartupContextsPath);
   const [coreReadState, setCoreReadState] = useState<StartupReadState>("LOADING"),
     [coreError, setCoreError] = useState(""), [confirmedCoreEpoch, setConfirmedCoreEpoch] = useState(-1),
     [confirmedCoreRequest, setConfirmedCoreRequest] = useState(0);
@@ -517,7 +517,7 @@ function App() {
   useEffect(()=>{resultBodyRef.current?.scrollTo({top:0,left:0});},[tab,run?.id]);
   const context = contexts.find((c) => c.id === contextId),
     active = status?.capabilities.find((c) => c.id === nav);
-  const totalRows = context?.tables.reduce((s, t) => s + t.rows.length, 0) ?? 0;
+  const totalRows = context?.tables.reduce((s, t) => s + (t.rows?.length ?? 0), 0) ?? 0;
   const groupNames = [...new Set(status?.capabilities.map((c) => c.group))];
   useEffect(() => {
     if (!status) return;
@@ -1159,7 +1159,7 @@ function App() {
                     </select>
                   </label>
                   <div className="toolbar-actions">
-                    {contexts.find(c=>c.id===contextId)?.outputContract && <button onClick={()=>{const c=contexts.find(v=>v.id===contextId);if(!c)return;if(sql!==original&&!window.confirm("当前代码尚未保存，载入参考 SQL 会替换编辑器内容。继续吗？"))return;setSql(c.referenceSql);setOriginal(c.referenceSql);setRun(undefined);setNotice("已载入当前口径的参考 SQL，运行后会核对独立断言。");}}>载入此口径参考 SQL</button>}
+                    {context?.outputContract && context.referenceSql && <button onClick={()=>{const reference=context.referenceSql;if(!reference)return;if(sql!==original&&!window.confirm("当前代码尚未保存，载入参考 SQL 会替换编辑器内容。继续吗？"))return;setSql(reference);setOriginal(reference);setRun(undefined);setNotice("已载入当前口径的参考 SQL，运行后会核对独立断言。");}}>载入此口径参考 SQL</button>}
                     <button
                       title="查看与参考版本的差异"
                       className={diff ? "on" : ""}

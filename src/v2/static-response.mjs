@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 const gunzip = promisify(gunzipCallback);
 const compressedAsset = /^assets\/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\.(?:js|css|svg)$/;
 
-function encodingPreferences(header) {
+export function encodingPreferences(header) {
   // No header or an empty header takes the compatible, unencoded path.
   if (typeof header !== "string" || !header.trim()) return { gzip: 0, identity: 1 };
   const weights = new Map();

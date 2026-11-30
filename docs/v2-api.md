@@ -272,6 +272,7 @@ FC 公网入口启用时，`GET /contexts` 通过入口、来源和项目检查�
 | GET/POST /auth/invitations | ADMIN会话；创建时邮箱/角色 | 列表不返回哈希；创建邀请码只显示一次、7天到期 |
 | POST /settings/model-key | 仅本地开发模式；apiKey | 保存到权限 0600 的 .env.local，只返回 configured；不自动调用模型 |
 | GET /contexts | 内置虚构证券输入，列表取决于执行模式 | 表结构、口径、参考 SQL；独立预期结果留在服务端 |
+| GET /contexts?view=agent | Agent 工作台首屏所需的内置口径；沿用同一入口、项目和来源检查 | 按原顺序返回口径、交易日、字段结构和能力标记。支持 gzip，无样例行、参考 SQL 或预期结果 |
 | POST /revisions | sql、contextId | 201；不可变版本、SHA-256 |
 | GET /revisions | 当前项目版本列表 | 版本、代码、来源和时间 |
 | GET /revisions/:id | 指定版本 | 版本详情 |

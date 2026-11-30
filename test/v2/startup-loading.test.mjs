@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { publicContext } from '../../src/v2/context.mjs';
-import { loadModuleStartup, moduleStartupPaths, startupReadCurrent } from '../../web/src/startup-loading.ts';
+import { agentStartupContextsPath, loadModuleStartup, moduleStartupPaths, startupReadCurrent } from '../../web/src/startup-loading.ts';
 import { loadStartupCore } from '../../web/src/startup-core.ts';
 import { workbenchSessionScope } from '../../web/src/workbench-session-boundary.ts';
 import { isAgentSampleLanding, publicAgentSamples } from '../../web/src/agent-startup-samples.ts';
@@ -72,9 +72,12 @@ test('identity and status become usable while historical inputs are still pendin
   assert.equal(requests.filter(path=>path==='/status').length,1);assert.equal(requests.filter(path=>path==='/auth/session').length,1);
 });
 test('Agent startup reads context only, settings/services make no parent history requests, classic development keeps its full inputs',async()=>{
-  for(const [module,paths] of [['agent-center',['/contexts']],['settings',[]],['services',[]],['schedules',['/runs']],['development',Object.keys(fixtures)]]){
-    const requests=[],accepted=[];await loadModuleStartup({module,read:async path=>{requests.push(path);return fixtures[path];},isCurrent:()=>true,accept:value=>accepted.push(value)});
+  const agentFixture=[{id:'holdings-t1',tables:[{name:'positions',columns:[]}]}];
+  for(const [module,paths] of [['agent-center',[agentStartupContextsPath]],['settings',[]],['services',[]],['schedules',['/runs']],['development',Object.keys(fixtures)]]){
+    const requests=[],accepted=[];await loadModuleStartup({module,read:async path=>{requests.push(path);
+      return path===agentStartupContextsPath?agentFixture:fixtures[path];},isCurrent:()=>true,accept:value=>accepted.push(value)});
     assert.deepEqual(requests,paths);assert.equal(accepted.length,1);
+    if(module==='agent-center')assert.deepEqual(accepted[0].contexts,agentFixture);
     if(module==='development')assert.deepEqual(accepted[0],{contexts:fixtures['/contexts'],runs:fixtures['/runs'],revisions:fixtures['/revisions'],agents:fixtures['/agent/tasks'],deliveries:fixtures['/agent/deliveries']});
   }
   assert.deepEqual(moduleStartupPaths('development',true),['/contexts','/runs','/revisions']);

@@ -120,7 +120,8 @@ export function startCloudV2Listener(env = process.env, {
       // fixtures. Session-bearing requests receive those same public bytes.
       if (!stopped && publicOpeningRead && req.headers.authorization === undefined) {
         if (catalog) {
-          const {publicV2Contexts} = await import("./context.mjs");
+          const { publicV2Contexts, servePublicAgentContext } = await import("./context.mjs");
+          if (servePublicAgentContext(req, res)) return;
           return startupResponse(res, 200, publicV2Contexts());
         }
         return await serveV2Static(res, options.root ?? process.cwd(), path, req.headers["accept-encoding"], {started,phase:"opening"});
