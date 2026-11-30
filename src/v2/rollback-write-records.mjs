@@ -1,0 +1,62 @@
+const protocol = "shuduo-rollback-write-records/v1";
+const completedJobs = new Set(["SUCCEEDED", "FAILED", "VALIDATION_FAILED", "CANCELLED"]);
+const incompleteJobs = new Set(["QUEUED", "RUNNING", "CANCELLING", "INTERRUPTED", "SCHEDULED"]);
+const pendingModelStages = new Set(["MODEL_IN_FLIGHT", "MODEL_OUTCOME_UNKNOWN"]);
+const inactiveGrants = new Set(["CANCELLED", "EXPIRED", "PAUSED", "NEEDS_CONFIRMATION", "COMPLETED"]);
+const pendingAgentWakes = new Set(["PREPARED", "SENT", "CLAIMED"]);
+const completedSignedWakes = {
+  publication_wake: "RELEASED",
+  rehearsal_wake: "BATCH_RESERVED",
+  agent_consumption_wake: "COMPLETED",
+};
+
+const validRevision = value => Number.isSafeInteger(value) && value >= 0;
+const confirmedStore = value => value?.healthy === true && typeof value.dirty === "boolean" && validRevision(value.remoteRevision);
+
+// This inventory describes committed control-plane records and the current
+// process. OSS/Worker queues, other instances and future events are unobserved.
+export function rollbackWriteRecords({ store, project, metadata, persistence, activeOperations, now = Date.now() }) {
+  const scope = "CONTROL_PLANE_RECORDS";
+  if (persistence?.healthy !== true || !confirmedStore(metadata) || !confirmedStore(persistence.dataState) ||
+      !validRevision(activeOperations) || !Number.isFinite(now)) return { protocol, scope, status: "UNCONFIRMED" };
+
+  const pending = { activeOperations, activeBackgroundGrants: 0, agentWakes: 0, signedWakes: 0,
+    releaseTicks: 0, modelResults: 0, remoteResults: 0,
+    persistencePending: metadata.dirty || persistence.dataState.dirty };
+  let unrecognizedStates = 0, scheduledBatches = 0;
+  for (const grant of store.list("agent_background", project)) {
+    if (grant.status === "ACTIVE" && Number.isFinite(grant.expiresAt)) {
+      if (grant.expiresAt > now) pending.activeBackgroundGrants++;
+    } else if (!inactiveGrants.has(grant.status)) unrecognizedStates++;
+  }
+  for (const wake of store.list("agent_wake", project)) {
+    if (pendingAgentWakes.has(wake.status)) pending.agentWakes++;
+    else if (wake.status !== "DONE") unrecognizedStates++;
+  }
+  for (const [kind, completed] of Object.entries(completedSignedWakes)) {
+    for (const wake of store.list(kind, project)) {
+      if (wake.state === "DELIVERY_UNKNOWN" || wake.state === "QUEUED") pending.signedWakes++;
+      else if (wake.state !== completed) unrecognizedStates++;
+    }
+  }
+  for (const tick of store.list("cloud_release_tick", project)) {
+    if (tick.status === "RUNNING") pending.releaseTicks++;
+    else if (tick.status !== "COMPLETED") unrecognizedStates++;
+  }
+  for (const kind of ["agent", "service_agent_plan"]) {
+    for (const record of store.list(kind, project)) if (pendingModelStages.has(record.stage)) pending.modelResults++;
+  }
+  for (const kind of ["run", "agent_delivery_task", "release_run"]) {
+    for (const record of store.list(kind, project)) {
+      if (kind === "release_run" && record.status === "SCHEDULED") scheduledBatches++;
+      if (record.resultUnknown === true || record.stage === "WORKER_RESULT_UNCONFIRMED" ||
+          record.remoteSubmission && incompleteJobs.has(record.status)) pending.remoteResults++;
+      else if (record.remoteSubmission && !completedJobs.has(record.status)) unrecognizedStates++;
+    }
+  }
+
+  const status = unrecognizedStates ? "UNCONFIRMED"
+    : Object.values(pending).some(Boolean) ? "PENDING_RECORDS" : "NO_PENDING_RECORDS";
+  return { protocol, scope, status, pending, scheduledBatches, unrecognizedStates,
+    revisions: { metadata: metadata.remoteRevision, dataState: persistence.dataState.remoteRevision } };
+}
