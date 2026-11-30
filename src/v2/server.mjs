@@ -1659,6 +1659,7 @@ export function createV2Server(options = {}) {
       sql: rev.sql,
       context,
       validationContexts: validationContextsFor(rev.contextId),
+      ...(run.fundPreparation && localClassicSpark ? { fundColumnPreflight: true } : {}),
       signal,
       timeoutMs: Number(env.V2_RUN_TIMEOUT_MS ?? 90000),
     });
@@ -8253,6 +8254,7 @@ export function createV2Server(options = {}) {
                     runId: run.id,
                     revisionId: rev.id,
                     status: completed.status,
+                    ...(completed.code === "FUND_SQL_FIELD_UNRESOLVED" ? { code: completed.code } : {}),
                     model: generated.model,
                     usage: generated.usage,
                     explanation: generated.explanation,

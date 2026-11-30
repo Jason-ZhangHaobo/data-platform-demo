@@ -23,6 +23,9 @@ test("fund repair names a registered unresolved field without returning Spark di
   const grouped = fundSqlRepairMessage({...run,error:"[MISSING_AGGREGATION] The expression PRIVATE_SQL is not grouped."},fundContextId);
   assert.match(grouped,/再关联每个组合当日唯一的基金持仓市值/);
   assert.doesNotMatch(grouped,/PRIVATE_SQL/);
+  const preflight = { ...run, code: "FUND_SQL_FIELD_UNRESOLVED", preflightField: "asset_class", mainSqlExecuted: false };
+  assert.match(fundSqlRepairMessage(preflight, fundContextId), /提交前字段检查.*fund_allocations\.asset_class/);
+  assert.doesNotMatch(fundSqlRepairMessage({...preflight, preflightField: "PRIVATE_FIELD"}, fundContextId), /PRIVATE_FIELD|asset_class/);
 });
 function receipt() {
   return { contextId, status: "VALIDATION_FAILED", rows: [{ secret: "SYNTHETIC_ROW_DO_NOT_SEND" }],

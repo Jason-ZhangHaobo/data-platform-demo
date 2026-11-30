@@ -19,13 +19,15 @@ export function fundSqlRepairMessage(run, contextId) {
   if (run.status !== "FAILED" || typeof run.error !== "string") return fallback;
   if (run.error.startsWith("[MISSING_AGGREGATION]"))
     return "Spark 发现未分组的表达式。先按组合、交易日和资产类别汇总敞口，再关联每个组合当日唯一的基金持仓市值，最后计算占比。不要在同一层引用未分组的分母。";
-  const unresolved = /^\[UNRESOLVED_COLUMN(?:\.[A-Z_]+)?\][^\n]*?with name (?:`[A-Za-z_][A-Za-z0-9_]{0,63}`\.)?`([A-Za-z_][A-Za-z0-9_]{0,63})` cannot be resolved/.exec(run.error.slice(0, 512));
-  if (!unresolved) return fallback;
-  const field = unresolved[1];
+  const preflight = run.code === "FUND_SQL_FIELD_UNRESOLVED" && run.mainSqlExecuted === false;
+  const unresolved = preflight ? undefined :
+    /^\[UNRESOLVED_COLUMN(?:\.[A-Z_]+)?\][^\n]*?with name (?:`[A-Za-z_][A-Za-z0-9_]{0,63}`\.)?`([A-Za-z_][A-Za-z0-9_]{0,63})` cannot be resolved/.exec(run.error.slice(0, 512));
+  const field = preflight ? run.preflightField : unresolved?.[1];
+  if (typeof field !== "string") return fallback;
   const sources = scope.tables.filter(table => table.columns.some(([column]) => column === field));
   if (!sources.length) return fallback;
   const references = sources.map(table => table.name + "." + field).join("、");
-  return `Spark 未找到当前查询层中的登记字段 ${field}。已登记来源为 ${references}。检查表别名、连接和中间查询是否投影了此字段。`;
+  return `${preflight ? "提交前字段检查" : "Spark"}未找到当前查询层中的登记字段 ${field}。已登记来源为 ${references}。检查表别名、连接和中间查询是否投影了此字段。`;
 }
 const classify = (issues,fields,issueKinds) => {
   const selectedFields = new Set(), kinds = new Set();
