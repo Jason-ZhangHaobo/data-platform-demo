@@ -45,6 +45,7 @@ import {cloudWindowCheckpointBinding} from "../scripts/first-cloud-v3-window.mjs
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {isServiceGrantRequestId,serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
+import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 import {agentConsumptionPath,agentConsumptionReceiptPath,readAgentConsumption} from '../src/v2/agent-consumption-request.mjs';
 import {createContextDerivedTask,readChatScopeChanges,submitChatScopeChange} from "../src/v2/agent-derivation-client.mjs";
@@ -1331,10 +1332,7 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         },
       });
     } else if (resource === "apps" && action === "revoke")
-      result = await client.request(
-        `/data-services/applications/${encodeURIComponent(required(parsed.options, "id"))}/revoke`,
-        { method: "POST", body: {} },
-      );
+      result = await revokeServiceApplication(client, required(parsed.options, "id"));
     else if (resource === "sources" && action === "list")
       result = await client.request("/sources");
     else if (resource === "sources" && action === "create")

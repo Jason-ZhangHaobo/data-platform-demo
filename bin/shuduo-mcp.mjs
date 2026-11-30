@@ -56,6 +56,7 @@ import {agentReviewEvidencePath,publicationApprovalStep,publicationSelectorInput
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
+import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 
 const publicationIdSchema={type:"string",pattern:"^[A-Za-z0-9_-]{1,100}$"};
@@ -810,10 +811,7 @@ async function callTool(name, args = {}, client=defaultClient) {
     return client.request("/data-services/applications", {method:"POST",body,...(requestId===undefined?{}:{idempotencyKey:requestId})});
   }
   if (name === "service_application_revoke")
-    return client.request(
-      `/data-services/applications/${encodeURIComponent(args.applicationId)}/revoke`,
-      { method: "POST", body: {} },
-    );
+    return revokeServiceApplication(client, args.applicationId);
   if (name === "data_service_invoke") {
     if (!process.env.SHUDUO_APP_TOKEN)
       throw new Error("MCP服务未配置SHUDUO_APP_TOKEN");
