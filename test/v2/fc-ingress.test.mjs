@@ -9,6 +9,7 @@ import { createFcIngress } from "../../src/v2/fc-ingress.mjs";
 import { createV2Server, PROJECT } from "../../src/v2/server.mjs";
 import { validatePrivateApplicationRequest } from "../../src/v2/private-application.mjs";
 import { allContextIds, publicContext } from "../../src/v2/context.mjs";
+import { createPublicationWakeDriver } from "../../src/v2/publication-wake.mjs";
 
 const stub = (url, control, method = "POST", headers = {}) => ({
   url, method, headers: { ...(control === undefined ? {} : { "x-fc-control-path": control }), ...headers },
@@ -106,11 +107,64 @@ test("actual HTTP server blocks private fixture/forwarding before persistence an
   assert.equal(app.store.list("run", PROJECT).length, 0);
   const status = await call("/invoke", "POST", eventHeaders, { operation: "PRIVATE_STATUS_V1" });
   assert.equal(status.status, 200);
+  assert.equal(status.body.rollbackWrites.status, "UNCONFIRMED");
   assert.deepEqual(status.body.ingress, { mode: "FC_CONTROL_PATH", publicHttpEnabled: false });
   // The gate does not replace payload validation for timer/OSS dispatch.
   assert.equal((await call("/invoke", "POST", eventHeaders, { events: [] })).status, 422);
   const session = await call("/invoke", "POST", eventHeaders, { operation: "PRIVATE_APPLICATION_HTTP_V1", method: "GET", path: "/api/v2/auth/session", headers: {} });
   assert.equal(session.body.status, 200); assert.equal(session.body.body.authenticated, false);
+});
+
+test("only the private status reports persisted background work, even when public writes are closed", async t => {
+  const { app, call } = await open(t, true, true);
+  const metadata = { healthy: true, dirty: false, remoteRevision: 4 };
+  const dataState = { healthy: true, dirty: false, remoteRevision: 9 };
+  app.store.replicationStatus = () => metadata;
+  app.stateCoordinator.replicationStatus = () => ({ healthy: true, metadata, dataState });
+  const read = async () => {
+    const result = await call("/invoke", "POST", eventHeaders, { operation: "PRIVATE_STATUS_V1" });
+    assert.equal(result.status, 200);
+    return result.body.rollbackWrites;
+  };
+  const scheduled = app.store.create("release_run", PROJECT, { status: "SCHEDULED" });
+  assert.equal((await read()).status, "NO_PENDING_RECORDS");
+  assert.equal((await read()).scheduledBatches, 1);
+
+  let delivered, commits = 0, executions = 0;
+  const transport = {
+    create: async (key, body) => { delivered = { key, body }; throw Error("synthetic acknowledgement lost"); },
+    read: async key => key === delivered.key ? delivered.body : undefined,
+  };
+  const driver = createPublicationWakeDriver({ store: app.store, project: PROJECT, transport,
+    config: { secret: "fictional-status-fixture-key", wakePrefix: "fictional-wakes" },
+    persist: async () => { commits++; }, assertScope: () => {},
+    publish: async () => { executions++; return { release: { id: scheduled.id } }; } });
+  await driver.enqueue({ approvalId: "fictional-approval-bound-to-owner" });
+  const before = commits;
+  const pending = await read();
+  assert.equal(pending.status, "PENDING_RECORDS");
+  assert.equal(pending.pending.signedWakes, 1);
+  assert.deepEqual(pending.revisions, { metadata: 4, dataState: 9 });
+  assert.equal(JSON.stringify(pending).includes("fictional"), false);
+  assert.equal(commits, before);
+  assert.equal(executions, 0);
+
+  const blocked = await call("/invoke", "POST", httpHeaders, { operation: "PRIVATE_STATUS_V1" });
+  assert.equal(blocked.status, 404);
+  assert.equal(blocked.body.rollbackWrites, undefined);
+  const publicStatus = await call("/api/v2/status", "GET", httpHeaders);
+  assert.equal(publicStatus.status, 200);
+  assert.equal(publicStatus.body.rollbackWrites, undefined);
+
+  const [wake] = app.store.list("publication_wake", PROJECT);
+  const settled = await driver.consume({ id: wake.id, key: delivered.key, kind: "WAKE" });
+  assert.equal(settled.state, "RELEASED");
+  assert.equal(executions, 1);
+  assert.equal((await read()).status, "NO_PENDING_RECORDS");
+  dataState.dirty = true;
+  assert.equal((await read()).pending.persistencePending, true);
+  dataState.healthy = false;
+  assert.equal((await read()).status, "UNCONFIRMED");
 });
 
 test("public HTTP keeps login and CSRF enforcement; private forwarding credentials are not reflected", async t => {

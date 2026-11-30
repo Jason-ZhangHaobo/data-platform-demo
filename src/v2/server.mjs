@@ -221,6 +221,7 @@ import {
 import { verifyLifecycleReport } from "./lifecycle-evaluation.mjs";
 import {liveLifecycleOverview} from "./live-lifecycle-overview.mjs";
 import {invitedCloudEvaluationOverview} from "./invited-cloud-evaluation-overview.mjs";
+import {rollbackWriteRecords} from "./rollback-write-records.mjs";
 import {liveExecutionSnapshot} from "./live-lifecycle-execution.mjs";
 import {createDeliveryEvidenceAccess} from "./delivery-evidence-access.mjs";
 import {
@@ -2117,6 +2118,8 @@ export function createV2Server(options = {}) {
               healthy: replication?.dataState?.healthy === true,
             },
           },
+          ...(ingressChannel === "EVENT" && { rollbackWrites: rollbackWriteRecords({ store, project: PROJECT,
+            metadata, persistence: replication, activeOperations: controls.size, now: developmentNow() }) }),
           publicReady: false,
         });
       }
