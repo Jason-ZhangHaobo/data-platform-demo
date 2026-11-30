@@ -338,6 +338,7 @@ export class DataServiceManager {
     now = () => Date.now(),
     executeDapi,
     contractGate,
+    persistAdmission,
   }) {
     this.store = store;
     this.businessStore = businessStore;
@@ -350,6 +351,7 @@ export class DataServiceManager {
     this.fundSourceFor = fundSourceFor;
     this.syncSourceFor = syncSourceFor;
     this.contractGate = contractGate;
+    this.persistAdmission = persistAdmission;
     this.now = now;
     this.executeDapi =
       executeDapi ??
@@ -1040,9 +1042,24 @@ export class DataServiceManager {
       throw fail(429, "请求超过当前服务版本的每分钟限流", "RATE_LIMITED");
     }
     const started = this.now();
+    let admitted;
     try {
       assertAccess?.({service,application:app,version});
       if (access) query = customerQuery(query, access);
+      // A lookup must own a rate slot before the first asynchronous read.
+      // A restarted controller can see an admitted call even without its result.
+      admitted = this.#callLog(service, version, app, {}, started, { outcome: "PENDING", rowCount: 0 });
+      if (this.persistAdmission) {
+        try { await this.persistAdmission(); }
+        catch {
+          throw fail(503, "调用额度记录尚未确认，未开始读取结果", "SERVICE_CALL_ADMISSION_UNCONFIRMED");
+        }
+        const currentApp = this.#checkApplication(this.store.get("service_app", app.id, this.project), service.id);
+        const currentService = this.#service(service.id);
+        if (currentApp.version !== app.version || currentService.status !== "PUBLISHED" ||
+            currentService.publishedVersionId !== version.id)
+          throw fail(403, "原授权应用或发布版本已变化", "SERVICE_VERSION_FORBIDDEN");
+      }
       const result = await this.#execute(version, query);
       const response = access ? customerResponse(version, result, access) : result;
       if (assertResult) assertResult(response);
@@ -1059,7 +1076,7 @@ export class DataServiceManager {
             queryDigest:consumerWireQueryDigest(input),parametersDigest:consumerParametersDigest(query),paginationDigest:serviceHash(response.pagination),
             ...(app.issuanceEvidence?{issuanceDigest:serviceHash(app.issuanceEvidence)}:{})}}:{}),
           ...(isSync(version) ? { sourceEvidenceHash: serviceHash(version.sourceEvidence), paginationHash: serviceHash(response.pagination) } : {}),
-        });
+        }, admitted);
       return {
         ...response,
         ...(access ? { customerAccess: { maskedFields: access.maskedFields } } : {}),
@@ -1077,13 +1094,13 @@ export class DataServiceManager {
         publicDeployed: false,
       };
     } catch (error) {
-      if (!error.logged)
+      if (!["SERVICE_CALL_ADMISSION_UNCONFIRMED", "SERVICE_CALL_RESULT_UNCONFIRMED"].includes(error.code))
         this.#callLog(service, version, app, query, started, {
           outcome: error.status === 504 ? "TIMED_OUT" : "FAILED",
           statusCode: error.status ?? 500,
           rowCount: 0,
           error: error.message,
-        });
+        }, admitted);
       throw error;
     }
   }
@@ -1373,8 +1390,13 @@ export class DataServiceManager {
     const tokenHash = serviceHash(token),
       app = this.store
         .list("service_app", this.project)
-        .find((item) => item.tokenHash === tokenHash && item.status === "ACTIVE" && item.scope === this.scope);
-    if (!app) throw fail(401, "应用令牌无效", "TOKEN_INVALID");
+        .find((item) => item.tokenHash === tokenHash);
+    return this.#checkApplication(app, serviceId);
+  }
+
+  #checkApplication(app, serviceId) {
+    if (!app || app.status !== "ACTIVE" || app.scope !== this.scope)
+      throw fail(401, "应用令牌无效", "TOKEN_INVALID");
     if (Object.hasOwn(app, "expiresAt") &&
         (!Number.isFinite(Date.parse(app.expiresAt)) || this.now() >= Date.parse(app.expiresAt)))
       throw fail(401, "应用令牌已到期", "TOKEN_EXPIRED");
@@ -1383,7 +1405,20 @@ export class DataServiceManager {
     return app;
   }
 
-  #callLog(service, version, app, query, started, detail) {
+  #callLog(service, version, app, query, started, detail, admitted) {
+    const finishedAt = this.now();
+    const entry = {
+      parameters: query,
+      ...(detail.outcome === "PENDING" ? {} : {
+        finishedAt: new Date(finishedAt).toISOString(), durationMs: Math.max(0, finishedAt - started),
+      }),
+      ...detail,
+    };
+    if (admitted) {
+      const settled = this.store.update("service_call", admitted.id, this.project, entry, { expectedVersion: admitted.version });
+      if (!settled) throw fail(503, "原调用结果尚未确认，请查看原调用记录", "SERVICE_CALL_RESULT_UNCONFIRMED");
+      return settled;
+    }
     return this.store.create("service_call", this.project, {
       serviceId: service.id,
       serviceType: service.serviceType,
@@ -1391,10 +1426,7 @@ export class DataServiceManager {
       versionNumber: version.versionNumber,
       applicationId: app.id,
       startedAt: new Date(started).toISOString(),
-      finishedAt: new Date(this.now()).toISOString(),
-      durationMs: Math.max(0, this.now() - started),
-      parameters: query,
-      ...detail,
+      ...entry,
     });
   }
 }

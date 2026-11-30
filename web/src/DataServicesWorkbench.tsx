@@ -114,9 +114,9 @@ type ServiceCall = {
   versionNumber: number;
   applicationId: string;
   outcome: string;
-  statusCode: number;
+  statusCode?: number;
   rowCount: number;
-  durationMs: number;
+  durationMs?: number;
   createdAt: string;
 };
 type TestReceipt = {
@@ -184,6 +184,7 @@ const labels: Record<string, string> = {
   PUBLISHED: "已发布",
   RETIRED: "历史版本",
   SUCCEEDED: "成功",
+  PENDING: "结果待核对",
   RATE_LIMITED: "已限流",
   TIMED_OUT: "已超时",
   FAILED: "失败",
@@ -1358,8 +1359,8 @@ LIMIT :limit OFFSET :offset`}</pre>
                 {labels[call.outcome] ?? call.outcome}
               </span>
               <code>V{call.versionNumber} · {call.id.slice(0, 8)}</code>
-              <span>{call.rowCount}行</span>
-              <span>{call.durationMs}ms</span>
+              <span>{call.outcome === "PENDING" ? "—" : call.rowCount+"行"}</span>
+              <span>{call.durationMs === undefined ? "—" : call.durationMs+"ms"}</span>
             </div>
           ))}
             {!callsForSelected.length && (
