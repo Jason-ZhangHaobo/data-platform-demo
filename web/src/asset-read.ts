@@ -24,20 +24,26 @@ export function createAssetReader<A extends { id: string }, M, S, Q, D extends {
   onCatalog: (result: AssetCatalogRead<A, M, S, Q>) => void; onDetail: (result: AssetDetailRead<D>) => void;
 }) {
   let live = true, catalogSequence = 0, detailSequence = 0, selectionEpoch = 0, selectedId = initialId ?? "";
+  let selectedProof: ((value: D) => boolean) | undefined;
   let criteria: AssetCriteria = { query: "", kind: "" }, initialPending = Boolean(initialId);
   let inFlight: { key: string; promise: Promise<boolean> } | undefined;
   const cached = new Map<string, D>();
   async function request<T>(path: string) { return api<T>(path); }
-  async function select(id: string) {
+  async function select(id: string, proof?: (value: D) => boolean) {
     if (!live) return false;
-    selectedId = id; selectionEpoch++; const sequence = ++detailSequence;
+    selectedId = id; selectedProof = proof; selectionEpoch++; const sequence = ++detailSequence;
     if (!id) { onDetail({ state: "EMPTY", id: "" }); return true; }
     const current = () => live && sequence === detailSequence && selectedId === id;
-    onDetail({ state: "LOADING", id, value: cached.get(id) });
+    const saved = () => {
+      const value = cached.get(id);
+      return value && (!proof || proof(value)) ? value : undefined;
+    };
+    onDetail({ state: "LOADING", id, value: saved() });
     try {
       const value = await api<D>(assetResourcePath(id));
       if (!current()) return false;
       if (!validDetail(value, id)) throw Error("资产详情或版本回执不完整，未采用其他资产的结果。");
+      if (proof && !proof(value)) throw Error("本次读取与原窗口引用不一致，请核对原资产证据。");
       if (cached.has(id) && isOlder(value, cached.get(id)!)) throw Error("详情早于已确认版本；保留已读快照，请重新核对。");
       cached.set(id, value); onDetail({ state: "READY", id, value }); return true;
     } catch (cause) {
@@ -45,7 +51,7 @@ export function createAssetReader<A extends { id: string }, M, S, Q, D extends {
         const error = cause as {status?:number;code?:string} | undefined;
         if (error?.code === "WORKBENCH_SESSION_CHANGED" || [401,403,404].some(status => status === error?.status))
           cached.delete(id);
-        onDetail({ ...failure(cause), id, value: cached.get(id) });
+        onDetail({ ...failure(cause), id, value: saved() });
       }
       return false;
     }
@@ -67,10 +73,10 @@ export function createAssetReader<A extends { id: string }, M, S, Q, D extends {
       if (![assets, metrics, standards, tasks].every(Array.isArray) || !assets.every(validAsset)) throw Error("资产目录响应不完整，数量和空结果尚未确认。");
       onCatalog({ state: "READY", criteria: scope, assets, metrics, standards, tasks });
       if (epoch === selectionEpoch) {
-        const next = initialId && selectedId === initialId ? initialId :
+        const next = selectedProof ? selectedId : initialId && selectedId === initialId ? initialId :
           assets.find(asset => asset.id === selectedId)?.id ?? assets.find(asset => asset.id === initialId)?.id ??
           assets.find(asset => asset.id === "landing:raw_positions")?.id ?? assets[0]?.id ?? "";
-        void select(next);
+        void select(next,next === selectedId ? selectedProof : undefined);
       }
       return true;
     } catch (cause) { if (current()) onCatalog({ ...failure(cause), criteria: scope }); return false; }
@@ -84,11 +90,12 @@ export function createAssetReader<A extends { id: string }, M, S, Q, D extends {
   }
   function confirmDetail(id: string, value: D) {
     if (!live || value.id !== id || !validDetail(value, id) || cached.has(id) && isOlder(value, cached.get(id)!)) return false;
+    if (id === selectedId && selectedProof && !selectedProof(value)) return false;
     cached.set(id, value);
     if (selectedId === id) { detailSequence++; onDetail({ state: "READY", id, value }); }
     return true;
   }
-  return { search, select, confirmDetail, refreshDetail: () => select(selectedId), close() { live = false; catalogSequence++; detailSequence++; selectionEpoch++; cached.clear(); } };
+  return { search, select, confirmDetail, refreshDetail: () => select(selectedId,selectedProof), close() { live = false; catalogSequence++; detailSequence++; selectionEpoch++; cached.clear(); } };
 }
 
 export type AnnotationValues = { businessName: string; description: string; domain: string; owner: string; tagText: string };
@@ -132,3 +139,19 @@ export const assetDetailValid = (value: unknown, id: string): boolean => {
     (v.lineage.columnLineages===undefined||Array.isArray(v.lineage.columnLineages)&&v.lineage.columnLineages.every(item=>sqlValueLineageValid(item,v.lineage!.nodes!))&&new Set(v.lineage.columnLineages.map(item=>(item as {assetId:string}).assetId)).size===v.lineage.columnLineages.length&&
     v.lineage.sqlColumnLineageParsed===(v.lineage.columnLineages.length>0&&v.lineage.columnLineages.every(item=>(item as {status:string}).status==='COMPLETE'))));
 };
+
+export type StreamAssetCitation = {assetId:string;runId:string;savepointDigest:string;evidenceHash:string;rowCount:number};
+export function streamCitationValid(value: unknown): value is StreamAssetCitation {
+  const v = value as Partial<StreamAssetCitation> | null;
+  return Boolean(v && typeof v.runId==="string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v.runId) &&
+    v.assetId==="stream-window:"+v.runId && typeof v.savepointDigest==="string" && /^[a-f0-9]{64}$/.test(v.savepointDigest) &&
+    typeof v.evidenceHash==="string" && /^[a-f0-9]{64}$/.test(v.evidenceHash) &&
+    typeof v.rowCount==="number" && Number.isSafeInteger(v.rowCount) && v.rowCount>0 && v.rowCount<=10000);
+}
+
+export function streamAssetMatchesCitation(value: unknown,citation:StreamAssetCitation) {
+  if (!assetDetailValid(value,citation.assetId)) return false;
+  const v = value as {kind:string;status:string;rowCount:number;evidenceHash:string;versionId:string;streamWindow?:{savepointDigest:string}};
+  return v.kind==="STREAM_WINDOW_SNAPSHOT" && v.status==="VERIFIED" && v.versionId===citation.runId &&
+    v.rowCount===citation.rowCount && v.evidenceHash===citation.evidenceHash && v.streamWindow?.savepointDigest===citation.savepointDigest;
+}

@@ -707,6 +707,7 @@ export async function generateAssetInsight(
       system: asset.system,
       rowCount: asset.rowCount,
       syncSourceStatus: asset.syncSource?.status,
+      ...(asset.kind === "STREAM_WINDOW_SNAPSHOT" && {rowScope:"VERIFIED_STOPPED_RUN_ARCHIVE"}),
       fields: (asset.fields ?? []).map(({ name, type }) => ({ name, type })),
       tags: asset.tags,
     })),

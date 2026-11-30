@@ -75,11 +75,22 @@ test("only complete stopped Kafka windows with matching artifacts are executable
   assert.equal(checked.evaluatedCount,1);
   assert.equal(checked.assetVersionId,resumed.run.id);
   assert.equal(checked.assetEvidenceHash,found.asset.evidenceHash);
+  const context=assets.agentContext(),request={answer:"引用原窗口核对成交量",assetIds:[id]};
+  const insight=assets.validateAgentInsight(request,context);
+  const citation={assetId:id,runId:resumed.run.id,savepointDigest:resumed.run.liveWindow.savepointDigest,
+    evidenceHash:found.asset.evidenceHash,rowCount:1};
+  assert.deepEqual(insight.streamCitations,[citation]);
+  assert.deepEqual(assets.validateAgentInsight({answer:"查看窗口血缘",assetIds:["fixture:positions"],lineageFocusAssetId:id},context).streamCitations,[citation]);
   const changed={...resumed.run.liveWindow,sqlDigest,windowRows:[{...rows[2],total_volume:999}]};
   writeFileSync(resumed.receipt,JSON.stringify(changed));
   assert.throws(()=>assets.executionRows(id),{code:"ASSET_NOT_FOUND"});
+  assert.throws(()=>assets.validateAgentInsight(request,context),{code:"ASSET_STREAM_CITATION_CHANGED"});
   assert.throws(()=>quality.runRule(rule.id),{code:"ASSET_NOT_FOUND"});
   assert.equal(store.list("quality_run",PROJECT).length,1);
+  store.update("stream_run",resumed.run.id,PROJECT,{liveWindow:{...resumed.run.liveWindow,windowRows:changed.windowRows}});
+  assert.notEqual(assets.detail(id).evidenceHash,citation.evidenceHash);
+  assert.throws(()=>assets.validateAgentInsight(request,context),{code:"ASSET_STREAM_CITATION_CHANGED"});
+  assert.deepEqual(insight.streamCitations,[citation]);
 });
 
 function setup() {
@@ -305,6 +316,15 @@ test("asset model adapter receives summaries and never business rows", async () 
           fields: [{ name: "market_value", type: "DECIMAL(18,2)" }],
           hiddenRows: [{ client_id: "CLIENT-SHOULD-NOT-LEAK" }],
         },
+        {
+          id: "stream-window:synthetic",
+          name: "verified_window",
+          kind: "STREAM_WINDOW_SNAPSHOT",
+          rowCount: 32,
+          fields: [{ name: "total_volume", type: "BIGINT" }],
+          streamCitation: { evidenceHash: "WINDOW_HASH_MUST_STAY_LOCAL", savepointDigest: "SAVEPOINT_MUST_STAY_LOCAL" },
+          windowRows: [{ security_code: "RAW_WINDOW_MUST_NOT_LEAK" }],
+        },
       ],
       lineage: [
         {
@@ -356,6 +376,8 @@ test("asset model adapter receives summaries and never business rows", async () 
   assert.match(sent, /landing:raw_positions/);
   assert.match(sent, /positions_contract/);
   assert.match(sent, /schema-evidence/);
+  assert.match(sent, /VERIFIED_STOPPED_RUN_ARCHIVE/);
+  assert.doesNotMatch(sent, /WINDOW_HASH_MUST_STAY_LOCAL|SAVEPOINT_MUST_STAY_LOCAL|RAW_WINDOW_MUST_NOT_LEAK/);
   assert.doesNotMatch(sent, /CLIENT-SHOULD-NOT-LEAK/);
   assert.doesNotMatch(sent, /CLIENT-CONTRACT-MUST-NOT-LEAK/);
   assert.equal(generated.insight.assetIds[0], "landing:raw_positions");
