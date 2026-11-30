@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { annotationRecoveryLocation } from "./asset-annotation-submission";
+import { windowArchiveHandoff, windowAssetMatches, type WindowAssetHandoff, type WindowReceipt } from "./realtime-archive-handoff";
 import {
   Activity,
   AlertTriangle,
@@ -54,6 +56,7 @@ type StreamRun = {
   error?: string;
   errorCode?: string;
   liveSqlDigest?: string;
+  liveWindow?: WindowReceipt;
 };
 type StreamWindowRow = {
   window_start_utc: string;
@@ -115,13 +118,11 @@ type StreamJob = {
   windowCrashEnabled?: boolean;
   brokerCrashEnabled?: boolean;
   liveWindowEnabled?: boolean;
-  liveWindow?: {
+  liveWindow?: WindowReceipt & {
     runId: string;
     flinkJobId: string;
     sourcePartitions: number;
-    committedWindowCount: number;
     windowRows: StreamWindowRow[];
-    savepointDigest?: string;
     planDigest?: string;
     restoredSavepointDigest?: string;
   };
@@ -208,7 +209,55 @@ const isKafkaFlink = (job?: StreamJob) => job?.adapter === "kafka-flink-local-v1
 const jobLabel = (job: StreamJob) => isKafkaFlink(job) && job.status === "CAUGHT_UP"
   ? "已核验" : labels[job.status] ?? job.status;
 
-function KafkaFlinkJobEvidence({job}:{job:StreamJob}) {
+function OpenWindowAsset({api,expected}:{api:Api;expected:WindowAssetHandoff}) {
+  const [state,setState] = useState<"IDLE"|"LOADING"|"ERROR">("IDLE");
+  const active = useRef(true), pending = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  async function open() {
+    if (pending.current) return;
+    pending.current = true;
+    setState("LOADING");
+    try {
+      const asset = await api<unknown>(expected.path);
+      if (!active.current) return;
+      if (!windowAssetMatches(asset,expected)) { setState("ERROR"); return; }
+      setState("IDLE");
+      location.assign(annotationRecoveryLocation(location.href,expected.assetId).href);
+    } catch {
+      if (active.current) setState("ERROR");
+    } finally {
+      pending.current = false;
+    }
+  }
+  return <>
+    <button type="button" className="button" disabled={state==="LOADING"} onClick={()=>void open()}>
+      {state==="LOADING" ? "正在核对资产…" : state==="ERROR" ? "重新核对本次资产" : "查看本次窗口资产"}
+    </button>
+    {state==="ERROR"&&<p role="status">本次窗口资产暂未核对通过。原运行记录仍可查看。</p>}
+  </>;
+}
+
+function WindowArchiveStatus({api,jobId,runId,status,receipt}:{
+  api:Api;jobId:string;runId:string;status:string;receipt:WindowReceipt;
+}) {
+  const result = windowArchiveHandoff(jobId,runId,status,receipt);
+  return <div className="stream-window-archive" aria-label="本次窗口归档">
+    {result.state==="READY" ? <>
+      <strong>{result.archiveSha ? "完整归档回执" : "原窗口留存"} · {result.count} 条</strong>
+      <OpenWindowAsset api={api} expected={result}
+        key={JSON.stringify([result.jobId,result.runId,result.savepointDigest,result.count,result.archiveSha])}/>
+    </> : <p role="status">{
+      result.state==="LIMIT_EXCEEDED" ? "完整归档超过单次上限。仍可预览最近窗口和使用原保存点。" :
+      result.state==="EMPTY" ? "本次运行没有提交窗口。" :
+      result.state==="RUNNING" ? "停止后可核对完整归档。" : "本次运行尚无可核对的完整归档。"
+    }</p>}
+  </div>;
+}
+
+function KafkaFlinkJobEvidence({job,api}:{job:StreamJob;api:Api}) {
   const evidence = job.engineEvidence;
   const checkpointRecovery = evidence?.checkpointRecovery;
   const brokerFailover = evidence?.brokerFailover;
@@ -221,7 +270,7 @@ function KafkaFlinkJobEvidence({job}:{job:StreamJob}) {
         <div><span>已提交窗口结果</span><strong>{live.committedWindowCount} 条</strong></div>
       </div>
       <div className="stream-evidence-grid">
-        <KafkaWindowTable rows={live.windowRows}/>
+        <KafkaWindowTable rows={live.windowRows} title="最近十秒行情窗口（UTC）"/>
         <section>
           <header><h4>当前 Flink 作业</h4></header>
           <div className="stream-checkpoints"><article><Clock3 size={14}/><div>
@@ -230,6 +279,7 @@ function KafkaFlinkJobEvidence({job}:{job:StreamJob}) {
             {live.restoredSavepointDigest && <code title={live.restoredSavepointDigest}>原保存点 {live.restoredSavepointDigest.slice(0,12)}</code>}
             {live.savepointDigest && <code title={live.savepointDigest}>SHA-256 {live.savepointDigest.slice(0,12)}</code>}
           </div></article></div>
+          {live.runId===job.lastRunId&&<WindowArchiveStatus api={api} jobId={job.id} runId={live.runId} status={job.status} receipt={live}/>}
         </section>
       </div>
     </> : job.liveWindowEnabled ? <div className="ingestion-empty"><Activity size={25}/><p>
@@ -276,14 +326,16 @@ function KafkaFlinkJobEvidence({job}:{job:StreamJob}) {
         <div><strong>{run.error ?? (run.liveSqlDigest ? "持续行情窗口" : "本机行情恢复验收")}</strong></div>
         <small>{run.errorCode ?? (run.durationMs === undefined ?
           live?.runId === run.id ? "持续接收中" : "等待引擎回执" : `${compact(run.durationMs / 1000)} 秒`)}</small>
+        {run.status==="STOPPED"&&run.liveWindow&&run.id!==live?.runId&&
+          <WindowArchiveStatus api={api} jobId={job.id} runId={run.id} status={run.status} receipt={run.liveWindow}/>}
       </article>)}
     </section>
   </>;
 }
 
-function KafkaWindowTable({rows}:{rows:StreamWindowRow[]}) {
+function KafkaWindowTable({rows,title="十秒行情窗口（UTC）"}:{rows:StreamWindowRow[];title?:string}) {
   return <section>
-    <header><h4>十秒行情窗口（UTC）</h4><span>{rows.length} 条</span></header>
+    <header><h4>{title}</h4><span>{rows.length} 条</span></header>
     <div className="stream-table-wrap"><table><thead><tr><th>起始时间</th><th>证券</th><th>事件</th><th>成交量</th></tr></thead>
       <tbody>{rows.map(row => <tr key={row.window_start_utc+row.security_code}>
         <td><time dateTime={row.window_start_utc.replace(" ","T")+"Z"}>{row.window_start_utc.slice(11)}</time></td>
@@ -559,7 +611,7 @@ export function RealtimeWorkbench({
               {selectedJob.liveWindowEnabled && selectedJob.status==="STOPPED" && selectedJob.liveWindow?.planDigest && selectedJob.liveWindow.savepointDigest &&
                 <button className="button" onClick={resume} disabled={!canWrite || !!busy}><RotateCcw size={14}/>从保存点继续</button>}
             </div></header>
-            {isKafkaFlink(selectedJob) ? <KafkaFlinkJobEvidence job={selectedJob}/> : <>
+            {isKafkaFlink(selectedJob) ? <KafkaFlinkJobEvidence job={selectedJob} api={api}/> : <>
             <div className="stream-proof-grid"><div><span>状态</span><strong>{labels[selectedJob.status] ?? selectedJob.status}</strong></div><div><span>唯一事件</span><strong>{compact(selectedJob.processedEventCount)}</strong></div><div><span>重复事件</span><strong>{compact(selectedJob.duplicateCount)}</strong></div><div><span>Checkpoint</span><strong>{selectedJob.checkpoints.length}</strong></div><div><span>延迟</span><strong>{compact(selectedJob.lagMs)} ms</strong></div><div><span>吞吐</span><strong>{compact(selectedJob.throughputPerSecond)}/s</strong></div></div>
             {["FAILED", "INTERRUPTED"].includes(selectedJob.status) && <div className="stream-recovery"><AlertTriangle size={18} /><div><strong>恢复必须保留Checkpoint前缀</strong><p>先登记修正事件日志，再由后端比较已处理前缀；不一致时拒绝跳过。</p></div><button className="button" onClick={createRecoveryRevision} disabled={!canWrite || !!busy || latestRevision?.fileName === "quotes_recovered.jsonl"}><RefreshCw size={14} />登记修正版本</button><button className="button primary" onClick={recover} disabled={!canWrite || !!busy || latestRevision?.fileName !== "quotes_recovered.jsonl"}><RotateCcw size={14} />从Checkpoint恢复</button></div>}
             <div className="stream-evidence-grid">
