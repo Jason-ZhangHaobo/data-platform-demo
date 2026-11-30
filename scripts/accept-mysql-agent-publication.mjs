@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,6 +20,7 @@ import { PROJECT } from "../src/v2/request-scope.mjs";
 import { runV2Cli } from "../bin/shuduo.mjs";
 import { handleV2Mcp } from "../bin/shuduo-mcp.mjs";
 import { fileObjects, postWithLostResponse, startFixture } from "./accept-mysql-metadata-recovery.mjs";
+import { runConsumerAcceptance } from "./verify-service-consumer.mjs";
 
 const entryPoint = fileURLToPath(import.meta.url);
 const ownerEmail = "publication-recovery@example.invalid", otherEmail = "publication-other@example.invalid";
@@ -194,6 +196,79 @@ async function executeQueuedBatch(directory, artifactRoot, prepared) {
   }
 }
 
+async function consumeRecoveredBatch({root,boot,call,owner,other,release,batchIds,after}) {
+  const sourceReleaseRunId=batchIds[1];
+  const holdingsSpec={name:"虚构恢复持仓",slug:"recovered-holdings",fields:["client_id","holding_market_value","security_count"],
+    timeoutMs:3000,rateLimitPerMinute:12};
+  const cashSpec={name:"虚构恢复现金",slug:"recovered-cash",fields:["client_id","available_cash","total_assets"],
+    timeoutMs:3000,rateLimitPerMinute:12};
+  const xapiSpec={name:"虚构恢复客户资产",slug:"recovered-combined",timeoutMs:3000,rateLimitPerMinute:6,
+    steps:[{alias:"holdings",dapiSlug:holdingsSpec.slug},{alias:"cash",dapiSlug:cashSpec.slug}]};
+  const servicePlan={taskId:release.sourceAgentTaskId,packageDigest:release.packageDigest,sourceReleaseRunId,
+    dapis:[holdingsSpec,cashSpec],xapi:xapiSpec,applicationName:"虚构恢复批次验收应用"};
+  const wallAt=Date.now(), at=Math.max(wallAt,after), base=await boot(at,{servicePlan});
+  const write=async(path,body,status=200,headers=owner)=>
+    (await call(path,status,{headers,body,key:randomUUID()})).value;
+  const session=(await call("/auth/session",200,{headers:owner})).value;
+  assert.equal(session.consumptionOnly,true);
+  assert.equal(session.readOnly,false);
+  const development=(await call("/status",200,{headers:owner})).value;
+  assert.equal(development.spark.healthVerified,false);
+  assert.equal(development.agentDevelopment.publishAvailable,false);
+  const dapiRoute="/data-services/dapis",dapiBody={...holdingsSpec,sourceReleaseRunId};
+  assert.equal((await write(dapiRoute,dapiBody,403,other)).code,"PUBLIC_SERVICE_CLOSED");
+  assert.equal((await write(dapiRoute,{...dapiBody,sourceReleaseRunId:batchIds[0]},403)).code,"PUBLIC_SERVICE_TARGET_MISMATCH");
+  const publish=async(route,body)=>{
+    const draft=await write(route,body,201);
+    const path=route+"/"+draft.id;
+    assert.equal((await write(path+"/test",{})).test.status,"PASSED");
+    const {version}=await write(path+"/publish",{configHash:draft.currentVersion.configHash});
+    assert.equal(version.id,draft.currentVersion.id);
+    return {id:draft.id,slug:draft.slug,versionId:version.id,configHash:version.configHash};
+  };
+  const holdings=await publish(dapiRoute,dapiBody);
+  const cash=await publish(dapiRoute,{...cashSpec,sourceReleaseRunId});
+  const xapi=await publish("/data-services/xapis",{...xapiSpec,steps:[
+    {alias:"holdings",dapiId:holdings.id,dapiVersionId:holdings.versionId},
+    {alias:"cash",dapiId:cash.id,dapiVersionId:cash.versionId},
+  ]});
+  const issued=await write("/data-services/applications",{name:servicePlan.applicationName,serviceIds:[holdings.id,xapi.id]},201);
+  const {application,token}=issued;
+  assert.deepEqual(application.serviceIds,[holdings.id,xapi.id]);
+  const source={schema:"shuduo-service-consumer-source/v1",scope:"PRIVATE_CLOUD_TEST",sourceKind:"AGENT",
+    taskId:servicePlan.taskId,revisionId:release.sourceRevisionId,revisionHash:release.sourceCodeHash,
+    developmentRunId:release.sourceRunId,contextId:context.id,validationContractId,packageDigest:servicePlan.packageDigest,
+    releaseId:release.id,sourceReleaseRunId};
+  const planFile=join(root,"consumer-plan.json"),tokenFile=join(root,"consumer-token"),reportFile=join(root,"consumer-report.json");
+  const plan={protocol:"SERVICE_CONSUMER_V2",authorized:true,testOnly:true,privateFixture:true,origin:base,approvedOrigin:base,
+    startedAt:new Date(wallAt-1000).toISOString(),deadline:new Date(wallAt+60000).toISOString(),timeoutMs:5000,maxRequests:15,reportFile,
+    expectedRows:context.expected,source,
+    dapis:[{...holdings,alias:"holdings",fields:holdingsSpec.fields,granted:true},{...cash,alias:"cash",fields:cashSpec.fields,granted:false}],
+    xapi,ungranted:{type:"DAPI",slug:cash.slug},rateLimit:{serviceId:xapi.id,perMinute:6}};
+  const revokePath="/data-services/applications/"+application.id+"/revoke";
+  try{
+    await writeFile(planFile,JSON.stringify(plan),{flag:"wx",mode:0o600});
+    await writeFile(tokenFile,token,{flag:"wx",mode:0o600});
+    await runConsumerAcceptance({planFile,tokenFile,execute:true});
+  }finally{
+    await write(revokePath,{});
+  }
+  await runConsumerAcceptance({planFile,tokenFile,execute:true,phase:"revoked"});
+  await unlink(tokenFile);
+  const report=JSON.parse(await readFile(reportFile,"utf8"));
+  assert.deepEqual(report.phases,{consume:"PASSED",revoked:"PASSED"});
+  assert.equal(report.requestCount,15);
+  assert.deepEqual(report.source,source);
+  const calls=["DAPI","XAPI"].map(type=>{
+    const receipt=report.requests.find(item=>item.type===type&&item.statusCode===200);
+    assert.ok(receipt);
+    const params=new URLSearchParams({agent_task_id:source.taskId,package_digest:source.packageDigest,
+      release_id:source.releaseId,release_batch_id:sourceReleaseRunId,call_id_digest:receipt.callIdDigest});
+    return {path:"/data-services/task-evidence?"+params,type,versionId:receipt.versionId,digest:receipt.callIdDigest};
+  });
+  return {applicationId:application.id,source,calls,requestCount:report.requestCount,resumeAt:at+Date.now()-wallAt+1000};
+}
+
 export async function verifyMysqlAgentPublication() {
   const password=process.env.SHUDUO_TEST_METADATA_PASSWORD;
   assert.ok(password,"Missing disposable CI MySQL metadata credential");
@@ -219,7 +294,7 @@ export async function verifyMysqlAgentPublication() {
       V2_PUBLIC_PUBLICATION_EXPIRES_AT:new Date(initial+3600000).toISOString(),V2_PRIVATE_RELEASE_TRIGGER_NAMES:triggerName,
       // Only this disposable fixture: one saved development run, one saved rehearsal and two queued batches.
       V2_SCHEDULER_TICK_SECRET:timerSecret,V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT:"4"};
-    const boot=async (at,{readOnly=false,expiredWorker=false}={})=>{
+    const boot=async (at,{readOnly=false,expiredWorker=false,servicePlan}={})=>{
       if(instance){
         const abrupt=!readOnly||expiredWorker;
         await instance.stop(abrupt);
@@ -227,8 +302,9 @@ export async function verifyMysqlAgentPublication() {
         if(abrupt)abruptRestarts++;
       }
       instance=await startFixture(join(root,"agent-"+(pids.size+1)),objects,env,
-        {at,readOnly,expiredWorker,artifacts,queueDirectory},entryPoint);
+        {at,readOnly,expiredWorker,servicePlan,artifacts,queueDirectory},entryPoint);
       assert.ok(!pids.has(instance.pid));pids.add(instance.pid);
+      return "http://127.0.0.1:"+instance.port;
     };
     await boot(initial);
     const call=async(path,status,{body,headers,key}={})=>{
@@ -359,12 +435,36 @@ export async function verifyMysqlAgentPublication() {
       ...[first.remoteSubmission.prepared,secondPrepared].flatMap(item=>[item.jobKey,item.resultKey]),
       secondPrepared.resultKey.replace(/\.json$/,".claim"),
     ].map(key=>queueFile("",key)).sort(),"Expected two jobs, two results and the one actual Worker claim");
-    await boot(lateAt+1000,{readOnly:true});
+    const consumption=await consumeRecoveredBatch({root,boot,call,owner,other,release,batchIds,after:lateAt+1000});
+    await boot(consumption.resumeAt,{readOnly:true});
+    const revisionBeforeReadOnly=(await inspector.load(PROJECT)).revision;
     assert.deepEqual(await read(original),final);
     assert.deepEqual(await read(historyPath),savedHistory);
     await read(original,403,other);
     await read(original,401,{});
     assert.equal((await call(path,403,{body:{...body,approvalId:approved.approvalId},headers:owner,key:requestId})).value.code,"PUBLIC_READ_ONLY");
+    for(const record of consumption.calls){
+      const receipt=await read(record.path);
+      assert.equal(receipt.sourceReleaseRunId,second.id);
+      assert.equal(receipt.services.length,1);
+      const entry=receipt.services[0],savedCall=entry.call;
+      assert.equal(entry.status,"VERIFIED",entry.code);
+      assert.equal(entry.serviceType,record.type);
+      assert.equal(entry.versionId,record.versionId);
+      assert.deepEqual(entry.source,consumption.source);
+      assert.equal(sha256(savedCall.callId),record.digest);
+      assert.equal(savedCall.applicationId,consumption.applicationId);
+      assert.equal(savedCall.applicationStatus,"REVOKED");
+      assert.equal(savedCall.attribution.channel,"BEARER_HTTP");
+      await read(record.path,403,other);
+      await read(record.path,401,{});
+    }
+    const applicationRecords=await records("service_app","data_service_version");
+    assert.equal(applicationRecords.service_app.length,1);
+    assert.equal(applicationRecords.service_app[0].status,"REVOKED");
+    assert.equal(applicationRecords.data_service_version.length,3);
+    assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeReadOnly);
+    assert.equal((await createdJobs()).length,2);
     const client={request:path=>read(path)};
     let cli;
     assert.equal(await runV2Cli(["agent","publication-request","--id",taskId,"--request-id",requestId],{},
@@ -381,7 +481,8 @@ export async function verifyMysqlAgentPublication() {
       wrongBatchResultRejected:true,duplicateResultNoWrite:true,schedulingClosedDuringSettlement:true,
       modelProvider:"NOT_INVOKED",workerExecution:"ONE_ACTUAL_SPARK_BATCH_AND_ONE_SIGNED_FIXTURE",
       sparkVersion:sparkResult.engineVersion,sparkExecutions:1,sparkResultScenarios:sparkResult.validation.regressions.length,
-      deliveryTestSqlExecuted:sparkResult.testSqlValidation.passed};
+      deliveryTestSqlExecuted:sparkResult.testSqlValidation.passed,authorizedConsumerRequests:consumption.requestCount,
+      recoveredBatchDapiXapi:true,revocationAndReadOnlyReceiptsRecovered:true};
   }finally{
     try{await instance?.stop();}
     finally{await inspector?.close();await rm(root,{force:true,recursive:true});}
@@ -390,8 +491,9 @@ export async function verifyMysqlAgentPublication() {
 
 if(process.argv[1]===entryPoint){
   const [instanceRoot,objects,raw]=process.argv.slice(2);
-  const {at,readOnly,expiredWorker,artifacts,queueDirectory}=JSON.parse(raw);
-  const now=()=>at,queue=fixtureQueue(queueDirectory,now);
+  const {at,readOnly,expiredWorker,servicePlan,artifacts,queueDirectory}=JSON.parse(raw);
+  const started=Date.now();
+  const now=servicePlan?()=>at+Date.now()-started:()=>at,queue=fixtureQueue(queueDirectory,now);
   const runner=async()=>{throw Error("Fixture must not execute Spark");};
   runner.verify=async()=>{};
   runner.descriptor={engine:"Apache Spark",isolation:"REMOTE_FUNCTION",transport:"PRIVATE_OSS_QUEUE",
@@ -416,11 +518,14 @@ if(process.argv[1]===entryPoint){
     }};
   }
   const listener=startCloudV2Listener({...process.env,V2_FC_PUBLIC_READ_ONLY:String(readOnly),
-    V2_DURABLE_SQL_AGENT_ENABLED:String(!readOnly),V2_PRIVATE_RELEASE_ENABLED:String(!readOnly),
-    ...(!readOnly||expiredWorker?{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"}:{}),
+    V2_DURABLE_SQL_AGENT_ENABLED:String(!readOnly&&!servicePlan),V2_PRIVATE_RELEASE_ENABLED:String(!readOnly&&!servicePlan),
+    ...(servicePlan?{V2_FC_PUBLIC_WRITE_SCOPE:"SERVICE_CONSUMPTION_ONLY",V2_PRIVATE_DATA_SERVICES_ENABLED:"true",
+      V2_PUBLIC_SERVICE_PLAN:JSON.stringify(servicePlan),V2_PUBLIC_SERVICE_STARTS_AT:new Date(at-1000).toISOString(),
+      V2_PUBLIC_SERVICE_EXPIRES_AT:new Date(at+65000).toISOString()}:
+      !readOnly||expiredWorker?{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"}:{}),
     ...(expiredWorker?{V2_AGENT_DRIVER_MODE:"OSS_EVENTS",OSS_BUCKET:eventBucket,V2_AGENT_EVENT_ACCOUNT_ID:eventAccount,
       V2_SPARK_EXECUTOR_SECRET:queueConfig.sharedSecret}:{})},{
-    host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>!readOnly||expiredWorker?runner:undefined,
+    host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>!readOnly&&!servicePlan||expiredWorker?runner:undefined,
     createArtifactStore:()=>new LocalArtifactStore(artifacts),createDataBackend:()=>fileObjects(objects),
     openMetadataBackend:MySqlMetadataBackend.open,
   });
