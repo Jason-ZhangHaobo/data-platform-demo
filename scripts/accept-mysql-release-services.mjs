@@ -13,11 +13,12 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
   assert.equal(expectedRows.length, 2);
   const [allowed, forbidden] = expectedRows;
   assert.notEqual(allowed.client_id, forbidden.client_id);
+  assert.notEqual(allowed.holding_market_value, forbidden.holding_market_value);
   const evidencePath = "/data-services/task-evidence?" + selector;
   const {application, token} = await api("/data-services/applications", 201, {
     name: "虚构单客户授权验收",
     serviceIds: [holdings.id, combined.id],
-    customerAccess: {clientId: allowed.client_id, maskedFields: ["client_id", "holding_market_value", "total_assets"]},
+    customerAccess: {clientId: allowed.client_id, maskedFields: ["client_id", "security_count", "total_assets"]},
     ttlSeconds: 300,
   }, randomUUID());
   const invoke = async (path, status) => {
@@ -30,10 +31,10 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
   const receiptIds = [];
   const services = [
     {path: "dapis/" + holdings.slug, versionId: holdings.versionId, expected: {
-      client_id: "******", holding_market_value: "******", security_count: allowed.security_count,
+      client_id: "******", holding_market_value: allowed.holding_market_value, security_count: "******",
     }},
     {path: "xapis/" + combined.slug, versionId: combined.versionId, expected: {
-      client_id: "******", holdings: {holding_market_value: "******", security_count: allowed.security_count},
+      client_id: "******", holdings: {holding_market_value: allowed.holding_market_value, security_count: "******"},
       cash: {available_cash: allowed.available_cash, total_assets: "******"},
     }},
   ];
