@@ -1,12 +1,34 @@
 import { isServiceGrantRequestId, serviceGrantRequestPath } from "../../src/v2/service-grant-request.mjs";
 
-export type ReviewedGrantRequest = {requestId:string;serviceId:string;versionId:string};
+type VersionMap = Record<string, string>;
+export type ReviewedGrantRequest = {requestId:string;serviceId:string;versionId:string;additionalVersions?:VersionMap};
 type GrantReceipt = {application:{id:string;status:"ACTIVE"|"EXPIRED"|"REVOKED";serviceIds:string[];versionGrants:Record<string,string>};token:null;tokenShownOnce:false};
+
+export function reviewedGrantVersions(request:ReviewedGrantRequest):VersionMap {
+  return {[request.serviceId]:request.versionId,...request.additionalVersions};
+}
+
+export function matchesReviewedGrant(app:{serviceIds:string[];versionGrants?:VersionMap}, request:ReviewedGrantRequest) {
+  const versions = reviewedGrantVersions(request), ids = Object.keys(versions);
+  return Array.isArray(app.serviceIds) && app.serviceIds.length===ids.length &&
+    Object.keys(app.versionGrants??{}).length===ids.length &&
+    ids.every(id=>app.serviceIds.includes(id)&&app.versionGrants?.[id]===versions[id]);
+}
 
 export function loadReviewedGrant(storageKey: string): ReviewedGrantRequest | undefined {
   try {
     const value = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
-    if ([value?.requestId, value?.serviceId, value?.versionId].every(isServiceGrantRequestId)) return value;
+    if (![value?.requestId, value?.serviceId, value?.versionId].every(isServiceGrantRequestId)) return;
+    const {requestId,serviceId,versionId,additionalVersions}=value;
+    if (additionalVersions===undefined) return {requestId,serviceId,versionId};
+    if (!additionalVersions||typeof additionalVersions!=="object"||Array.isArray(additionalVersions)) return;
+    const entries=Object.entries(additionalVersions), versions:VersionMap={};
+    if (entries.length>19) return;
+    for(const [id,version] of entries) {
+      if(id===serviceId||!isServiceGrantRequestId(id)||!isServiceGrantRequestId(version)) return;
+      versions[id]=version;
+    }
+    return {requestId,serviceId,versionId,additionalVersions:versions};
   } catch { /* Same-page recovery still works if storage is unavailable. */ }
 }
 
@@ -21,8 +43,22 @@ export async function readReviewedGrant(api:<T>(path:string)=>Promise<T>, reques
   const result = await api<GrantReceipt>(serviceGrantRequestPath(request.requestId));
   const app = result?.application;
   if (result?.token !== null || result?.tokenShownOnce !== false || !isServiceGrantRequestId(app?.id) ||
-      !["ACTIVE","EXPIRED","REVOKED"].includes(app.status) || app.serviceIds?.length !== 1 ||
-      app.serviceIds[0] !== request.serviceId || app.versionGrants?.[request.serviceId] !== request.versionId)
+      !["ACTIVE","EXPIRED","REVOKED"].includes(app.status) || !matchesReviewedGrant(app,request))
     throw Error("原签发回执与所审阅的服务版本不一致，请核对原请求编号。");
   return app;
+}
+
+type GrantVersion = {id:string;outputContractId?:string;sourceReleaseRunId?:string;snapshotHash?:string;
+  steps?:{dapiId:string;dapiVersionId:string}[]};
+type GrantService = {id:string;status:string;serviceType:"DAPI"|"XAPI";publishedVersion?:GrantVersion;versions:GrantVersion[]};
+
+export function customerGrantBatch(service:GrantService|undefined, dapis:GrantService[]) {
+  const version=service?.publishedVersion;
+  if (!version||service?.status!=="PUBLISHED"||version.outputContractId) return;
+  const sources=service.serviceType==="DAPI"?[version]:version.steps?.map(step=>
+    dapis.find(dapi=>dapi.id===step.dapiId)?.versions.find(child=>child.id===step.dapiVersionId));
+  const first=sources?.[0];
+  if (first?.sourceReleaseRunId&&first.snapshotHash&&sources?.every(source=>source&&
+      !source.outputContractId&&source.sourceReleaseRunId===first.sourceReleaseRunId&&source.snapshotHash===first.snapshotHash))
+    return first.sourceReleaseRunId+":"+first.snapshotHash;
 }

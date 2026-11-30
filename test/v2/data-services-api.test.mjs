@@ -485,4 +485,15 @@ test("a reviewed application grant is rejected on version drift and an accepted 
   const {expectedVersionGrants,...unreviewed}=reviewed;
   assert.equal((await request(base,path,{key,body:unreviewed})).status,409);
   assert.equal(store.list("service_app",PROJECT).length,1);
+
+  const {id:sourceId, ...sourceFields} = source;
+  const otherSource = store.create("release_run", PROJECT, {...sourceFields, releaseId:"different-batch"});
+  assert.notEqual(otherSource.id, sourceId);
+  const other = await createAndPublishDapi(base,{name:"另一批客户查询",slug:"other-batch-assets",sourceReleaseRunId:otherSource.id,
+    fields:["client_id","available_cash"]},"other-grant-service");
+  const mixed = await request(base,path,{key:randomUUID(),body:{...reviewed,serviceIds:[service.id,other.id],
+    expectedVersionGrants:{...expectedVersionGrants,[other.id]:other.publishedVersionId}}});
+  assert.equal(mixed.status,409);
+  assert.equal(mixed.body.code,"CUSTOMER_ACCESS_MIXED_BATCHES");
+  assert.equal(store.list("service_app",PROJECT).length,1);
 });

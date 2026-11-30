@@ -2,7 +2,7 @@ import {distributionMetadataById} from "../../src/v2/output-contract-metadata.mj
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 const ServiceContractGatesPanel=lazy(async()=>({default:(await import('./ServiceContractGatesPanel')).ServiceContractGatesPanel}));
 import { EvidenceDownload, requestTextDownload } from "./EvidenceDownload";
-import { loadReviewedGrant, readReviewedGrant, saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
+import { customerGrantBatch, loadReviewedGrant, matchesReviewedGrant, readReviewedGrant, reviewedGrantVersions, saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
 import {agentConsumptionTarget} from "./agent-consumption-view";
 const AgentConsumptionPanel=lazy(()=>import('./AgentConsumptionPanel'));
 import { isFundContext } from "../../src/v2/fund-contexts.mjs";
@@ -295,7 +295,8 @@ export function DataServicesWorkbench({
   const [testReceipt, setTestReceipt] = useState<TestReceipt>(),
     [openApi, setOpenApi] = useState<Record<string, unknown>>(),
     [issuedToken, setIssuedToken] = useState("");
-  const [customerDraft,setCustomerDraft]=useState<{serviceId:string;versionId:string;clientId:string;maskedFields:string[]}>();
+  const [customerDraft,setCustomerDraft]=useState<{serviceId:string;versionId:string;clientId:string;maskedFields:string[];additionalVersions:Record<string,string>}>();
+  const [grantPeersOpen,setGrantPeersOpen]=useState(false);
   const [tokenVisible,setTokenVisible]=useState(false),[issuedAppId,setIssuedAppId]=useState("");
   const lifetimeOptions=applicationLifetimeOptions(runtimeMode,privateCloud,consumptionScope);
   const [applicationLifetime,setApplicationLifetime]=useState('default');
@@ -357,15 +358,17 @@ export function DataServicesWorkbench({
   const isFundSource = eligibleRuns.some(run => run.id === sourceRunId && run.outputContractId === fundContractId);
   const isFundService = selected?.currentVersion?.outputContractId === fundContractId;
   const grantVersion=selected?.publishedVersion;
-  const grantSources=grantVersion?.steps?.map(step=>dapis.find(dapi=>dapi.id===step.dapiId)?.versions.find(version=>version.id===step.dapiVersionId));
-  const customerAccessAvailable=Boolean(!consumptionScope&&grantVersion&&!grantVersion.outputContractId&&
-    (grantSources ? grantSources.length>0&&grantSources.every(version=>version?.sourceReleaseRunId&&
-      !version.outputContractId&&version.sourceReleaseRunId===grantSources[0]?.sourceReleaseRunId&&version.snapshotHash===grantSources[0]?.snapshotHash)
-      : grantVersion.sourceReleaseRunId));
+  const grantBatch=consumptionScope?undefined:customerGrantBatch(selected,dapis);
+  const customerAccessAvailable=Boolean(grantBatch);
   const currentDraft=customerDraft?.serviceId===selected?.id ? customerDraft : undefined;
   const customerAccess=customerAccessAvailable&&currentDraft?.versionId===grantVersion?.id?currentDraft:undefined;
-  const customerAccessInvalid=Boolean(currentDraft&&(!customerAccess||!/^[A-Z0-9][A-Z0-9-]{2,63}$/.test(customerAccess.clientId.trim())));
-  const retryOriginalGrant=Boolean(grantNotFound&&customerAccess&&pendingGrant?.serviceId===selected?.id);
+  const grantPeers=customerAccess?services.filter(item=>item.id!==selected?.id&&customerGrantBatch(item,dapis)===grantBatch):[];
+  const selectedPeerIds=Object.keys(customerAccess?.additionalVersions??{});
+  const staleGrantPeers=selectedPeerIds.filter(id=>!grantPeers.some(item=>item.id===id&&item.publishedVersion?.id===customerAccess?.additionalVersions[id]));
+  const customerAccessInvalid=Boolean(currentDraft&&(!customerAccess||staleGrantPeers.length||!/^[A-Z0-9][A-Z0-9-]{2,63}$/.test(customerAccess.clientId.trim())));
+  const pendingPeerIds=Object.keys(pendingGrant?.additionalVersions??{});
+  const retryOriginalGrant=Boolean(grantNotFound&&customerAccess&&pendingGrant?.serviceId===selected?.id&&
+    pendingPeerIds.length===selectedPeerIds.length&&pendingPeerIds.every(id=>selectedPeerIds.includes(id)));
   const pendingGrantBlocksIssue=Boolean(!consumptionScope&&pendingGrant&&!retryOriginalGrant);
   const [fundQuery, setFundQuery] = useState<Record<string, string>>({});
   function fieldsFor(choice: keyof typeof fieldProfiles, id?: string) {
@@ -755,11 +758,13 @@ export function DataServicesWorkbench({
     setIssuedToken("");
     const reviewed = customerAccess && grantVersion ? pendingGrant ?? {
       requestId:crypto.randomUUID(),serviceId:selected.id,versionId:grantVersion.id,
+      ...(selectedPeerIds.length?{additionalVersions:customerAccess.additionalVersions}:{}),
     } : undefined;
     try {
       const lifetime=lifetimeOptions.find(option=>option.value===applicationLifetime);
-      const body=consumptionScope?consumptionApplicationInput(consumptionScope,services):{name:"证券财富分析演示系统",serviceIds:[selected.id],...lifetime?.grant,
-        ...(reviewed&&customerAccess?{expectedVersionGrants:{[selected.id]:reviewed.versionId},
+      const versions=reviewed?reviewedGrantVersions(reviewed):undefined;
+      const body=consumptionScope?consumptionApplicationInput(consumptionScope,services):{name:"证券财富分析演示系统",serviceIds:versions?Object.keys(versions).sort():[selected.id],...lifetime?.grant,
+        ...(versions&&customerAccess?{expectedVersionGrants:versions,
           customerAccess:{clientId:customerAccess.clientId.trim(),maskedFields:[...customerAccess.maskedFields].sort()}}:{})};
       const action=consumptionScope?"scoped-app":"app:"+selected.id;
       const previous=requestKeys.current[action];
@@ -780,7 +785,7 @@ export function DataServicesWorkbench({
       }>("/data-services/applications", body,{idempotencyKey:key});
       if(timed&&requestKeys.current[action]?.key===key)requestKeys.current[action].issuedId=issued.application.id;
       if(reviewed){
-        if(issued.application.versionGrants?.[selected.id]!==reviewed.versionId)
+        if(!matchesReviewedGrant(issued.application,reviewed))
           throw Error("签发响应与所审阅版本不一致，请查询原请求。");
         rememberGrant();
       }
@@ -791,9 +796,9 @@ export function DataServicesWorkbench({
         "已找到原签发记录。令牌仅在首次响应显示，遗失时请撤销原凭证。");
     } catch (cause) {
       const failure=cause as Error&{code?:string};
-      if(reviewed&&["APPLICATION_GRANT_VERSION_CHANGED","UNPUBLISHED_GRANT","INVALID_APPLICATION_VERSION_GRANTS","INVALID_CUSTOMER_ACCESS"].includes(failure.code??"")) {
+      if(reviewed&&["APPLICATION_GRANT_VERSION_CHANGED","UNPUBLISHED_GRANT","INVALID_APPLICATION_VERSION_GRANTS","INVALID_CUSTOMER_ACCESS","CUSTOMER_ACCESS_MIXED_BATCHES"].includes(failure.code??"")) {
         rememberGrant();
-        if(failure.code==="APPLICATION_GRANT_VERSION_CHANGED"||failure.code==="UNPUBLISHED_GRANT") await reload().catch(()=>{});
+        if(failure.code==="APPLICATION_GRANT_VERSION_CHANGED"||failure.code==="UNPUBLISHED_GRANT"||failure.code==="CUSTOMER_ACCESS_MIXED_BATCHES") await reload().catch(()=>{});
       }
       setError(failure.message);
     } finally {
@@ -874,7 +879,7 @@ export function DataServicesWorkbench({
         </div>
       </section>}
       {pendingGrant&&!consumptionScope&&<section className="service-feedback" role="status" aria-label="原凭证签发">
-        <div><strong>原凭证签发待核对</strong><p>请求号 {pendingGrant.requestId}</p>
+        <div><strong>原凭证签发待核对 · {1+pendingPeerIds.length} 个接口</strong><p>请求号 {pendingGrant.requestId}</p>
           <button className="button" disabled={!!busy} onClick={recoverApplication}>查看原签发结果</button>
           {grantNotFound&&services.some(item=>item.id===pendingGrant.serviceId)&&selectedId!==pendingGrant.serviceId&&
             <button className="button" disabled={!!busy} onClick={()=>setSelectedId(pendingGrant.serviceId)}>打开原接口</button>}
@@ -1234,13 +1239,38 @@ LIMIT :limit OFFSET :offset`}</pre>
                 </div>
                 </div> : <div className="service-form-grid">
                   <label>客户范围<select value={customerAccess?'single':'service'} disabled={!!busy} onChange={event=>{
+                  setGrantPeersOpen(false);
                   setCustomerDraft(event.currentTarget.value==='single'&&grantVersion
-                    ? {serviceId:selected.id,versionId:grantVersion.id,clientId:'',maskedFields:['client_id']} : undefined);
+                    ? {serviceId:selected.id,versionId:grantVersion.id,clientId:'',maskedFields:['client_id'],
+                      additionalVersions:grantNotFound&&pendingGrant?.serviceId===selected.id?pendingGrant.additionalVersions??{}:{}} : undefined);
                   }}><option value="service">整个服务范围</option><option value="single">仅指定客户</option></select></label>
                   {customerAccess&&<label>授权客户编号<input value={customerAccess.clientId} placeholder="CLIENT-001" maxLength={64} disabled={!!busy}
                     onChange={event=>setCustomerDraft({...customerAccess,clientId:event.currentTarget.value})}/></label>
                   }
                 </div>}
+                {customerAccess&&staleGrantPeers.length>0&&<div className="service-feedback error" role="alert"><div>
+                  <p>部分已选接口已换版或不可用。请在同批次接口中重新勾选，或移除失效选择。</p>
+                  <button type="button" className="button" disabled={!!busy} onClick={()=>{
+                    const additionalVersions={...customerAccess.additionalVersions};
+                    for(const id of staleGrantPeers) delete additionalVersions[id];
+                    setCustomerDraft({...customerAccess,additionalVersions});
+                  }}>移除失效选择</button>
+                </div></div>}
+                {customerAccess&&grantPeers.length>0&&<details className="service-grant-services" open={grantPeersOpen}
+                  onToggle={event=>setGrantPeersOpen(event.currentTarget.open)}>
+                  <summary>同批次接口 · 已选 {1+selectedPeerIds.length} 个</summary>
+                  <p>{selected.name} · {selected.serviceType} V{grantVersion?.versionNumber}（当前接口）</p>
+                  {grantPeers.map(item=>{
+                    const version=item.publishedVersion!;
+                    return <label key={item.id}><input type="checkbox" checked={customerAccess.additionalVersions[item.id]===version.id}
+                      disabled={!!busy||(!Object.hasOwn(customerAccess.additionalVersions,item.id)&&selectedPeerIds.length>=19)} onChange={event=>{
+                        const additionalVersions={...customerAccess.additionalVersions};
+                        if(event.currentTarget.checked) additionalVersions[item.id]=version.id;
+                        else delete additionalVersions[item.id];
+                        setCustomerDraft({...customerAccess,additionalVersions});
+                      }}/><span>{item.name} · {item.serviceType} V{version.versionNumber}</span></label>;
+                  })}
+                </details>}
                 {customerAccess&&<fieldset className="service-mask-fields" disabled={!!busy}><legend>全量遮盖的字段</legend>
                     {customerMaskFields.map(([field,label])=><label key={field}><input type="checkbox"
                       checked={customerAccess.maskedFields.includes(field)} onChange={event=>setCustomerDraft({...customerAccess,

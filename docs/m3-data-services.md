@@ -102,3 +102,9 @@ V2 仍从受保护计划读取独立 `expectedRows`，不得从服务响应反�
 `POST /api/v2/data-services/applications` 可用 `expectedVersionGrants` 提交服务 UUID 到所审阅版本 UUID 的映射。映射须与 `serviceIds` 一一对应，需同时传 UUID 格式的 `Idempotency-Key`。受控试点仍沿各自的冻结授权合同。CLI 使用 `shuduo apps create --expected-versions SERVICE_ID=VERSION_ID --request-id UUID`，MCP `service_application_create` 接受 `expectedVersionGrants` 和 `requestId`。
 
 首次签发响应丢失时，在原工作台选择「查看原签发结果」，或以原账号调用 `GET /api/v2/data-services/applications/requests/{requestId}`、`shuduo apps request --request-id UUID`、MCP `service_application_request`。回查显示应用编号、授权版本、状态和时间，令牌、客户编号、脱敏字段及令牌哈希不进入回执。原请求已受理时沿用原应用。浏览器只保留请求、服务与版本编号供刷新后恢复。原凭证仍有效但令牌遗失时，先撤销原凭证，再按审阅流程发起新的申请。
+
+## 为同一客户一次授权多个接口
+
+在数据服务工作台选中已发布的客户资产 DAPI 或 XAPI，将「客户范围」设为「仅指定客户」。在「同批次接口」下按需勾选持仓 DAPI、组合 XAPI 等服务。当前接口默认选中，其他接口逐项选择，列表显示每项的已发布版本。客户编号和脱敏字段适用于所选接口。未勾选的 DAPI 不获得直接调用权限，即使 XAPI 内部固定引用该 DAPI。
+
+签发时，服务端检查所有所选版本及其所属发布批次和冻结快照。原版本已换版时需要重新核对，跨批次的审阅申请返回 `409 CUSTOMER_ACCESS_MIXED_BATCHES`。API、CLI 和 MCP 继续使用同一组 `serviceIds` 与 `expectedVersionGrants`。凭证只签发一次，原请求回查可核对全部授权版本。撤销后所有获授权的直接调用均失效。冻结消费试点仍使用原已批准的接口范围。

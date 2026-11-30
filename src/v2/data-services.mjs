@@ -762,6 +762,7 @@ export class DataServiceManager {
         !serviceIds.every(id => isServiceGrantRequestId(id) && Object.hasOwn(expected,id) && isServiceGrantRequestId(expected[id]))))
       throw fail(422,"审阅版本必须与授权服务严格一一对应","INVALID_APPLICATION_VERSION_GRANTS");
     const grants = [], customerVersions = {};
+    let reviewedBatch;
     for (const id of serviceIds) {
       const service = this.#service(id);
       if (service.status !== "PUBLISHED")
@@ -775,6 +776,12 @@ export class DataServiceManager {
         if (sources.some(item => item.outputContractId || !item.sourceReleaseRunId ||
             item.sourceReleaseRunId !== sources[0].sourceReleaseRunId || item.snapshotHash !== sources[0].snapshotHash))
           throw fail(422, "客户范围与字段脱敏仅支持同批客户资产输出", "CUSTOMER_ACCESS_UNSUPPORTED");
+        if (expected) {
+          const {sourceReleaseRunId, snapshotHash} = sources[0];
+          if (reviewedBatch && (reviewedBatch.sourceReleaseRunId !== sourceReleaseRunId || reviewedBatch.snapshotHash !== snapshotHash))
+            throw fail(409,"单客户应用只能授权同一发布批次和快照的接口","CUSTOMER_ACCESS_MIXED_BATCHES");
+          reviewedBatch = {sourceReleaseRunId, snapshotHash};
+        }
         customerVersions[id] = version.id;
       }
       const proof = this.#syncVersion(version);
