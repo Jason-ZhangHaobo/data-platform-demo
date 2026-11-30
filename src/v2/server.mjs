@@ -1314,7 +1314,8 @@ export function createV2Server(options = {}) {
     return resolveFundConsumptionSource({ store, project: PROJECT, fundSignedExecutionFor,
       selection: { batchId: run.id, releaseId: run.releaseId, packageDigest: run.packageDigest }, timeUnitMs: releaseTimeUnitMs });
   };
-  const certifySyncService = run => certifiedSyncSqlSource({ store, project: PROJECT, run, enabled: syncSqlLocal, timeUnitMs: releaseTimeUnitMs });
+  const certifySyncService = (run, historyReleaseId) => certifiedSyncSqlSource({ store, project: PROJECT, run,
+    enabled: syncSqlLocal, timeUnitMs: releaseTimeUnitMs, historyReleaseId });
   const dataServices = new DataServiceManager({
     store,
     businessStore,
@@ -1488,8 +1489,8 @@ export function createV2Server(options = {}) {
         modelVerifiedAt = new Date().toISOString();
       return result;
     });
-  const resolveLocalReportSource = (source, actorId) => resolvePublishedReportSource({
-    store, project: PROJECT, source, actorId, allowFund: localClassicSpark, allowSync: syncSqlLocal, timeUnitMs: releaseTimeUnitMs, fundSignedExecutionFor,
+  const resolveLocalReportSource = (source, actorId, {historyReleaseId}={}) => resolvePublishedReportSource({
+    store, project: PROJECT, source, actorId, allowFund: localClassicSpark, allowSync: syncSqlLocal, timeUnitMs: releaseTimeUnitMs, fundSignedExecutionFor,historyReleaseId,
   });
   const reports = new ReportManager({
     allowLocalPublishedEvidence:local,
@@ -1503,7 +1504,7 @@ export function createV2Server(options = {}) {
   const reportProvenance=createReportProvenance({store,project:PROJECT,reportStore});
   const privateBatchArchives = privateDataServicesEnabled
     ? createPrivateBatchArchive({store, businessStore, project:PROJECT, now:options.now}) : undefined;
-  const readSyncCalls = evidence => readSyncSqlCallEvidence({store,project:PROJECT,manager:dataServices,evidence});
+  const readSyncCalls = (evidence,{historyReleaseId}={}) => readSyncSqlCallEvidence({store,project:PROJECT,manager:dataServices,evidence,historyReleaseId});
   const publishedReports=createPublishedReportWorkflow({store,project:PROJECT,reports,reportStore,ingestion,provenance:reportProvenance,
     resolveSource:resolveLocalReportSource,fundSignedExecutionFor,readSyncCalls,afterStep:options.publishedReportAfterStep});
   const workspaceReadActor = req => {

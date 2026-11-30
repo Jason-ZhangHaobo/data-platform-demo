@@ -839,7 +839,7 @@ export class DataServiceManager {
 
   // Recheck an existing successful receipt without invoking an application,
   // consuming rate limits, recording another call or returning business rows.
-  async recheckCall(serviceId, callId, { pinnedVersionId } = {}) {
+  async recheckCall(serviceId, callId, { pinnedVersionId, historyReleaseId } = {}) {
     const service = this.#service(serviceId),
       call = this.store.get("service_call", callId, this.project);
     const unavailable = () => fail(409, "所选接口版本尚无可对照的非空成功调用", "CONSUMPTION_RECEIPT_UNAVAILABLE");
@@ -848,6 +848,8 @@ export class DataServiceManager {
         call.statusCode !== 200 || !Number.isSafeInteger(call.rowCount) || call.rowCount < 1 || !/^[a-f0-9]{64}$/.test(call.resultHash ?? ""))
       throw unavailable();
     const version = this.#version(call.serviceVersionId);
+    if (historyReleaseId!==undefined && (this.scope!=="LOCAL_TEST_ONLY" || !isSync(version) ||
+        version.sourceEvidence?.releaseId!==historyReleaseId)) throw unavailable();
     const application = this.store.get("service_app", call.applicationId, this.project);
     const access = application?.customerAccess === undefined ? undefined : normalizeCustomerAccess(application.customerAccess);
     if (call.customerAccessHash !== (access && serviceHash(access)) ||
@@ -855,7 +857,8 @@ export class DataServiceManager {
     const historical = pinnedVersionId !== undefined || isSync(version) || Boolean(access);
     const children = historical ? this.#assertHistoricalCall(service, version, call) : [];
     const query = queryFor(version.outputContractId, call.parameters);
-    const result = await this.#execute(version, access ? customerQuery(query, access) : query, Math.min(version.timeoutMs, 1000));
+    const result = await this.#execute(version, access ? customerQuery(query, access) : query,
+      Math.min(version.timeoutMs, 1000), historyReleaseId);
     const response = access ? customerResponse(version, result, access) : result;
     if (historical) {
       const savedCall = this.store.get("service_call", call.id, this.project), savedVersion = this.#version(version.id);
@@ -1132,13 +1135,13 @@ export class DataServiceManager {
 
   #distribution(run){const proof=this.distributionSourceFor?.(run);if(proof&&this.scope!=="LOCAL_TEST_ONLY")throw fail(422,"分布查询尚未开放私有云适配","DISTRIBUTION_SCOPE_DISABLED");return proof;}
 
-  #syncSource(run) {
+  #syncSource(run, historyReleaseId) {
     if (!this.syncSourceFor) return;
-    return this.syncSourceFor(run);
+    return this.syncSourceFor(run, historyReleaseId);
   }
 
-  #syncDapi(version) {
-    const proof = this.syncSourceFor && this.#syncSource(this.releaseRunFor(version.sourceReleaseRunId));
+  #syncDapi(version, historyReleaseId) {
+    const proof = this.syncSourceFor && this.#syncSource(this.releaseRunFor(version.sourceReleaseRunId), historyReleaseId);
     if (!proof && !isSync(version)) return;
     if (!proof || !isSync(version) || !serviceVersionConfigValid(version) || version.outputContractId !== undefined ||
         !sameSyncEvidence(proof.sourceEvidence, version.sourceEvidence) ||
@@ -1147,27 +1150,27 @@ export class DataServiceManager {
     return proof;
   }
 
-  #syncVersion(version) {
+  #syncVersion(version, historyReleaseId) {
     if (!this.syncSourceFor && !isSync(version)) return;
-    if (version.serviceType === "DAPI") return this.#syncDapi(version);
+    if (version.serviceType === "DAPI") return this.#syncDapi(version, historyReleaseId);
     const children = version.steps.map(step => this.#version(step.dapiVersionId));
-    const proof = this.#syncComposition(children);
+    const proof = this.#syncComposition(children, historyReleaseId);
     if (!proof && !isSync(version)) return;
     if (!proof || !isSync(version) || !serviceVersionConfigValid(version) ||
         !sameSyncEvidence(proof.sourceEvidence, version.sourceEvidence)) throw syncChanged();
     return { ...proof, children };
   }
 
-  #syncComposition(children) {
-    const sources = children.map(child => this.#syncDapi(child));
+  #syncComposition(children, historyReleaseId) {
+    const sources = children.map(child => this.#syncDapi(child, historyReleaseId));
     const proof = sources.find(Boolean);
     if (proof && sources.some(source => !sameSyncEvidence(source?.sourceEvidence, proof.sourceEvidence)))
       throw fail(409, "冻结持仓 XAPI 的子接口须属于同一确切发布批次", "SYNC_SERVICE_MIXED_SOURCES");
     return proof;
   }
 
-  #assertSyncResponse(version, query, result, proof) {
-    const current = this.#syncVersion(version);
+  #assertSyncResponse(version, query, result, proof, historyReleaseId) {
+    const current = this.#syncVersion(version, historyReleaseId);
     if (!current || !sameSyncEvidence(current.sourceEvidence, proof.sourceEvidence)) throw syncChanged();
     const rows = normalizedServiceSourceRows(proof.expected).filter(row => !query.clientId || row.client_id === query.clientId);
     const project = (row, fields) => Object.fromEntries(fields.map(field => [field, row[field]]));
@@ -1276,13 +1279,13 @@ export class DataServiceManager {
     return steps;
   }
 
-  async #execute(version, query, timeoutMs = version.timeoutMs) {
+  async #execute(version, query, timeoutMs = version.timeoutMs, historyReleaseId) {
     this.#assertFundVersion(version);
-    const sync = this.#syncVersion(version);
+    const sync = this.#syncVersion(version, historyReleaseId);
     const task =
       version.serviceType === "DAPI"
         ? Promise.resolve().then(() => this.executeDapi(version, query))
-        : this.#executeXapi(version, query);
+        : this.#executeXapi(version, query, historyReleaseId);
     let timer;
     try {
       const result = await Promise.race([
@@ -1298,7 +1301,7 @@ export class DataServiceManager {
       if (!result || !Array.isArray(result.rows) || !result.pagination)
         throw fail(500, "数据服务执行结果格式不合法", "INVALID_RESULT");
       if (sync) {
-        this.#assertSyncResponse(version, query, result, sync);
+        this.#assertSyncResponse(version, query, result, sync, historyReleaseId);
         return { data: result.rows, pagination: result.pagination, sourceEvidence: sync.sourceEvidence };
       }
       const contract = snapshotContractById(version.outputContractId);
@@ -1314,16 +1317,16 @@ export class DataServiceManager {
     }
   }
 
-  #xapiComposition(children, steps) {
+  #xapiComposition(children, steps, historyReleaseId) {
     for (const child of children) this.#assertFundVersion(child);
-    const sync = this.#syncComposition(children);
+    const sync = this.#syncComposition(children, historyReleaseId);
     if (sync) return { sourceEvidence: sync.sourceEvidence };
     return distributionComposition(children, steps);
   }
 
-  async #executeXapi(version, query) {
+  async #executeXapi(version, query, historyReleaseId) {
     const children = version.steps.map(step => this.#version(step.dapiVersionId));
-    const current = this.#xapiComposition(children, version.steps);
+    const current = this.#xapiComposition(children, version.steps, historyReleaseId);
     const fund = version.outputContractId === fundDapiContract.id;
     if (current?.outputContractId !== version.outputContractId || current?.composition !== version.composition ||
         fund && (serviceHash(current.sourceEvidence) !== serviceHash(version.sourceEvidence) ||

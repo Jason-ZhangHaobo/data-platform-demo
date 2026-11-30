@@ -63,12 +63,14 @@ export async function readSyncSqlPaginationCoverage({entry, expectedRows, calls,
   return best;
 }
 
-export function certifiedSyncSqlSource({ store, project, run, enabled, timeUnitMs = 1000 }) {
+export function certifiedSyncSqlSource({ store, project, run, enabled, timeUnitMs = 1000, historyReleaseId }) {
   const get = (kind, id) => typeof id === "string" ? store.get(kind, id, project) : undefined;
   const release = get("release", run?.releaseId);
   const bundle = get("delivery_package", release?.packageId);
   if (!run?.snapshotHash && !run?.source?.syncInput && !release?.syncInput && !bundle?.manifest?.source?.syncInput) return;
-  if (!enabled || !bundle || release?.health !== "HEALTHY" || release.successfulRunCount !== 2 ||
+  const stopped = historyReleaseId === release?.id && release?.status === "CANCELLED";
+  if (!enabled || !bundle || (historyReleaseId!==undefined && historyReleaseId!==release.id) ||
+      release?.health !== (stopped ? "STOPPED" : "HEALTHY") || release.successfulRunCount !== 2 ||
       release.openAlertCount !== 0 || release.failedRunCount !== 0 || release.fullLifecycleE2E !== false) throw invalid();
   const plan = validateDeliveryPackage(bundle, release.packageDigest);
   const input = plan.source.syncInput;
@@ -91,9 +93,15 @@ export function certifiedSyncSqlSource({ store, project, run, enabled, timeUnitM
   const batches = store.list("release_run", project).filter(batch => batch.releaseId === release.id)
     .sort((a, b) => a.sequence - b.sequence);
   const events = store.list("monitor_event", project).filter(event => event.releaseId === release.id);
+  if (stopped) {
+    const cancelled = time(release.cancelledAt), stopEvents = events.filter(event => event.type==="RELEASE_CANCELLED");
+    if (!Number.isFinite(cancelled) || stopEvents.length!==1 || stopEvents[0].packageDigest!==bundle.digest ||
+        !(time(stopEvents[0].observedAt)>=cancelled) || batches.some(batch=>!(time(batch.finishedAt)<=cancelled))) throw invalid();
+  }
   if (store.list("monitor_alert", project).some(alert => alert.releaseId === release.id && alert.status === "OPEN")) throw invalid();
   for (const batch of batches) {
-    assertSyncSqlBatch({ bundle, plan, approval, verification, review, release, run: batch, batches, enabled, timeUnitMs, expectedStatus: "SUCCEEDED" });
+    assertSyncSqlBatch({ bundle, plan, approval, verification, review, release, run: batch, batches, enabled, timeUnitMs,
+      expectedStatus: "SUCCEEDED", historical:stopped });
     if (batch.mode !== "LOCAL_SCHEDULED_RELEASE" || batch.published !== true || batch.fullLifecycleE2E !== false ||
         !(time(batch.startedAt) >= time(batch.triggeredAt) && time(batch.finishedAt) >= time(batch.startedAt))) throw invalid();
     assertSyncSqlRehearsal(plan, bundle, { ...batch, published: false, schedulerTriggered: false, mode: "LOCAL_FILE_REHEARSAL" }, release.businessScheduledFor);
@@ -133,7 +141,10 @@ export function syncSqlServiceSources({ store, project, selection, canRead, cert
   return rows.sort((a, b) => a.releaseId.localeCompare(b.releaseId) || a.sequence - b.sequence);
 }
 
-export async function readSyncSqlCallEvidence({ store, project, manager, evidence }) {
+export async function readSyncSqlCallEvidence({ store, project, manager, evidence, historyReleaseId }) {
+  const release = historyReleaseId && store.get("release",historyReleaseId,project);
+  const cancelled = release?.status === "CANCELLED" ? time(release.cancelledAt) : Infinity;
+  if (historyReleaseId && historyReleaseId!==evidence.releaseId) throw invalid();
   const matching = manager.listCalls().filter(call => {
     if (call.outcome !== "SUCCEEDED" || call.statusCode !== 200 || call.rowCount < 1) return false;
     const version = store.get("data_service_version", call.serviceVersionId, project);
@@ -142,7 +153,8 @@ export async function readSyncSqlCallEvidence({ store, project, manager, evidenc
   if (matching.length > 20) throw invalid();
   const proofs = [];
   for (const call of matching) {
-    const proof = await manager.recheckCall(call.serviceId, call.id, { pinnedVersionId: call.serviceVersionId });
+    if (!(time(call.finishedAt)<=cancelled)) throw invalid();
+    const proof = await manager.recheckCall(call.serviceId, call.id, { pinnedVersionId: call.serviceVersionId, historyReleaseId });
     const application = manager.application(call.applicationId);
     if (!proof.verified || !proof.independentResultVerified || !same(call, store.get("service_call", call.id, project))) throw invalid();
     proofs.push({ ...proof, serviceId: call.serviceId, serviceType: call.serviceType, applicationStatus: application.status,
