@@ -128,7 +128,15 @@ test('real Debezium restarts at its saved offset and a lost target receipt recov
     current=createV2Server({root,fixtureRoot,env:{V2_LOCAL_DEVELOPMENT:'true',V2_RELEASE_SCHEDULER_MODE:'DISABLED'}});
     await new Promise((done,fail)=>current.server.once('error',fail).listen(port,'127.0.0.1',done));
     port=current.server.address().port;
-    return new V2Client({baseUrl:'http://127.0.0.1:'+port+'/api/v2',client:'cli'});
+    return new V2Client({baseUrl:'http://127.0.0.1:'+port+'/api/v2',client:'cli',
+      fetchImpl(url,options){
+        // Match separate CLI processes across the fixture's same-port restart.
+        // No request is retried by the test transport.
+        const headers=new Headers(options.headers);
+        headers.set('Connection','close');
+        return fetch(url,{...options,headers});
+      },
+    });
   }
   let client=await open();
   const target='journal_positions', checkpoint=join(root,'apply-checkpoint.json');
