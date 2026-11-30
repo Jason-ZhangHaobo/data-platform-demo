@@ -72,6 +72,56 @@ test("Qwen 3.7 SQL protocol explicitly disables thinking and binds JSON output w
   assert.equal(modelSettings({V2_MODEL:"qwen3.7-plus-2026-05-26"}).requestOptions.enable_thinking,false);
 });
 
+test("SQL schema can bind provider output to the selected contract while preserving clarification", async () => {
+  const context = getContext("stock-cash-t1");
+  const sql = "SELECT 1 AS placeholder";
+  const demoProvider = { ...env, V2_MODEL: "local-compatible-model", V2_SQL_MODEL_USE_JSON_SCHEMA: "true" };
+  const result = await generateSql({ ...input, context, currentSql: sql }, demoProvider, async (_url, options) => {
+    const request = JSON.parse(options.body);
+    const prompt = JSON.parse(request.messages[1].content);
+    const [development, clarification] = request.response_format.schema.anyOf;
+    const developed = development.properties.requirement.properties;
+    const clarified = clarification.properties.requirement.properties;
+    assert.equal(request.response_format.type, "json_schema");
+    assert.equal(developed.kind.const, "DEVELOPMENT");
+    assert.equal(developed.grain.const, prompt.requirementBasis.grain);
+    assert.equal(developed.basisDigest.const, prompt.requirementBasis.digest);
+    assert.deepEqual(developed.constraints.const, prompt.requirementBasis.constraints);
+    assert.deepEqual(developed.metrics.prefixItems.map(({ properties }) => ({
+      field: properties.field.const, sourceFields: properties.sourceFields.const,
+    })), prompt.requirementBasis.metrics.map(({ field, sourceFields }) => ({ field, sourceFields })));
+    assert.deepEqual(development.properties.sql, { type: "string", minLength: 6 });
+    assert.equal(clarified.kind.const, "CLARIFICATION_REQUIRED");
+    assert.equal(clarified.basisDigest.const, developed.basisDigest.const);
+    assert.deepEqual(clarification.properties.sql, { type: "null" });
+    assert.ok(prompt.context.tables.every(table => !Object.hasOwn(table, "rows")));
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      requirement: { kind: "CLARIFICATION_REQUIRED", basisDigest: clarified.basisDigest.const, summary: "请补齐口径", question: "统计范围是什么？" },
+      sql: null, explanation: "等待确认",
+    }) } }] });
+  });
+  assert.equal(result.requirement.kind, "CLARIFICATION_REQUIRED");
+});
+
+test("the extended inference deadline is accepted only in local development over loopback HTTPS", async () => {
+  const local = { ...env, V2_MODEL_BASE_URL: "https://127.0.0.1:9931/v1", V2_LOCAL_DEVELOPMENT: "true",
+    V2_SQL_MODEL_TIMEOUT_MS: "120000" };
+  let sent = 0;
+  const provider = async () => {
+    sent++;
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ sql: referenceSql, explanation: "虚构测试" }) } }] });
+  };
+  for (const override of [{ V2_LOCAL_DEVELOPMENT: "false" }, { V2_MODEL_BASE_URL: "https://llm.example.net/v1" },
+    { V2_MODEL_BASE_URL: "http://127.0.0.1:9931/v1" }, { V2_SQL_MODEL_TIMEOUT_MS: "180001" }]) {
+    await assert.rejects(generateSql(input, { ...local, ...override }, provider),
+      error => safeModelDiagnostic(error).code === "MODEL_CONFIG_INVALID" &&
+        !safeModelDiagnostic(error).requestMayHaveBeenSent);
+  }
+  assert.equal(sent, 0);
+  assert.equal((await generateSql(input, local, provider)).sql, referenceSql);
+  assert.equal(sent, 1);
+});
+
 test("SQL repair carries grain and rejoin constraints without independent answers or fixture rows",async()=>{
   const context=getContext("stock-cash-t1"),currentSql="SELECT SUM(market_value) FROM positions";
   const error="重复持仓场景：holding_market_value 结果不符";

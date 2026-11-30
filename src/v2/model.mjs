@@ -27,6 +27,38 @@ export function modelSettings(env = process.env) {
   };
 }
 
+function sqlResponseFormat(basis) {
+  const object = properties => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+  const text = maxLength => ({ type: "string", minLength: 1, maxLength });
+  const requestBinding = { basisDigest: { const: basis.digest }, summary: text(75) };
+  const metrics = basis.metrics.map(metric => object({
+    field: { const: metric.field },
+    meaning: text(55),
+    sourceFields: { const: metric.sourceFields },
+  }));
+  return {
+    type: "json_schema",
+    schema: { anyOf: [
+      object({
+        requirement: object({
+          kind: { const: "DEVELOPMENT" },
+          ...requestBinding,
+          grain: { const: basis.grain },
+          metrics: { type: "array", prefixItems: metrics, minItems: metrics.length, maxItems: metrics.length },
+          constraints: { const: basis.constraints },
+        }),
+        sql: { type: "string", minLength: 6 },
+        explanation: text(95),
+      }),
+      object({
+        requirement: object({ kind: { const: "CLARIFICATION_REQUIRED" }, ...requestBinding, question: text(95) }),
+        sql: { type: "null" },
+        explanation: text(95),
+      }),
+    ] },
+  };
+}
+
 export async function generateAgentIntent(
   { message, destinations, pinnedReportBatch, signal },
   env = process.env,
@@ -94,6 +126,12 @@ export async function generateSql(
   const settings = modelSettings(env),
     base = new URL(settings.baseUrl);
   if (base.protocol !== "https:") throw new Error("模型 API 必须使用 HTTPS");
+  const timeoutMs = Number(env.V2_SQL_MODEL_TIMEOUT_MS ?? 60_000);
+  if (env.V2_SQL_MODEL_TIMEOUT_MS !== undefined &&
+      (env.V2_LOCAL_DEVELOPMENT !== "true" || !["127.0.0.1", "[::1]"].includes(base.hostname) ||
+        !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 180_000)) {
+    throw new Error("模型等待时间只能在本机回环开发环境设置");
+  }
   const inputBudget =
       remainingBudget ?? Number(env.V2_MODEL_TOKEN_BUDGET ?? 32000),
     outputLimit = Number(env.V2_MODEL_OUTPUT_LIMIT ?? 6000);
@@ -199,7 +237,7 @@ export async function generateSql(
     failureCode = "MODEL_CONTEXT_BUDGET";
     throw new Error("上下文超过本次预算，请缩小代码与元数据范围");
   }
-  const deadline = AbortSignal.timeout(60000);
+  const deadline = AbortSignal.timeout(timeoutMs);
   phase = "REQUEST"; failureCode = "MODEL_TRANSPORT_ERROR";
   const response = await fetchImpl(
     settings.baseUrl.replace(/\/$/, "") + "/chat/completions",
@@ -214,6 +252,7 @@ export async function generateSql(
       body: JSON.stringify({
         model: settings.model,
         ...settings.requestOptions,
+        ...(env.V2_SQL_MODEL_USE_JSON_SCHEMA === "true" && { response_format: sqlResponseFormat(requirementBasis) }),
         temperature: 0.1,
         max_tokens: limit,
         messages,
