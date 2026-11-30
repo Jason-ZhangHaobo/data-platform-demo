@@ -142,3 +142,11 @@ CI 为云端控制面启动路径提供独立、临时的 MySQL 元数据库，�
 CLI 使用 `shuduo services draft-request --type dapi --request-id UUID`。创建 DAPI 或 XAPI 时可传入 `--request-id UUID`。MCP 的 `data_service_draft_request` 读取同一回执，`dapi_create` 和 `xapi_create` 接受可选的 `requestId`。回执按原创建者限定，返回初始版本编号、配置摘要和已固定来源。其他账号无法获得原草稿内容，应用凭证无法使用该回查。
 
 验收覆盖草稿确实未提交与提交后响应丢失两条路径。真实 MySQL 在换进程后保留已提交的 XAPI 初始版本，DAPI 只有在恢复原请求后才出现原批次记录。
+
+## 按原审阅请求核对版本切换或回滚
+
+工作台提交切换前保留确切服务、原线上版本、目标版本、审阅摘要及请求 UUID。断线或刷新后点击「核对原切换」即可查看是否已有回执和当前线上版本。已发生后续切换时，原回执仍可核对，当前线上版本按最新状态展示。查无切换记录时，可返回当前版本重新审阅。每次新的切换都需要重新确认。
+
+CLI 的 `shuduo services switch-request` 支持 `--type`、`--id`、`--request-id`、`--expected-version`、`--version-id` 和 `--config-hash`。MCP 的 `data_service_switch_request` 使用同一回执。回查按原审阅账号及服务限定，要求原审阅信息一致。在只读窗口内，历史回执保持可查询。
+
+真实 MySQL 联测在切换事务提交后中断成功响应，并重启控制面。查回旧记录后执行一次另行审阅的切换，确认旧回执和旧请求重放都保留后续线上版本。最后从只读启动路径核对旧回执，确认写入关闭。

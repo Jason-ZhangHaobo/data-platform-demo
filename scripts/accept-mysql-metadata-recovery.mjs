@@ -17,6 +17,7 @@ import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
 import { OssDataStateBackend } from "../src/v2/oss-data-state-backend.mjs";
 import { PROJECT } from "../src/v2/request-scope.mjs";
 import { readServiceDraftRequest, serviceDraftRequestPath } from "../src/v2/service-draft-request.mjs";
+import { readServiceSwitchRequest, serviceSwitchRequestPath } from "../src/v2/service-switch-request.mjs";
 
 const fixtureFile = fileURLToPath(import.meta.url);
 const ownerEmail = "metadata-owner@example.invalid";
@@ -184,7 +185,7 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     const orphanSnapshotId = "release-run:" + source.orphanObjectBatchId;
     const boot = async faults => {
       if (instance) {
-        await instance.stop(true);
+        await instance.stop(faults?.readOnly!==true);
         instance = undefined;
       }
       instance = await startFixture(join(root, "instance-" + ++bootCount), objects, env, faults);
@@ -380,6 +381,19 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
       assert.equal(refusal.code, "CUSTOMER_SCOPE_FORBIDDEN");
     }
     assert.equal((await read(cash.path, 403, consumer)).code, "SERVICE_FORBIDDEN");
+    const switchService = drafts + "/" + recoveredDraft.id;
+    await write(switchService + "/publish", {configHash:recoveredDraft.currentVersion.configHash});
+    const secondVersion = await write(switchService + "/versions", {
+      sourceReleaseRunId: recoveredDraft.currentVersion.sourceReleaseRunId, fields: ["client_id","available_cash"],
+    }, 201);
+    assert.equal((await write(switchService + "/test", {pageSize:1})).test.status,"PASSED");
+    await write(switchService + "/publish", {configHash:secondVersion.configHash});
+    const switchBody={versionId:recoveredDraft.currentVersion.id,expectedPublishedVersionId:secondVersion.id,
+      configHash:recoveredDraft.currentVersion.configHash};
+    const switchRequest={type:"dapi",serviceId:recoveredDraft.id,requestId:randomUUID(),...switchBody};
+    const switchRead=()=>readServiceSwitchRequest({request:read},switchRequest);
+    assert.equal((await switchRead()).state,"NOT_FOUND");
+    await postWithLostResponse(instance.port,switchService+"/activate",owner,switchBody,switchRequest.requestId,200);
     await postWithLostResponse(instance.port, applications + "/" + issued.application.id + "/revoke", owner, {}, randomUUID(), 200);
     const saved = await inspector.load(PROJECT);
     checkDatabaseGrant(saved, issued.application.id, "REVOKED");
@@ -388,6 +402,11 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     await boot();
     assert.deepEqual(await readDraft("xapi", lostXapiKey), originalXapi);
     assert.deepEqual(await readDraft("dapi", metadataFailureKey), savedDapi);
+    const originalSwitch=await switchRead();
+    assert.equal(originalSwitch.state,"APPLIED");
+    assert.equal(originalSwitch.publishedVersionId,switchBody.versionId);
+    await read(serviceSwitchRequestPath(switchRequest),403,other);
+    await read(serviceSwitchRequestPath(switchRequest),401,consumer);
     const revoked = await read(receiptPath);
     assert.deepEqual(revoked, { ...initial, application: { ...initial.application, status: "REVOKED" } });
     assert.equal((await read(lostReceiptPath)).application.status, "REVOKED");
@@ -395,7 +414,20 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     for (const item of endpoints) assert.equal((await read(item.path, 401, consumer)).code, "TOKEN_INVALID");
     await assert.rejects(inspector.compareAndSwap(PROJECT, activeRevision, saved.payload), { code: "CLOUD_METADATA_CONFLICT" });
     assert.equal((await inspector.load(PROJECT)).revision, saved.revision);
+    await write(switchService+"/activate",{versionId:secondVersion.id,expectedPublishedVersionId:switchBody.versionId,
+      configHash:secondVersion.configHash});
+    const afterSwitch = await inspector.load(PROJECT);
+    assert.equal(afterSwitch.payload.documents.filter(item=>item.kind==="service_version_switch").length,2);
+    assert.deepEqual(await switchRead(),{...originalSwitch,publishedVersionId:secondVersion.id});
+    const oldReplay = await write(switchService+"/activate",switchBody,200,switchRequest.requestId);
+    assert.equal(oldReplay.targetStillActive,false);
+    assert.equal(oldReplay.service.publishedVersionId,secondVersion.id);
+    assert.equal((await inspector.load(PROJECT)).revision,afterSwitch.revision);
     assert.equal((await fileObjects(objects).load(PROJECT)).revision, objectRevision);
+    await boot({readOnly:true});
+    assert.deepEqual(await switchRead(),{...originalSwitch,publishedVersionId:secondVersion.id});
+    assert.equal((await write(switchService+"/activate",switchBody,403,switchRequest.requestId)).code,"PUBLIC_READ_ONLY");
+    assert.equal((await inspector.load(PROJECT)).revision,afterSwitch.revision);
     return { mysqlMetadataRecovery: true, mysqlVersion: version, cloudRuntimeProcesses: instanceIds.size,
       abruptRestarts: 2, activeGrantRecovered: true, staleRevisionRejected: true, originalCallsRetained: callIds.length,
       ownerIsolationVerified: true, revokedGrantRecovered: true, duplicateApplications: 0,
@@ -403,6 +435,8 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
       partialDraftCommitRecovery: true, objectFailureHidden: true, metadataFailureHidden: true,
       immutableOrphanReused: true, originalDraftRequestsRecovered: 2,
       originalDraftReceiptVerified: true, lostXapiDraftResponseRecovered: true,
+      lostServiceSwitchRecovered: true, laterServiceVersionPreserved: true, switchReceiptReadOnlyVerified: true,
+      duplicateServiceSwitches: 0,
       realSparkRowsReused: true, dataTransport: "FILE_BACKED_OSS_PROTOCOL_FIXTURE" };
   } finally {
     try { await instance?.stop(); }
@@ -416,10 +450,10 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
 if (process.argv[1] === fixtureFile) {
   const [instanceRoot, objects, faultInput] = process.argv.slice(2);
   assert.ok(instanceRoot && objects && process.send, "Use the disposable MySQL metadata acceptance harness");
-  const { refusedSnapshotId, metadataFailureSlug } = JSON.parse(faultInput ?? "{}");
+  const { refusedSnapshotId, metadataFailureSlug, readOnly = false } = JSON.parse(faultInput ?? "{}");
   const failures = { data: 0, metadata: 0 };
-  const listener = startCloudV2Listener({ ...process.env, V2_FC_PUBLIC_HTTP_ENABLED: "true", V2_FC_PUBLIC_READ_ONLY: "false",
-    V2_PROVISIONING_ONLY: "true", V2_PRIVATE_SMOKE_ENABLED: "true", V2_PRIVATE_DATA_SERVICES_ENABLED: "true",
+  const listener = startCloudV2Listener({ ...process.env, V2_FC_PUBLIC_HTTP_ENABLED: "true", V2_FC_PUBLIC_READ_ONLY: String(readOnly),
+    V2_PROVISIONING_ONLY: "true", V2_PRIVATE_SMOKE_ENABLED: "true", V2_PRIVATE_DATA_SERVICES_ENABLED: String(!readOnly),
     V2_ALLOW_INSECURE_PUBLIC_COOKIES: "true" }, {
     host: "127.0.0.1", port: 0, root: instanceRoot, createRunner: () => undefined,
     createArtifactStore: () => new LocalArtifactStore(join(instanceRoot, "artifacts")),

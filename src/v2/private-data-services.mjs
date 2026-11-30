@@ -6,7 +6,8 @@ import { privateServiceRoute, privateServiceSourceSelection } from "./private-se
 import { serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
 import { matchServiceDraftRequest, serviceDraftReceipt } from "./service-draft-request.mjs";
 import { privateServiceRecovery } from "./private-service-recovery.mjs";
-import { publishServiceReviewed, activateServiceReviewed } from "./service-version-governance.mjs";
+import { publishServiceReviewed, activateServiceReviewed, readReviewedServiceSwitch } from "./service-version-governance.mjs";
+import { matchServiceSwitchRequest, parseServiceSwitchRequest } from "./service-switch-request.mjs";
 import { fundDapiContract } from "./fund-dapi-contract.mjs";
 import { fundAgentTaskConsumption } from "./fund-agent-task-consumption.mjs";
 import { privateTaskConsumption } from "./private-task-consumption.mjs";
@@ -150,6 +151,12 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     const ownedService=service(a,id);
     pilot?.assertService(ownedService);
     return serviceDraftReceipt(lookup,ownedService);
+  };
+  const readSwitchRequest = (req, lookup, params) => {
+    if(req.headers.authorization!==undefined)throw fail(401,"请使用原审阅账号登录","AUTHENTICATION_REQUIRED");
+    const a=actor(req), request=parseServiceSwitchRequest(lookup,params), item=service(a,request.serviceId);
+    pilot?.assertService(item);
+    return readReviewedServiceSwitch({manager,store,project,actorId:a.user.id,request});
   };
   const callOwned=(a,call)=>{
     const version=get("data_service_version",call.serviceVersionId);
@@ -369,6 +376,8 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(path.endsWith("/sources"))return {status:200,body:readReleaseSources(req,url.searchParams)};
     const draftRequest=method==="GET" && matchServiceDraftRequest(path);
     if(draftRequest)return {status:200,body:readDraftRequest(req,draftRequest)};
+    const switchRequest=method==="GET" && matchServiceSwitchRequest(path);
+    if(switchRequest)return {status:200,body:readSwitchRequest(req,switchRequest,url.searchParams)};
     if(method==="GET" && /\/data-services\/(dapis|xapis)$/.test(path))return {status:200,body:manager.list(path.endsWith("dapis")?"DAPI":"XAPI").filter(s=>owned(a,s))};
     if(method==="GET" && path.endsWith("/applications"))return {status:200,body:manager.listApplications().filter(s=>owned(a,s))};
     if(method==="GET" && path.endsWith("/calls") && !path.match(new RegExp(`/${uuid}/calls$`))){const id=url.searchParams.get("service_id");if(id)service(a,id);return {status:200,body:manager.listCalls(id??undefined).filter(c=>owned(a,get("data_service",c.serviceId))&&callOwned(a,c))};}
@@ -431,5 +440,5 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     }
     throw fail(404,"接口不存在");
   }
-  return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob,readDraftRequest};
+  return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob,readDraftRequest,readSwitchRequest};
 }

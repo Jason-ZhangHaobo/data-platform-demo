@@ -11,6 +11,7 @@ import {getContext,contextIds,referenceSql,validationContractId} from '../../src
 import {privateServiceRoute} from '../../src/v2/private-service-routes.mjs';
 import {validatePrivateApplicationRequest} from '../../src/v2/private-application.mjs';
 import {randomUUID} from 'node:crypto';
+import {serviceSwitchRequestPath} from '../../src/v2/service-switch-request.mjs';
 
 async function setup(t,{offlineCompute=false}={}) {
   let flushes=0;const runner=async()=>{throw Error('must not recompute');};runner.durable={prepare(){throw Error('must not compute');},submit(){throw Error('must not compute');},read(){},cancel(){}};
@@ -261,12 +262,24 @@ test('private rollback binds reviewed target hash and current published version 
   const path=`/data-services/dapis/${d.id}/activate`;
   assert.equal((await f.call(path,{versionId:v1.id},f.a,'missing-review')).status,409);
   const review={versionId:v1.id,expectedPublishedVersionId:v2.body.id,configHash:v1.configHash};
+  const requestId=randomUUID(), request={type:"dapi",serviceId:d.id,requestId,...review};
+  const lookup=serviceSwitchRequestPath(request);
+  assert.equal((await f.call(lookup,undefined,f.a)).body.state,"NOT_FOUND");
   assert.equal((await f.call(path,{...review,expectedPublishedVersionId:v1.id},f.a,'stale-review')).status,409);
   assert.equal((await f.call(path,review,f.b,'foreign-review')).status,403);
-  const switched=await f.call(path,review,f.a,'rollback-v1');
+  const switched=await f.call(path,review,f.a,requestId);
   assert.equal(switched.status,200);assert.equal(switched.body.service.publishedVersion.id,v1.id);
   assert.equal(switched.body.receipt.fromVersionId,v2.body.id);assert.equal(switched.body.receipt.toVersionId,v1.id);
-  const replay=await f.call(path,review,f.a,'rollback-v1');
+  const flushes=f.flushes(), original=await f.call(lookup,undefined,f.a);
+  assert.deepEqual(original.body,{protocol:"shuduo-service-switch-request/v1",request,publishedVersionId:v1.id,
+    state:"APPLIED",receipt:{id:switched.body.receipt.id,appliedAt:switched.body.receipt.createdAt}});
+  assert.equal((await f.call(lookup,undefined,f.b)).status,403);
+  assert.equal((await f.call(lookup,undefined,{...f.a,authorization:"Bearer synthetic"})).status,401);
+  const wrong=await f.call(serviceSwitchRequestPath({...request,configHash:"0".repeat(64)}),undefined,f.a);
+  assert.equal(wrong.status,409);
+  assert.equal(wrong.body.code,"SERVICE_SWITCH_REQUEST_MISMATCH");
+  assert.equal(f.flushes(),flushes);
+  const replay=await f.call(path,review,f.a,requestId);
   assert.equal(replay.status,200);assert.equal(replay.body.replayed,true);
   assert.equal(replay.body.receipt.id,switched.body.receipt.id);
   assert.equal(f.s.list('service_version_switch',PROJECT).length,1);
@@ -275,7 +288,8 @@ test('private rollback binds reviewed target hash and current published version 
   assert.equal((await f.call(`/data-services/dapis/${d.id}/history`,undefined,f.b)).status,403);
   const forward={versionId:v2.body.id,expectedPublishedVersionId:v1.id,configHash:v2.body.configHash};
   assert.equal((await f.call(path,forward,f.a,'forward-v2')).status,200);
-  const historical=await f.call(path,review,f.a,'rollback-v1');
+  assert.deepEqual((await f.call(lookup,undefined,f.a)).body,{...original.body,publishedVersionId:v2.body.id});
+  const historical=await f.call(path,review,f.a,requestId);
   assert.equal(historical.status,200);assert.equal(historical.body.replayed,true);
   assert.equal(historical.body.targetStillActive,false);
   assert.equal(historical.body.service.publishedVersion.id,v2.body.id);

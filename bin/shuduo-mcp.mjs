@@ -58,6 +58,7 @@ import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
+import {readServiceSwitchRequest} from "../src/v2/service-switch-request.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 
 const publicationIdSchema={type:"string",pattern:"^[A-Za-z0-9_-]{1,100}$"};
@@ -251,6 +252,10 @@ const tools = [
   { name: "xapi_list", description: "列出版本化XAPI。", inputSchema: { type: "object", properties: {} } },
   { name: "xapi_create", description: "声明式编排2—5个已发布DAPI版本，不自动发布。", inputSchema: { type: "object", properties: { requestId:{type:"string",format:"uuid"}, name: { type: "string" }, slug: { type: "string" }, steps: { type: "array", items: { type: "object", properties: { alias: { type: "string" }, dapiId: { type: "string" }, dapiVersionId:{type:"string",format:"uuid"} }, required: ["alias", "dapiId"], additionalProperties: false } } }, required: ["name", "slug", "steps"] } },
   { name: "data_service_draft_request", description: "按原创建者和请求号只读查询 DAPI 或 XAPI 的初始草稿版本。", inputSchema:{type:"object",additionalProperties:false,properties:{type:{enum:["dapi","xapi"]},requestId:{type:"string",format:"uuid"}},required:["type","requestId"]},annotations:{readOnlyHint:true} },
+  { name: "data_service_switch_request", description: "只读核对原审阅账号的 DAPI／XAPI 切换回执及当前线上版本。", inputSchema:{type:"object",additionalProperties:false,properties:{
+    type:{enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"},requestId:{type:"string",format:"uuid"},
+    versionId:{type:"string",format:"uuid"},expectedPublishedVersionId:{type:"string",format:"uuid"},configHash:{type:"string",pattern:"^[a-f0-9]{64}$"}},
+    required:["type","serviceId","requestId","versionId","expectedPublishedVersionId","configHash"]},annotations:{readOnlyHint:true} },
   { name: "data_service_test", description: "实际执行当前DAPI/XAPI版本并保存测试证据。", inputSchema: { type: "object", properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string" }, clientId: { type: "string" } }, required: ["type", "serviceId"] } },
   { name: "data_service_publish", description: "发布已有成功测试证据的当前版本。调用前应向用户展示服务、版本摘要和端点；必须提交审阅过的configHash。", inputSchema: { type: "object", properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string" },configHash:{type:"string",pattern:"^[a-f0-9]{64}$"} }, required: ["type", "serviceId", "configHash"] } },
   { name: "data_service_detail", description: "读取指定服务当前草稿、线上版本与不可变版本列表。", inputSchema: { type:"object",additionalProperties:false,properties:{type:{type:"string",enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"}},required:["type","serviceId"]}},
@@ -772,6 +777,8 @@ async function callTool(name, args = {}, client=defaultClient) {
   if (name === "xapi_list") return client.request("/data-services/xapis");
   if (name === "data_service_draft_request")
     return readServiceDraftRequest(client,args);
+  if (name === "data_service_switch_request")
+    return readServiceSwitchRequest(client,args);
   if (name === "dapi_create" || name === "xapi_create") {
     const type=name==="dapi_create"?"dapi":"xapi",{requestId,...body}=args;
     if(requestId!==undefined)serviceDraftRequestPath(type,requestId);
