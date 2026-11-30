@@ -71,7 +71,7 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   let generations = 0;
   const {intentPlanner, reportPlanner, counts:planningCalls} = fixtureWealthReportPlanners({clarification:true});
   const app = createV2Server({ root, intentPlanner, reportPlanner, generator: async ({context}) => {
-    assert.equal(++generations, 1, "Unexpected repeated generation");
+    assert.ok(++generations <= 2, "Unexpected repeated generation");
     assert.equal(context.expected, undefined);
     assert.ok(context.tables.every(t => t.rows === undefined));
     return {sql:referenceSql, explanation:"仓库虚构场景的固定 SQL 生成器", usage:{total_tokens:1}};
@@ -208,7 +208,9 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   const candidate = catalog.candidates.find(item => item.runId === baseline.id);
   assert.equal(candidate?.taskId, full.id);
   assert.equal(candidate.sourceType, "SERVER_MYSQL");
-  assert.equal(catalog.candidates.some(item => item.runId === change.id), false);
+  assert.ok(catalog.candidates.some(item => item.runId === change.id && item.syncMode === "INCREMENTAL_UPSERT"));
+  const mixedDays = await api("/development/synced-positions/archives/"+delta.id+"/"+change.id,422);
+  assert.equal(mixedDays.code,"SYNC_SQL_INPUT_INVALID");
   const offer = await api(`/development/synced-positions/archives/${full.id}/${baseline.id}`, 200);
   assert.equal(offer.sourceType, "SERVER_MYSQL");
   assert.equal(offer.metadataVersionId, metadata.id);
@@ -510,6 +512,49 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   const gated = await verifyMysqlSyncContract({ api, source, metadata:compatible, mapping:recoveryBody.mapping,
     updateCurrency: currency => writer.execute("UPDATE fixture_holdings SET fixture_currency=? WHERE position_id=?", [currency, initial[0][0]]) });
   t.diagnostic(JSON.stringify(gated));
+
+  // An actual incremental source read omits one position. The committed
+  // target retains it from the previous full snapshot at the same business day.
+  await writer.query("DELETE FROM fixture_holdings");
+  await writer.query("ALTER TABLE fixture_holdings MODIFY market_value DECIMAL(18,2) NOT NULL");
+  for (const row of initial) await writer.execute(insert,row);
+  const pinned = await api("/sources/"+source.id+"/metadata",200,{});
+  const snapshotConfig = { name:"虚构同日增量开发", sourceId:source.id, sourceRevisionId:pinned.revisionId,
+    metadataVersionId:pinned.id, targetTable:target, mapping:Object.fromEntries(fields.map(field=>[field,field])),
+    keyFields:["position_id"], mode:"FULL" };
+  const priorTask = await api("/sync/tasks",201,snapshotConfig,"archive-retained-prior");
+  await api("/sync/tasks/"+priorTask.id+"/run",200,{},"archive-retained-prior-run");
+  await writer.execute("DELETE FROM fixture_holdings WHERE position_id=?", [initial[0][0]]);
+  await writer.execute("UPDATE fixture_holdings SET market_value=? WHERE position_id=?", ["625.25",initial[1][0]]);
+  const upsert = await api("/sync/tasks",201,{...snapshotConfig,mode:"INCREMENTAL_UPSERT"},"archive-retained-upsert");
+  const upsertBatch = await api("/sync/tasks/"+upsert.id+"/run",200,{},"archive-retained-upsert-run");
+  assert.deepEqual([upsertBatch.readCount, upsertBatch.finalCount], [1,2]);
+  await writer.execute("UPDATE fixture_holdings SET market_value=? WHERE position_id=?", ["9999.00",initial[1][0]]);
+  await api("/sync/tasks/"+priorTask.id+"/run",200,{},"archive-new-target-overwrite");
+  assert.deepEqual((await targetRows()).map(row=>row.market_value),["9999.00"]);
+  const frozenUpsert = await api("/development/synced-positions/archives/"+upsert.id+"/"+upsertBatch.id,200);
+  assert.equal(frozenUpsert.syncMode,"INCREMENTAL_UPSERT");
+  assert.equal(frozenUpsert.retainedRows,1);
+  const requested = await api("/agent/tasks",202,{contextId:"holdings-t1",
+    message:"根据原同日增量落地批次计算客户总资产及证券数量",sql:"SELECT 1",syncInput:frozenUpsert.selection},"mysql-incremental-agent");
+  const completed = await waitForTask("/agent/tasks/"+requested.id, requested);
+  const exactRun = await api("/runs/"+completed.runId,200);
+  assert.equal(exactRun.engine,"Apache Spark");
+  assert.equal(exactRun.engineVersion,"3.5.9");
+  assert.equal(exactRun.mainSqlExecuted,true);
+  assert.deepEqual(exactRun.rows.map(row=>row.total_assets),["1300.00","825.25"]);
+  assert.equal(exactRun.syncInput.runId,upsertBatch.id);
+  assert.ok(exactRun.validation.passed);
+  assert.equal(generations,2);
+  const deliveryStarted = await api("/agent/tasks/"+completed.id+"/prepare-delivery",202,{},"mysql-incremental-delivery");
+  const exactDelivery = await waitForTask("/agent/deliveries/"+deliveryStarted.id,deliveryStarted);
+  const exactInput = await readPackageInputCheck(readOnlyClient,{packageId:exactDelivery.packageId,packageDigest:exactDelivery.packageDigest});
+  assert.equal(exactInput.input.proof.scope,"RETAINED_MYSQL_UPSERT_SNAPSHOT");
+  assert.equal(exactInput.input.proof.retainedRows,1);
+  assert.equal(exactInput.input.syncRunId,upsertBatch.id);
+  assert.equal(exactInput.input.snapshotHash,exactRun.syncInput.snapshotHash);
+  t.diagnostic(JSON.stringify({mysqlIncrementalArchive:true,updatedSourceRows:1,retainedRows:1,archivedPositions:2,
+    customerAssets:exactRun.rows.map(row=>row.total_assets),targetOverwritten:true,archiveProofVerified:true,deliveryPrepared:true}));
 
   t.diagnostic(JSON.stringify({mirrorMySQLVersion:probe.serverVersion,mirrorSeed:mirrorSeed.finalCount,
     mirrorUpdates:mirrored.updated,mirrorDeletes:[mirrored.deleted,cleared.deleted],mirrorFinal:cleared.finalCount,

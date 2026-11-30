@@ -38,11 +38,12 @@ export function checkedSyncSqlRehearsalSchema(value:unknown, expected:SyncSqlReh
 export function checkedSyncSqlScheduledSchema(value:unknown, expected:SyncSqlScheduledSource):SyncSqlScheduledSchema;
 export function readSyncSqlOutputSchema(client:{request:(path:string)=>Promise<unknown>},input:{runId:string}):Promise<SyncSqlOutputSchema>;
 export type SyncedPositionsOffer = {contextId:"holdings-t1";selection:import('./sync-sql-selection.mjs').SyncSqlSelection;
-  taskId:string;sourceRevisionId:string;metadataVersionId:string;rowCount:number;verifiedCurrency?:"CNY";sourceType?:"SERVER_MYSQL"};
+  taskId:string;sourceRevisionId:string;metadataVersionId:string;rowCount:number;verifiedCurrency?:"CNY";sourceType?:"SERVER_MYSQL";
+  syncMode?:"INCREMENTAL_UPSERT";retainedRows?:number};
 export function readSyncedPositions(client:{request:(path:string)=>Promise<unknown>}):Promise<SyncedPositionsOffer>;
-export type SyncSqlArchiveCandidate={taskId:string;runId:string;targetHash:string;landingSnapshotHash:string;taskName:string;rowCount:number;finishedAt:string;verification:'REQUIRES_CHECK';sourceType?:"SERVER_MYSQL"};
+export type SyncSqlArchiveCandidate={taskId:string;runId:string;targetHash:string;landingSnapshotHash:string;taskName:string;rowCount:number;finishedAt:string;verification:'REQUIRES_CHECK';sourceType?:"SERVER_MYSQL";syncMode?:"INCREMENTAL_UPSERT"};
 export function readSyncSqlArchives(client:{request:(path:string)=>Promise<unknown>}):Promise<SyncSqlArchiveCandidate[]>;
-export function readArchivedSyncedPositions(client:{request:(path:string)=>Promise<unknown>},expected:{taskId:string;runId:string;targetHash?:string;landingSnapshotHash?:string;sourceType?:"SERVER_MYSQL"|"LOCAL_CSV";rowCount?:number;verification?:'REQUIRES_CHECK'}):Promise<SyncedPositionsOffer>;
+export function readArchivedSyncedPositions(client:{request:(path:string)=>Promise<unknown>},expected:{taskId:string;runId:string;targetHash?:string;landingSnapshotHash?:string;sourceType?:"SERVER_MYSQL"|"LOCAL_CSV";rowCount?:number;verification?:'REQUIRES_CHECK';syncMode?:"INCREMENTAL_UPSERT"}):Promise<SyncedPositionsOffer>;
 export function readSyncReviewEvidence(client:{request:(path:string)=>Promise<unknown>},expected:{
   verificationId:string;packageId?:string;packageDigest?:string;syncRehearsalDigest?:string;snapshotHash?:string;
 }):Promise<Record<string,unknown>>;
