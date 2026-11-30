@@ -22,7 +22,7 @@ export function runtimeConfig(env = process.env, root = process.cwd()) {
   };
 }
 export function runSpark(
-  { sql, context, validationContexts = [], testSql, signal, timeoutMs = 90000 },
+  { sql, context, validationContexts = [], testSql, signal, timeoutMs = 90000, fundColumnPreflight },
   config = runtimeConfig(),
 ) {
   if (signal?.aborted) return Promise.reject(new Error("运行已取消"));
@@ -45,7 +45,8 @@ export function runSpark(
     output = join(directory, "output.json");
   writeFileSync(
     input,
-    JSON.stringify({ sql, context, validationContexts, testSql }),
+    JSON.stringify({ sql, context, validationContexts, testSql,
+      ...(fundColumnPreflight === true ? { fundColumnPreflight: true } : {}) }),
   ); // Generated per-run input; never committed.
   return new Promise((resolveResult, reject) => {
     const cleanup = () => {

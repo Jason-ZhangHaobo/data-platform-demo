@@ -83,6 +83,28 @@ def validate_sql(sql, context):
             raise ValueError("不支持的 SQL 函数："+name)
     return sql
 
+def unresolved_fund_field(sql, context):
+    """Return a registered field for a recognized name-resolution failure."""
+    from sqlglot.errors import OptimizeError
+    from sqlglot.optimizer.qualify import qualify
+    schema = {table["name"]: dict(table["columns"]) for table in context["tables"]}
+    try:
+        tree = sqlglot.parse_one(sql, read="spark")
+        if sum(1 for _ in tree.walk()) <= 2500:
+            qualify(tree, dialect="spark", schema=schema, validate_qualify_columns=True,
+                    identify=False, quote_identifiers=False)
+    except OptimizeError as error:
+        match = re.fullmatch(r"Unknown column: ([a-z_][a-z_0-9]*)|Column '([a-z_][a-z_0-9]*)' could not be resolved",
+                             str(error), re.IGNORECASE)
+        if match:
+            field = (match[1] or match[2]).lower()
+            if any(field in columns for columns in schema.values()):
+                return field
+    except Exception:
+        # For an unsupported analysis, Spark remains the authority.
+        pass
+    return None
+
 def create_spark():
     from pyspark.sql import SparkSession
     return (SparkSession.builder.master("local[1]").appName("ShuduoSyntheticSQL")
@@ -417,9 +439,16 @@ if __name__=="__main__":
     started=time.monotonic();spark=None
     try:
         preflight_execution_contexts(payload["context"],payload.get("validationContexts",[]))
-        validate_sql(payload["sql"],payload["context"])
-        spark=create_spark();spark.sparkContext.setLogLevel("ERROR")
-        result=execute_with_validation(spark,payload["sql"],payload["context"],payload.get("validationContexts",[]),payload.get("testSql"))
+        validated = validate_sql(payload["sql"],payload["context"])
+        field = unresolved_fund_field(validated, payload["context"]) if (
+            payload.get("fundColumnPreflight") is True and is_fund_context(payload["context"])) else None
+        if field:
+            result = {"status": "FAILED", "engine": "Apache Spark", "mainSqlExecuted": False,
+                      "code": "FUND_SQL_FIELD_UNRESOLVED", "preflightField": field,
+                      "error": f"登记字段 {field} 在当前查询层无法解析，未提交 Spark。"}
+        else:
+            spark=create_spark();spark.sparkContext.setLogLevel("ERROR")
+            result=execute_with_validation(spark,payload["sql"],payload["context"],payload.get("validationContexts",[]),payload.get("testSql"))
     except Exception as error:
         result={"status":"FAILED","error":str(error)[:5000],"engine":"Apache Spark"}
     finally:

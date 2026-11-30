@@ -120,10 +120,11 @@ test("fund auto repair saves an unchanged SQL attempt without resubmitting Spark
       return {model: "TEST_DOUBLE", sql: generated === 1 ? fundReferenceSql : "\n"+fundReferenceSql,
         usage: {total_tokens: 100}, requirement, requirementProtocol: sqlRequirementProtocol};
     },
-    runner: async () => {
+    runner: async ({fundColumnPreflight}) => {
       executed++;
-      return {status: "FAILED", engine: "Apache Spark",
-        error: "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `SYNTHETIC_ALIAS`.`manager_id` cannot be resolved. SYNTHETIC_ROW"};
+      assert.equal(fundColumnPreflight, true);
+      return {status: "FAILED", engine: "Apache Spark", mainSqlExecuted: false,
+        code: "FUND_SQL_FIELD_UNRESOLVED", preflightField: "manager_id", error: "字段检查失败"};
     },
   });
   await new Promise(resolve => app.server.listen(0, "127.0.0.1", resolve));
@@ -151,6 +152,7 @@ test("fund auto repair saves an unchanged SQL attempt without resubmitting Spark
   assert.equal(store.list("revision", PROJECT).length, 1);
   assert.equal(store.list("run", PROJECT).length, 1);
   assert.equal(task.attempts[0].runId, store.list("run", PROJECT)[0].id);
+  assert.equal(task.attempts[0].code, "FUND_SQL_FIELD_UNRESOLVED");
   assert.equal(task.attempts[1].computationSkipped, true);
   assert.equal(task.attempts[1].runId, undefined);
 });
