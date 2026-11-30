@@ -831,8 +831,10 @@ export function DataServicesWorkbench({
       confirmRevocation(id);
     } catch(cause) {
       const failure=cause as Error&{code?:string};
-      if(failure.code!=="SERVICE_REVOCATION_UNCONFIRMED")rememberRevocation();
-      setError(failure.message);
+      if(failure.code!=="SERVICE_REVOCATION_UNCONFIRMED") {
+        rememberRevocation();
+        setError(failure.message);
+      }
     } finally {setBusy("");}
   }
   async function recoverRevocation() {
@@ -929,7 +931,7 @@ export function DataServicesWorkbench({
             <button className="button" disabled={!!busy} onClick={()=>setSelectedId(pendingGrant.serviceId)}>打开原接口</button>}
         </div>
       </section>}
-      {pendingRevocation&&<section className="service-feedback" role="status" aria-label="原凭证撤销">
+      {pendingRevocation&&<section className="service-feedback error" role="status" aria-label="原凭证撤销">
         <div><strong>撤销结果待核对</strong><p>应用 {pendingRevocation.slice(0,8)}</p>
           <button className="button" disabled={!!busy} onClick={recoverRevocation}>核对撤销结果</button>
         </div>
