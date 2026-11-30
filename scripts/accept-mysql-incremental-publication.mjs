@@ -119,7 +119,7 @@ export async function verifyMysqlIncrementalPublication({ root, taskId, delivery
     }
 
     const consumed = await verifyMysqlReleaseServices({base,api,taskId,releaseId,packageId,packageDigest,batchIds,expectedRows,
-      slugPrefix:"mysql-upsert"});
+      slugPrefix:"mysql-upsert",checkCustomerScope:true});
     const packageItem = await api("/delivery/packages/"+packageId,200);
     const source = {kind:"AGENT", taskId, releaseId, batchId:batchIds[1], packageDigest,
       revisionId:packageItem.manifest.source.revisionId,runId:packageItem.manifest.source.runId};

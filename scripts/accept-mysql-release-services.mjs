@@ -8,9 +8,84 @@ import { runConsumerAcceptance } from "./verify-service-consumer.mjs";
 const holdingsFields = ["client_id", "holding_market_value", "security_count"];
 const cashFields = ["client_id", "available_cash", "total_assets"];
 
+export async function verifyMysqlCustomerScope({base, api, selector, holdings, cash, combined, expectedRows}) {
+  assert.match(base, /^http:\/\/127\.0\.0\.1:\d+\/api\/v2$/);
+  assert.equal(expectedRows.length, 2);
+  const [allowed, forbidden] = expectedRows;
+  assert.notEqual(allowed.client_id, forbidden.client_id);
+  const evidencePath = "/data-services/task-evidence?" + selector;
+  const {application, token} = await api("/data-services/applications", 201, {
+    name: "虚构单客户授权验收",
+    serviceIds: [holdings.id, combined.id],
+    customerAccess: {clientId: allowed.client_id, maskedFields: ["client_id", "holding_market_value", "total_assets"]},
+    ttlSeconds: 300,
+  }, randomUUID());
+  const invoke = async (path, status) => {
+    const response = await fetch(base + "/open/" + path, {
+      headers: {Authorization: "Bearer " + token}, signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, status, path);
+    return response.json();
+  };
+  const receiptIds = [];
+  const services = [
+    {path: "dapis/" + holdings.slug, versionId: holdings.versionId, expected: {
+      client_id: "******", holding_market_value: "******", security_count: allowed.security_count,
+    }},
+    {path: "xapis/" + combined.slug, versionId: combined.versionId, expected: {
+      client_id: "******", holdings: {holding_market_value: "******", security_count: allowed.security_count},
+      cash: {available_cash: allowed.available_cash, total_assets: "******"},
+    }},
+  ];
+  try {
+    assert.deepEqual(application.versionGrants, {[holdings.id]: holdings.versionId, [combined.id]: combined.versionId});
+    const lifetime = Date.parse(application.expiresAt) - Date.parse(application.createdAt);
+    assert.ok(lifetime > 0 && lifetime <= 300000);
+    for (const {path, versionId, expected} of services) {
+      const first = await invoke(path + "?page=1&page_size=1", 200);
+      assert.equal(first.service.versionId, versionId);
+      assert.deepEqual(first.data, [expected]);
+      assert.equal(first.pagination.total, 1);
+      assert.equal(first.pagination.totalPages, 1);
+      const next = await invoke(path + "?page=2&page_size=1", 200);
+      assert.deepEqual(next.data, []);
+      assert.equal(next.pagination.total, 1);
+      const denied = await invoke(path + "?client_id=" + encodeURIComponent(forbidden.client_id), 403);
+      assert.equal(denied.code, "CUSTOMER_SCOPE_FORBIDDEN");
+      assert.equal(denied.data, undefined);
+      receiptIds.push({callId: first.callId, versionId});
+    }
+    assert.equal((await invoke("dapis/" + cash.slug, 403)).code, "SERVICE_FORBIDDEN");
+  } finally {
+    const revoked = await api("/data-services/applications/" + application.id + "/revoke", 200, {}, randomUUID());
+    assert.equal(revoked.status, "REVOKED");
+  }
+  for (const {path} of services) assert.equal((await invoke(path, 401)).code, "TOKEN_INVALID");
+  for (const {callId, versionId} of receiptIds) {
+    const digest = createHash("sha256").update(callId).digest("hex");
+    const evidence = await api(evidencePath + "&call_id_digest=" + digest, 200);
+    assert.equal(evidence.status, "PENDING");
+    assert.deepEqual(evidence.verifiedBatchIds, []);
+    assert.equal(evidence.services.length, 1);
+    const [entry] = evidence.services;
+    assert.equal(entry.status, "VERIFIED");
+    assert.equal(entry.paginationCoverage, undefined);
+    assert.equal(entry.call.callId, callId);
+    assert.equal(entry.call.versionId, versionId);
+    assert.equal(entry.call.coverage, "SINGLE_CUSTOMER");
+    assert.equal(entry.call.independentResultVerified, true);
+    assert.equal(entry.call.rowCount, 1);
+    assert.equal(entry.call.applicationStatus, "REVOKED");
+    assert.equal(entry.call.data, undefined);
+    assert.equal(entry.call.parameters, undefined);
+    assert.equal(JSON.stringify(evidence).includes(allowed.client_id), false);
+  }
+  return {customerScopedServicesVerified: receiptIds.length, scopedApplicationRevoked: true};
+}
+
 // The caller owns the disposable local project. Use its public product routes
 // for setup, and a separate bearer-only HTTP client for the actual queries.
-export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, packageId, packageDigest, batchIds, expectedRows, slugPrefix = "mysql"}) {
+export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, packageId, packageDigest, batchIds, expectedRows, slugPrefix = "mysql", checkCustomerScope = false}) {
   const {origin} = new URL(base);
   assert.match(base, /^http:\/\/127\.0\.0\.1:\d+\/api\/v2$/);
   assert.equal(batchIds.length, 2);
@@ -38,6 +113,7 @@ export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, 
 
   const directory = await mkdtemp(join(tmpdir(), "shuduo-mysql-consumer-"));
   const requests = [], versionIds = new Set(), revokedApps = new Set();
+  let customerScope;
   try {
     for (const source of sources) {
       const batchId = source.id, sequence = source.sequence;
@@ -56,6 +132,16 @@ export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, 
         steps:[{alias:"holdings",dapiId:holdings.id,dapiVersionId:holdings.versionId},
           {alias:"cash",dapiId:cash.id,dapiVersionId:cash.versionId}], rateLimitPerMinute:6, timeoutMs:3000}, source);
       for (const service of [holdings,cash,combined]) versionIds.add(service.versionId);
+
+      const selected = new URLSearchParams(selector);
+      selected.set("release_batch_id",batchId);
+      if (checkCustomerScope && batchId === batchIds[0]) {
+        customerScope = await verifyMysqlCustomerScope({base, api, selector: selected, holdings, cash, combined, expectedRows});
+        const unverified = await api("/data-services/task-evidence?"+selected, 200);
+        assert.equal(unverified.status, "PENDING");
+        assert.deepEqual(unverified.verifiedBatchIds, []);
+        assert.equal(unverified.services.find(item => item.serviceId === combined.id)?.call?.coverage, "SINGLE_CUSTOMER");
+      }
 
       const sourceIdentity = {schema:"shuduo-service-consumer-source/v1", scope:"LOCAL_TEST_ONLY", sourceKind:"AGENT",
         taskId, revisionId:bundle.manifest.source.revisionId, revisionHash:bundle.manifest.source.sqlHash,
@@ -103,8 +189,6 @@ export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, 
         assert.equal(saved.resultHash, query.rowsDigest);
         assert.equal(saved.rowCount, query.rowCount);
       }
-      const selected = new URLSearchParams(selector);
-      selected.set("release_batch_id",batchId);
       const evidence = await api("/data-services/task-evidence?"+selected, 200);
       assert.equal(evidence.status, "VERIFIED");
       assert.deepEqual(evidence.verifiedBatchIds, [batchId]);
@@ -127,7 +211,7 @@ export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, 
     assert.equal(revokedApps.size, 2);
     return {serviceVersions:versionIds.size, verifiedConsumptionBatches:both.verifiedBatchIds.length,
       consumerRequestsPerBatch:requests, verifiedPagesPerService:2, revokedFixtureApplications:revokedApps.size,
-      independentHttpScope:"LOCAL_TEST_ONLY"};
+      independentHttpScope:"LOCAL_TEST_ONLY", ...customerScope};
   } finally {
     await rm(directory,{recursive:true,force:true});
   }
