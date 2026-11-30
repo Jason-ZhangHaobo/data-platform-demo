@@ -10,6 +10,48 @@ permissions:
   contents: read
 
 jobs:
+  mysql-cdc:
+    name: Verify Debezium MySQL CDC
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Compile the pinned Debezium fixture
+        run: |
+          set -euo pipefail
+          JAVA_HOME="${JAVA_HOME_17_X64:?Runner JDK 17 is required}" \
+            mvn -B -ntp -f scripts/mysql-cdc-lab/pom.xml \
+            -Dmdep.outputFile="$RUNNER_TEMP/shuduo-cdc-classpath.txt" compile dependency:build-classpath
+      - name: Capture committed MySQL transactions and verify target recovery
+        run: |
+          set -euo pipefail
+          sudo systemctl start mysql.service
+          trap 'sudo systemctl stop mysql.service' EXIT
+          writer_password="Se7!$(openssl rand -hex 24)"
+          capture_password="Se7!$(openssl rand -hex 24)"
+          printf '::add-mask::%s\n' "$writer_password" "$capture_password"
+          MYSQL_PWD=root mysql --no-defaults --protocol=socket --user=root --batch <<SQL
+          CREATE DATABASE shuduo_cdc_test CHARACTER SET utf8mb4;
+          CREATE TABLE shuduo_cdc_test.fixture_positions (
+            position_id VARCHAR(32) PRIMARY KEY, client_id VARCHAR(32) NOT NULL,
+            security_code VARCHAR(32) NOT NULL, asset_class VARCHAR(32) NOT NULL, industry VARCHAR(32) NOT NULL,
+            market_value DECIMAL(18,2) NOT NULL, trade_date DATE NOT NULL
+          ) ENGINE=InnoDB;
+          CREATE USER 'shuduo_cdc_writer'@'127.0.0.1' IDENTIFIED BY '$writer_password';
+          CREATE USER 'shuduo_cdc_reader'@'127.0.0.1' IDENTIFIED BY '$capture_password';
+          GRANT INSERT, UPDATE, DELETE, SELECT ON shuduo_cdc_test.fixture_positions TO 'shuduo_cdc_writer'@'127.0.0.1';
+          GRANT SELECT ON shuduo_cdc_test.fixture_positions TO 'shuduo_cdc_reader'@'127.0.0.1';
+          GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'shuduo_cdc_reader'@'127.0.0.1';
+          SQL
+          JAVA_HOME="${JAVA_HOME_17_X64:?Runner JDK 17 is required}" \
+            SHUDUO_CDC_WRITER_PASSWORD="$writer_password" \
+            SHUDUO_CDC_CAPTURE_PASSWORD="$capture_password" \
+            SHUDUO_CDC_CLASSPATH="$PWD/scripts/mysql-cdc-lab/target/classes:$(cat "$RUNNER_TEMP/shuduo-cdc-classpath.txt")" \
+            node --test scripts/accept-mysql-cdc.mjs
   verify:
     name: Lint, test and build
     runs-on: ubuntu-latest

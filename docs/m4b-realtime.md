@@ -69,6 +69,19 @@ JAVA_HOME=/absolute/path/to/jdk17 bash scripts/realtime-lab/run.sh .runtime/real
 
 ## 实现语义
 
+### 从归档接入已提交的 MySQL 事务
+
+Debezium 的初始快照和后续日志归档分别准备。初始快照核对首尾标记及相同日志位置；日志批次须包含同一连接器和登记库表的事务起止、事件顺序和行数。保留日志文件、偏移、行号组成的精确序号。当前接入虚构证券持仓七字段、稳定持仓主键及完整行记录。用连接器字符串模式保留两位金额小数，支持日期的 ISO 文本或历元天数。[Debezium MySQL 事务与源字段](https://debezium.io/documentation/reference/3.4/connectors/mysql.html)
+
+```sh
+shuduo sync prepare-cdc --source-config journal-source.json --archive seed.jsonl --kind SNAPSHOT --out-file cdc_seed.csv
+shuduo sync prepare-cdc --source-config journal-source.json --archive changes.jsonl --kind CHANGES --out-file cdc_delta.csv
+```
+
+配置须含 `epochId`、`connectorName`、`database`、`table`、`logPrefix`。归档中的每行是连接器 JSON 的 payload 或事务边界。输出文件只在完整校验后创建，命令记录归档及 CSV 摘要、原位置和计数。可把两个 CSV 作为登记源，先用初始批次建立新目标，再用相同变更代号和主键映射执行后续批次。原始归档由操作者留存，不能从目标行反推日志。[事务落地和历史快照](csv-changelog.md)
+
+既有应用按行应用更新和删除，保存墓碑、原批次快照和幂等回执。验收由实际 MySQL、Debezium Engine 和本机 SQLite 完成，覆盖提交前回滚、两笔提交、应用重启和重复回放。当前接入的是已归档批次，持续抓取、连接器偏移托管、跨故障切换和生产资源另行验收。[Debezium Engine](https://debezium.io/documentation/reference/stable/development/engine.html)
+
 1. 实时源和事件日志版本保存行数与内容SHA-256；只允许合成目录普通JSONL，拒绝任意路径与符号链接。
 2. 行情事件严格校验event_id、sequence、security_code、UTC event_time、正价格和非负成交量，不接受额外字段。
 3. 独立状态库保存已处理事件、按证券最新状态和Checkpoint；event_id重复只计重复数，不重复更新。
