@@ -189,6 +189,12 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   assert.deepEqual(newer.change, {changed:true, added:[], removed:[], typeChanged:[
     {name:"market_value", from:"DECIMAL(18,2)", to:"DECIMAL(18,4)"},
   ]});
+  const incompatible = await api(path+"/recovery",200);
+  assert.deepEqual(incompatible.mysqlRecovery.changedMappedFields,["market_value"]);
+  assert.equal(incompatible.mysqlRecovery.targetBasis.runId,change.id);
+  const blocked = await api(path+"/recovery",409,{confirm:true,basisDigest:incompatible.basisDigest,mapping:delta.mapping});
+  assert.equal(blocked.code,"SYNC_RECOVERY_MYSQL_MAPPING_CHANGED");
+  assert.deepEqual(await targetRows(),landed);
 
   const catalog = await api("/development/synced-positions/archives", 200);
   const candidate = catalog.candidates.find(item => item.runId === baseline.id);
@@ -447,6 +453,53 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
     assert.deepEqual(projection(archive.rows),projection(rows));
   }
   assert.deepEqual(projection(await targetRows()),expected);
+
+  const recoveryTarget = "raw_positions_recovery";
+  const recoveryRows = () => api("/sync/targets/"+recoveryTarget+"/rows",200);
+  await writer.execute(insert,initial[0]);
+  const recoveryBody = { ...mirrorBody, name:"持仓结构恢复", mode:"INCREMENTAL_UPSERT", targetTable:recoveryTarget };
+  const beforeDrift = await api("/sync/tasks",201,recoveryBody,"schema-recovery-task");
+  const beforePath = "/sync/tasks/"+beforeDrift.id;
+  const beforeBatch = await api(beforePath+"/run",200,{},"schema-recovery-before");
+  const beforeRows = await recoveryRows();
+  await writer.query("ALTER TABLE fixture_holdings ADD COLUMN fixture_currency VARCHAR(3) NULL");
+  await writer.execute("UPDATE fixture_holdings SET market_value=?,fixture_currency=? WHERE position_id=?",
+    ["1101.2500","CNY",initial[0][0]]);
+  const stopped = await api(beforePath+"/run",409,{},"schema-recovery-original-failure");
+  assert.equal(stopped.code,"SOURCE_CHANGED");
+  assert.equal((await api(beforePath+"/recovery",409)).code,"SYNC_RECOVERY_METADATA_REQUIRED");
+  const compatible = await api("/sources/"+source.id+"/metadata",200,{});
+  assert.deepEqual(compatible.change.added,["fixture_currency"]);
+  const basis = await api(beforePath+"/recovery",200);
+  assert.equal(basis.failedRunId,stopped.runId);
+  assert.equal(basis.current.metadataVersionId,compatible.id);
+  assert.deepEqual(basis.mysqlRecovery.changedMappedFields,[]);
+  assert.equal(basis.mysqlRecovery.targetBasis.runId,beforeBatch.id);
+  assert.equal((await api(beforePath+"/recovery",409,{confirm:true,basisDigest:basis.basisDigest,
+    mapping:{...basis.suggestedMapping,fixture_currency:"fixture_currency"}})).code,"SYNC_RECOVERY_MYSQL_MAPPING_CHANGED");
+  const confirmed = {confirm:true,basisDigest:basis.basisDigest,mapping:basis.suggestedMapping};
+  const recovery = await api(beforePath+"/recovery",201,confirmed);
+  assert.equal((await api(beforePath+"/recovery",200,confirmed)).id,recovery.id);
+  assert.equal(recovery.recovery.failedRunId,stopped.runId);
+  assert.deepEqual(await recoveryRows(),beforeRows);
+  const recoveryPath = "/sync/tasks/"+recovery.id;
+  const recoveredBatch = await api(recoveryPath+"/run",200,{},"schema-recovery-execute");
+  assert.deepEqual(counts(recoveredBatch),[1,0,1,0,1]);
+  assert.deepEqual((await recoveryRows()).map(row=>[row.position_id,row.market_value,row.fixture_currency]),
+    [[initial[0][0],"1101.2500",undefined]]);
+  const alternate = await api("/sync/tasks",201,{...recoveryBody,metadataVersionId:compatible.id},"schema-recovery-competing-task");
+  const latest = await api("/sync/tasks/"+alternate.id+"/run",200,{},"schema-recovery-competing-run");
+  const afterAlternate = await recoveryRows();
+  assert.equal((await api(recoveryPath+"/run",409,{},"schema-recovery-late-write")).code,"SYNC_RECOVERY_TARGET_CHANGED");
+  assert.deepEqual(await recoveryRows(),afterAlternate);
+  assert.equal((await api(recoveryPath+"/run",200,{},"schema-recovery-execute")).id,recoveredBatch.id);
+  const originalRecoverySnapshot = await api(beforePath+"/runs/"+beforeBatch.id+"/snapshot",200);
+  assert.deepEqual(projection(originalRecoverySnapshot.rows),projection(beforeRows));
+  assert.equal(originalRecoverySnapshot.currentTarget.runId,latest.id);
+  t.diagnostic(JSON.stringify({mysqlSchemaRecovery:true,unmappedColumn:"fixture_currency",recoveredMarketValue:"1101.2500",
+    recoveredRows:recoveredBatch.finalCount,scaleDriftBlocked:true,recoveryDraftDeduplicated:true,targetAdvanceBlocked:true,
+    originalFailedRunRetained:true,originalSnapshotRetained:true}));
+
   t.diagnostic(JSON.stringify({mirrorMySQLVersion:probe.serverVersion,mirrorSeed:mirrorSeed.finalCount,
     mirrorUpdates:mirrored.updated,mirrorDeletes:[mirrored.deleted,cleared.deleted],mirrorFinal:cleared.finalCount,
     mirrorHistoricalCounts:[3,2],mirrorReplayReturnedOriginal:true,otherTargetUnaffected:true}));

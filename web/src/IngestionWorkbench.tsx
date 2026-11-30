@@ -275,8 +275,10 @@ export function IngestionWorkbench({
   const mappingProblem=syncMappingProblem(mappingDraft,taskSourceId,metadataForTask)||changeProblem||
     (taskMode===mysqlMirrorMode&&!mirrorAvailable?'请选择本机 MySQL 数据源。':undefined);
   useEffect(()=>{if(taskMode!==csvChangeMode||!mappingDraft)return;const d=mappingDraft;if(d.mapping[operationField]?.trim()||d.mapping[sequenceField]?.trim()||d.watermarkSource)setMappingDrafts(previous=>({...previous,[taskSourceId]:{...d,mapping:{...d.mapping,...(Object.hasOwn(d.mapping,operationField)?{[operationField]:''}:{}),...(Object.hasOwn(d.mapping,sequenceField)?{[sequenceField]:''}:{})},watermarkSource:undefined}}));},[taskMode,taskSourceId,metadataForTask?.id,operationField,sequenceField,mappingDraft]);
-  const recoverableFailure = selectedTask?.mode!==csvChangeMode&&selectedTaskSource?.sourceType === "LOCAL_CSV" && lastRun?.status === "FAILED" &&
-    (lastRun.errorCode ? ["SOURCE_REVISION_STALE","METADATA_STALE"].includes(lastRun.errorCode)
+  const mysqlRecovery=selectedTaskSource?.sourceType==="SERVER_MYSQL";
+  const recoverableFailure = (selectedTask?.mode==="FULL"||selectedTask?.mode==="INCREMENTAL_UPSERT")&&
+    (mysqlRecovery||selectedTaskSource?.sourceType==="LOCAL_CSV")&&lastRun?.status==="FAILED"&&
+    (lastRun.errorCode ? ["SOURCE_REVISION_STALE","METADATA_STALE"].includes(lastRun.errorCode)||mysqlRecovery&&lastRun.errorCode==="SOURCE_CHANGED"
       : ["数据源版本已变化，请新建同步任务版本","元数据版本已变化，请重新配置同步任务"].includes(lastRun.error ?? ""));
   const reader = useRef<ReturnType<typeof createIngestionReader<Source, SyncTask, AgentPlan, Record<string, unknown>>> | undefined>(undefined);
   const reload = () => reader.current?.reload() ?? Promise.resolve(false);
