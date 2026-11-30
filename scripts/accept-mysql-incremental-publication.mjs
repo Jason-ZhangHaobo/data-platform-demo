@@ -9,12 +9,50 @@ import { readCustomerAssetAnalysis } from "../src/v2/customer-asset-analysis-cli
 import { readNativeSyncPublication, submitNativeSyncPublication } from "../src/v2/native-sync-publication-client.mjs";
 import { readNativeSyncReview } from "../src/v2/native-sync-review-client.mjs";
 import { readPackageInputCheck } from "../src/v2/package-input-check-client.mjs";
-import { readPublishedReportResult, submitPublishedReport } from "../src/v2/published-report-client.mjs";
+import { readPublishedReportEvidence, readPublishedReportResult, submitPublishedReport } from "../src/v2/published-report-client.mjs";
 import { V2Client } from "../src/v2/client.mjs";
 import { customerAnalysisCsv } from "../web/src/customer-analysis-csv.ts";
 import { verifyMysqlReleaseServices } from "./accept-mysql-release-services.mjs";
 
 const fixtureFile = fileURLToPath(import.meta.url);
+
+export async function verifyStoppedSyncReport({ client, api, base, args, analysis }) {
+  const { releaseId, packageDigest, batchId } = args.source;
+  const services = await api("/data-services/dapis",200);
+  const service = services.find(item=>item.publishedVersion?.sourceEvidence?.sourceReleaseRunId===batchId);
+  assert.ok(service);
+  const { application,token } = await api("/data-services/applications",201,{
+    name:"虚构停止发布回看验收",serviceIds:[service.id],ttlSeconds:300,
+  },randomUUID());
+  const invoke = () => fetch(base+"/open/dapis/"+service.slug,
+    {headers:{authorization:"Bearer "+token},signal:AbortSignal.timeout(5000)});
+  try {
+    const positive = await invoke();
+    assert.equal(positive.status,200);
+    const called = await positive.json();
+    assert.equal(called.service.versionId,service.publishedVersion.id);
+    const before = await readPublishedReportEvidence(client,args);
+    assert.ok(before.calls.some(call=>call.callId===called.callId));
+    const cancelled = await api("/releases/"+releaseId+"/cancel",200,{packageDigest},randomUUID());
+    assert.equal(cancelled.status,"CANCELLED");
+    assert.equal(cancelled.health,"STOPPED");
+    assert.deepEqual(await readCustomerAssetAnalysis(client,{requestId:args.requestId,source:args.source}),analysis);
+    assert.deepEqual(await readPublishedReportEvidence(client,args),before);
+    const refused = await invoke();
+    assert.equal(refused.status,409);
+    assert.equal((await refused.json()).code,"SYNC_SERVICE_SOURCE_UNCONFIRMED");
+    const requestId = randomUUID();
+    const newReport = await api("/reports/published",409,{name:args.name,source:args.source},requestId);
+    assert.equal(newReport.code,"SYNC_SERVICE_SOURCE_UNCONFIRMED");
+    const batches = (await api("/release/runs",200)).filter(batch=>batch.releaseId===releaseId);
+    assert.equal(batches.length,2);
+    assert.ok(batches.every(batch=>batch.status==="SUCCEEDED"));
+    return { stoppedSyncReportRetained:true,historyCallsVerified:before.calls.length,newReportBlocked:true,
+      liveDapiBlocked:true,extraSparkBatches:0 };
+  } finally {
+    await api("/data-services/applications/"+application.id+"/revoke",200,{},randomUUID());
+  }
+}
 
 export async function verifyMysqlIncrementalPublication({ root, taskId, delivery, expectedRows, expectedTotal }) {
   // Only the disposable stores and an installed Spark runtime are needed after
@@ -107,8 +145,9 @@ export async function verifyMysqlIncrementalPublication({ root, taskId, delivery
       assert.deepEqual([saved.totalAssets,saved.holdingMarketValue,saved.availableCash,saved.securityCount],
         [row.total_assets,row.holding_market_value,row.available_cash,row.security_count]);
     }
+    const stopped = await verifyStoppedSyncReport({client,api,base,args,analysis});
     return {mysqlIncrementalPublication:true,coldPublishProcess:true,scheduledBatches:batchIds.length,monitorEventCount:monitor.monitorEventCount,
-      reportAssets:expectedTotal,customerAssets:expectedRows.map(row=>row.total_assets),originalIncrementalReport:true,...consumed};
+      reportAssets:expectedTotal,customerAssets:expectedRows.map(row=>row.total_assets),originalIncrementalReport:true,...consumed,...stopped};
   } finally {
     child.kill();
     await exited;

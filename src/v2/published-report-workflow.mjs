@@ -175,9 +175,10 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
   readLineage(requestId,actor,timeUnitMs){
    const {record,artifacts}=verifiedResult(requestId,actor);
    if (isSyncReportEvidence(artifacts.dataset.sourceEvidence)) {
-    const source = record.input.source, first = resolveSource(source, actor);
-    return readSyncCalls(first.sourceEvidence).then(calls => {
-     const resolved = resolveSource(source, actor);
+    const source = record.input.source, history = {historyReleaseId:source.releaseId};
+    const first = resolveSource(source, actor, history);
+    return readSyncCalls(first.sourceEvidence, history).then(calls => {
+     const resolved = resolveSource(source, actor, history);
      const current = verifiedResult(requestId, actor);
      return syncReportLineage({ ...current, resolved, calls, hash: publishedReportHash,
        batch: store.get("release_run",source.batchId,project) });
@@ -187,7 +188,7 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
   },
   readCustomerAnalysis(requestId,actor,ingestion) {
    const {record,artifacts}=verifiedResult(requestId,actor);
-   const resolved=resolveSource(record.input.source,actor);
+   const resolved=resolveSource(record.input.source,actor,{historyReleaseId:record.input.source.releaseId});
    return customerAssetAnalysis({store,project,ingestion,record,artifacts,resolved});
   },
   readDevelopment(requestId,actor,timeUnitMs){
