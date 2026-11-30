@@ -25,7 +25,7 @@ const otherEmail = "metadata-peer@example.invalid";
 const fixtureAccountPassword = "FixturePassword!2026";
 const applications = "/data-services/applications";
 
-async function postWithLostResponse(port, path, headers, body, key, expectedStatus) {
+export async function postWithLostResponse(port, path, headers, body, key, expectedStatus) {
   let upstreamStatus, forwarded = 0;
   const target = "/api/v2" + path;
   const proxy = createServer((incoming, downstream) => {
@@ -64,7 +64,7 @@ async function postWithLostResponse(port, path, headers, body, key, expectedStat
 
 // The real OSS snapshot protocol uses this disposable object transport
 // across processes. It never resolves or connects to the fictional host.
-function fileObjects(directory, refuseSnapshot) {
+export function fileObjects(directory, refuseSnapshot) {
   return new OssDataStateBackend({
     bucket: "fixture-objects", endpoint: "example.invalid", key: "state.json", maxBytes: 1024 * 1024,
     credentials: { accessKeyId: "fixture-id", accessKeySecret: "fixture-key" },
@@ -132,9 +132,9 @@ async function seedPrivatePublication(env, batch) {
   }
 }
 
-async function startFixture(directory, objects, env, faults) {
+export async function startFixture(directory, objects, env, faults, entryPoint = fixtureFile) {
   await mkdir(directory);
-  const child = fork(fixtureFile, [directory, objects, JSON.stringify(faults ?? {})],
+  const child = fork(entryPoint, [directory, objects, JSON.stringify(faults ?? {})],
     { env, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
   const exited = once(child, "exit");
   const stop = async (abrupt = false) => {
@@ -144,7 +144,10 @@ async function startFixture(directory, objects, env, faults) {
     else assert.equal(code, 0, "Disposable control-plane process did not shut down cleanly");
   };
   try {
-    const [ready] = await once(child, "message", { signal: AbortSignal.timeout(15000) });
+    const [ready] = await Promise.race([
+      once(child, "message", { signal: AbortSignal.timeout(15000) }),
+      exited.then(([code,signal]) => { throw Error("Disposable control plane exited before readiness: "+(signal??code)); }),
+    ]);
     assert.equal(ready.pid, child.pid);
     assert.ok(Number.isInteger(ready.port) && ready.port > 0);
     return { ...ready, stop, async failures() {

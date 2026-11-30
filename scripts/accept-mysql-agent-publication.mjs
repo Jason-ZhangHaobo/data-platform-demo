@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { LocalArtifactStore } from "../src/v2/artifact-store.mjs";
+import { AuthManager } from "../src/v2/auth.mjs";
+import { startCloudV2Listener } from "../src/v2/cloud-server.mjs";
+import { contextIds, getContext, referenceSql, validationContractId } from "../src/v2/context.mjs";
+import { createDeliveryPackage, sha256 } from "../src/v2/delivery.mjs";
+import { ReplicatedMetadataStore } from "../src/v2/metadata-replica.mjs";
+import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
+import { publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from "../src/v2/publication-request.mjs";
+import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult } from "../src/v2/remote-spark-queue.mjs";
+import { signSchedulerTick } from "../src/v2/scheduler-tick.mjs";
+import { PROJECT } from "../src/v2/request-scope.mjs";
+import { runV2Cli } from "../bin/shuduo.mjs";
+import { handleV2Mcp } from "../bin/shuduo-mcp.mjs";
+import { fileObjects, postWithLostResponse, startFixture } from "./accept-mysql-metadata-recovery.mjs";
+
+const entryPoint = fileURLToPath(import.meta.url);
+const ownerEmail = "publication-recovery@example.invalid", otherEmail = "publication-other@example.invalid";
+const fixturePassword = "FictionalPublicationRecovery!2026";
+const origin = "https://publication-recovery.example.invalid";
+const timerSecret = "local-agent-publication-recovery-timer-key";
+const triggerName = "shuduo-release-agent-publication-fixture";
+const queueConfig = {
+  projectId: PROJECT, sharedSecret: "local-agent-publication-recovery-queue-key",
+  jobPrefix: SPARK_QUEUE_PREFIXES.jobs, resultPrefix: SPARK_QUEUE_PREFIXES.results,
+  cancellationPrefix: SPARK_QUEUE_PREFIXES.cancellations, timeoutMs: 180000,
+};
+const context = getContext("holdings-t1"), validationContexts = contextIds.map(id => getContext(id));
+const validation = { passed: true, contractId: validationContractId,
+  regressions: contextIds.map(contextId => ({ contextId, passed: true })) };
+
+function queueFile(directory, key) {
+  const prefix=Object.values(SPARK_QUEUE_PREFIXES).find(item=>key.startsWith(item+"/"));
+  assert.ok(prefix);
+  const file=key.slice(prefix.length+1);
+  assert.match(file,/^[a-f0-9-]{36}(?:\.cancel)?\.json$/);
+  return join(directory,prefix.replaceAll("/","-")+"-"+file);
+}
+
+function fixtureQueue(directory, now) {
+  return new RemoteSparkQueueClient(queueConfig,{
+    read:async key=>{
+      try{return await readFile(queueFile(directory,key),"utf8");}
+      catch(error){if(error.code==="ENOENT")return;throw error;}
+    },
+    create:async(key,contents)=>{
+      const file=queueFile(directory,key);
+      try{await writeFile(file,contents,{flag:"wx",mode:0o600});return {created:true};}
+      catch(error){
+        if(error.code!=="EEXIST")throw error;
+        assert.equal(await readFile(file,"utf8"),contents);
+        return {created:false};
+      }
+    },
+  },{now});
+}
+
+// Review gates are exercised with deliberately fictional saved development
+// and rehearsal records. This does not invoke a provider or a Spark executor.
+async function seedReviewSource(env, artifacts, queueDirectory, now) {
+  const store=await ReplicatedMetadataStore.open({backend:await MySqlMetadataBackend.open(env),project:PROJECT,autoFlush:false});
+  try{
+    assert.equal(store.remoteVersion,0,"Agent publication recovery requires a fresh CI schema");
+    const auth=new AuthManager({store,project:PROJECT,env:{}});
+    const owner=auth.bootstrapAdmin({email:ownerEmail,password:fixturePassword,displayName:"虚构发布审核人"});
+    auth.bootstrapAdmin({email:otherEmail,password:fixturePassword,displayName:"虚构其他审核人"});
+    const agent=store.create("agent",PROJECT,{submittedBy:owner.id,status:"SUCCEEDED",executionMode:"DURABLE_SQL_AGENT_V1",
+      language:"SPARK_SQL",mode:"LIVE_MODEL",contextId:context.id,usedTokens:100,
+      sql:referenceSql,message:"使用虚构的证券数据核对客户持仓、现金和资产。"});
+    const revision=store.create("revision",PROJECT,{contextId:context.id,author:owner.id,source:"LIVE_MODEL",
+      sql:referenceSql,hash:sha256(referenceSql)});
+    const run=store.create("run",PROJECT,{agentTaskId:agent.id,revisionId:revision.id,revisionHash:revision.hash,contextId:context.id,
+      status:"SUCCEEDED",mode:"DURABLE_REMOTE_SUBMISSION",isolation:"FUNCTION_PROCESS",engine:"Apache Spark",
+      engineVersion:"3.5.9",mainSqlExecuted:true,rows:context.expected,validation});
+    const queue=fixtureQueue(queueDirectory,()=>now);
+    const developmentJob=queue.prepare({sql:revision.sql,context,validationContexts},run.id);
+    const savedRun=store.update("run",run.id,PROJECT,{remoteSubmission:{prepared:developmentJob,submitted:true}});
+    store.update("agent",agent.id,PROJECT,{attempts:[{status:"SUCCEEDED",model:"acceptance-coder",
+      revisionId:revision.id,runId:run.id}]});
+    const delivery=store.create("agent_delivery_task",PROJECT,{mode:"DURABLE_AGENT_DELIVERY_V1",submittedBy:owner.id,
+      sourceAgentTaskId:agent.id,sourceRevisionId:revision.id,sourceRunId:run.id,sourceSqlHash:revision.hash,
+      status:"SUCCEEDED",stage:"AWAITING_ENGINEER_REVIEW",actualExecution:true});
+    const bundle=createDeliveryPackage({run:savedRun,revision});
+    const artifact=await artifacts.put("delivery-package",bundle.digest,bundle);
+    const item=store.create("delivery_package",PROJECT,{...bundle,artifact,agentDeliveryTaskId:delivery.id,sourceRunId:run.id});
+    const verification=store.create("delivery_verification",PROJECT,{packageId:item.id,packageDigest:item.digest,
+      agentDeliveryTaskId:delivery.id,mode:"CLOUD_ISOLATED_FILE_REHEARSAL",isolation:"FUNCTION_PROCESS",actualExecution:true,
+      status:"SUCCEEDED",engine:"Apache Spark",engineVersion:"3.5.9",mainSqlExecuted:true,
+      testSqlValidation:{passed:true,sqlHash:sha256(bundle.files["tests.sql"])},validation,finishedAt:new Date(now-1000).toISOString()});
+    const rehearsalJob=queue.prepare({sql:revision.sql,testSql:bundle.files["tests.sql"],context,validationContexts},verification.id);
+    store.update("agent_delivery_task",delivery.id,PROJECT,{packageId:item.id,packageDigest:item.digest,verificationId:verification.id,
+      remoteSubmission:{prepared:rehearsalJob,submitted:true}});
+    return {taskId:agent.id,sourceRunId:run.id,packageDigest:item.digest,verificationId:verification.id};
+  }finally{await store.closeReplicated();}
+}
+
+function timerEvent(releaseId, when, sequence) {
+  const timestamp=String(when),nonce="fixture-publication-timer-"+sequence;
+  const body=JSON.stringify({releaseId,triggerName,expiresAt:when+120000});
+  const payload=JSON.stringify({operation:"PRIVATE_RELEASE_TIMER_V1",timestamp,nonce,body,
+    signature:signSchedulerTick({sharedSecret:timerSecret,timestamp,nonce,body})});
+  return {triggerName,triggerTime:new Date(when).toISOString(),payload};
+}
+
+async function completeFixtureResult(directory, batch, when) {
+  const prepared=batch.remoteSubmission.prepared, jobFile=queueFile(directory,prepared.jobKey);
+  assert.equal(await readFile(jobFile,"utf8"),prepared.serialized);
+  const input=JSON.parse(prepared.job.body);
+  assert.equal(input.context.id,context.id);
+  const result={status:"SUCCEEDED",engine:"Apache Spark",engineVersion:"3.5.9",mainSqlExecuted:true,durationMs:20,
+    validation,rows:context.expected,testSqlValidation:{passed:true,sqlHash:sha256(input.testSql)},
+    queueJobDigest:sha256(prepared.serialized),log:"Isolated CI uses a signed fictional Worker result."};
+  await writeFile(queueFile(directory,prepared.resultKey),JSON.stringify(createQueuedSparkResult(prepared.job,result,queueConfig,when)),
+    {flag:"wx",mode:0o600});
+}
+
+export async function verifyMysqlAgentPublication() {
+  const password=process.env.SHUDUO_TEST_METADATA_PASSWORD;
+  assert.ok(password,"Missing disposable CI MySQL metadata credential");
+  const database={V2_MYSQL_HOST:"127.0.0.1",V2_MYSQL_PORT:process.env.SHUDUO_TEST_MYSQL_PORT,
+    V2_MYSQL_DATABASE:"shuduo_agent_publication_test",V2_MYSQL_USER:"shuduo_fixture_metadata",
+    V2_MYSQL_PASSWORD:password,V2_MYSQL_CONNECT_ATTEMPTS:"1"};
+  const root=await mkdtemp(join(tmpdir(),"shuduo-mysql-agent-publication-"));
+  const objects=join(root,"objects"),queueDirectory=join(root,"queue"),artifacts=join(root,"artifacts");
+  const initial=Date.now();
+  let instance,inspector,abruptRestarts=0;
+  const pids=new Set();
+  try{
+    await Promise.all([mkdir(objects),mkdir(queueDirectory)]);
+    const target=await seedReviewSource(database,new LocalArtifactStore(artifacts),queueDirectory,initial);
+    inspector=await MySqlMetadataBackend.open(database);
+    const [[{version}]]=await inspector.pool.query("SELECT VERSION() AS version");
+    assert.match(version,/^8\./);
+    const env={...database,V2_LOCAL_DEVELOPMENT:"false",V2_FC_PUBLIC_HTTP_ENABLED:"true",
+      V2_PROVISIONING_ONLY:"true",V2_PRIVATE_SMOKE_ENABLED:"true",V2_ALLOW_INSECURE_PUBLIC_COOKIES:"true",V2_PUBLIC_ORIGIN:origin,
+      V2_BOOTSTRAP_ADMIN_EMAIL:ownerEmail,
+      V2_PUBLIC_PUBLICATION_TASK_ID:target.taskId,V2_PUBLIC_PUBLICATION_PACKAGE_DIGEST:target.packageDigest,
+      V2_PUBLIC_PUBLICATION_VERIFICATION_ID:target.verificationId,V2_PUBLIC_PUBLICATION_STARTS_AT:new Date(initial-1000).toISOString(),
+      V2_PUBLIC_PUBLICATION_EXPIRES_AT:new Date(initial+3600000).toISOString(),V2_PRIVATE_RELEASE_TRIGGER_NAMES:triggerName,
+      // Only this disposable fixture: one saved development run, one saved rehearsal and two queued batches.
+      V2_SCHEDULER_TICK_SECRET:timerSecret,V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT:"4"};
+    const boot=async (at,readOnly=false)=>{
+      if(instance){
+        await instance.stop(!readOnly);
+        instance=undefined;
+        if(!readOnly)abruptRestarts++;
+      }
+      instance=await startFixture(join(root,"agent-"+(pids.size+1)),objects,env,{at,readOnly,artifacts,queueDirectory},entryPoint);
+      assert.ok(!pids.has(instance.pid));pids.add(instance.pid);
+    };
+    await boot(initial);
+    const call=async(path,status,{body,headers,key}={})=>{
+      const response=await fetch("http://127.0.0.1:"+instance.port+(path==="/invoke"?path:"/api/v2"+path),{
+        method:body===undefined?"GET":"POST",signal:AbortSignal.timeout(8000),
+        headers:{"Content-Type":"application/json","X-Shuduo-Client":"cli",Connection:"close",Origin:origin,
+          ...(key&&{"Idempotency-Key":key}),...headers},
+        ...(body!==undefined&&{body:JSON.stringify(body)}),
+      });
+      const value=await response.json();
+      assert.equal(response.status,status,String(value.code??value.message??path));
+      return {value,cookies:response.headers.getSetCookie()};
+    };
+    const login=async email=>{
+      const {value,cookies}=await call("/auth/login",200,{body:{email,password:fixturePassword}});
+      return {Cookie:cookies.map(cookie=>cookie.split(";")[0]).join("; "),"X-CSRF-Token":value.csrfToken,Origin:origin};
+    };
+    const owner=await login(ownerEmail),other=await login(otherEmail);
+    const read=async(path,status=200,headers=owner)=>(await call(path,status,{headers})).value;
+    const {taskId,...selection}=target,selector={sourceKind:"AGENT",...selection};
+    const path="/agent/tasks/"+taskId+"/publication";
+    const preflight=await read(publicationPreflightPath(taskId,selector));
+    assert.equal(preflight.schedulerAvailable,true);
+    assert.equal(preflight.basis.plannedBatchCount,2);
+    const requestId=preflight.approvalRequestId;
+    assert.match(requestId,/^approval-[a-f0-9]{64}$/);
+    const original=publicationRequestReceiptPath(taskId,requestId);
+    const body={...selector,reviewDigest:preflight.reviewDigest,
+      attestations:{code:true,assertions:true,deliveryFiles:true,cloudScope:true}};
+    await postWithLostResponse(instance.port,path,owner,{...body,approvalOnly:true},requestId,202);
+    const records=async (...kinds)=>{
+      const {payload}=await inspector.load(PROJECT);
+      return Object.fromEntries(kinds.map(kind=>[kind,payload.documents.filter(item=>item.kind===kind).map(item=>JSON.parse(item.data))]));
+    };
+    const approvedState=await records("delivery_review","release_approval","release");
+    assert.equal(approvedState.delivery_review.length,1);
+    assert.equal(approvedState.release_approval.length,1);
+    assert.equal(approvedState.release.length,0);
+    await boot(initial+1000);
+    const approved=await read(original);
+    assert.equal(approved.status,"APPROVED");
+    assert.equal(approved.approvalId,approvedState.release_approval[0].id);
+    assert.equal(approved.reviewDigest,preflight.reviewDigest);
+    await postWithLostResponse(instance.port,path,owner,{...body,approvalId:approved.approvalId},requestId,202);
+    const accepted=await records("release","release_run");
+    assert.equal(accepted.release.length,1);
+    const release=accepted.release[0], batchIds=accepted.release_run.sort((a,b)=>a.sequence-b.sequence).map(item=>item.id);
+    assert.equal(release.approvalId,approved.approvalId);
+    assert.equal(release.reviewDigest,preflight.reviewDigest);
+    assert.equal(batchIds.length,2);assert.equal(new Set(batchIds).size,2);
+    await boot(initial+2000);
+    const released=await read(original);
+    assert.equal(released.release.id,release.id);
+    assert.deepEqual(released.runs.map(item=>item.id),batchIds);
+    await read(original,403,other);
+    await read(original,401,{});
+    const tick=(event)=>call("/invoke",200,{body:event,headers:{"Content-Type":"application/octet-stream","X-Fc-Control-Path":"/invoke"}});
+    const firstEvent=timerEvent(release.id,initial+2000,1);
+    await tick(firstEvent);
+    const claimed=await records("release_run");
+    const first=claimed.release_run.find(item=>item.id===batchIds[0]);
+    assert.equal(first.status,"RUNNING");
+    const createdJobs=async()=> (await readdir(queueDirectory)).filter(name=>name.startsWith(queueConfig.jobPrefix.replaceAll("/","-")+"-"));
+    assert.equal((await createdJobs()).length,1);
+    await boot(initial+62000);
+    await completeFixtureResult(queueDirectory,first,initial+62000);
+    assert.equal((await read(original)).runs[0].status,"RUNNING","Read-only receipt must not settle a Worker result");
+    await tick(firstEvent);
+    assert.equal((await createdJobs()).length,1);
+    assert.equal((await read(original)).runs[0].status,"SUCCEEDED");
+    const secondEvent=timerEvent(release.id,initial+62000,2);
+    await tick(secondEvent);
+    const second=(await records("release_run")).release_run.find(item=>item.id===batchIds[1]);
+    assert.equal(second.status,"RUNNING");
+    await completeFixtureResult(queueDirectory,second,initial+62000);
+    await tick(secondEvent);
+    const final=await read(original);
+    assert.equal(final.monitoring.health,"HEALTHY");
+    assert.equal(final.monitoring.status,"VERIFIED");
+    assert.equal(final.release.packageDigest,target.packageDigest);
+    assert.deepEqual(final.runs.map(item=>item.id),batchIds);
+    assert.ok(final.runs.every(item=>item.status==="SUCCEEDED"&&item.schedulerTriggered));
+    assert.deepEqual(final.monitoring.scheduledBatches.map(item=>item.batchId),batchIds);
+    const historyPath=publicationHistoryPath(taskId,{...selector,releaseId:release.id});
+    const savedHistory=await read(historyPath);
+    assert.deepEqual(savedHistory.events.map(item=>item.releaseRunId).sort(),[...batchIds].sort());
+    assert.equal(savedHistory.alerts.length,0);
+    const kinds=["agent","run","delivery_verification","delivery_review","release_approval","release","release_run","monitor_event"];
+    const committed=await records(...kinds);
+    assert.equal(committed.agent.length,1);assert.equal(committed.run.length,1);assert.equal(committed.delivery_verification.length,1);
+    assert.equal(committed.release.length,1);assert.equal(committed.delivery_review.length,1);
+    assert.equal(committed.release_approval.length,1);assert.equal(committed.monitor_event.length,2);
+    assert.deepEqual(committed.release_run.map(item=>item.rows),[context.expected,context.expected]);
+    assert.equal((await createdJobs()).length,2);
+    await boot(initial+63000,true);
+    assert.deepEqual(await read(original),final);
+    assert.deepEqual(await read(historyPath),savedHistory);
+    await read(original,403,other);
+    await read(original,401,{});
+    assert.equal((await call(path,403,{body:{...body,approvalId:approved.approvalId},headers:owner,key:requestId})).value.code,"PUBLIC_READ_ONLY");
+    const client={request:path=>read(path)};
+    let cli;
+    assert.equal(await runV2Cli(["agent","publication-request","--id",taskId,"--request-id",requestId],{},
+      {client,output:line=>{cli=JSON.parse(line);},error:()=>{}}),0);
+    const mcp=JSON.parse(await handleV2Mcp({jsonrpc:"2.0",id:1,method:"tools/call",params:{
+      name:"agent_publication_request",arguments:{taskId,requestId}}},{client}));
+    assert.deepEqual(cli,final);
+    assert.deepEqual(mcp.result.structuredContent,final);
+    assert.deepEqual(await records(...kinds),committed);
+    return {mysqlAgentPublicationRecovery:true,mysqlVersion:version,cloudRuntimeProcesses:pids.size,abruptRestarts,
+      lostApprovalResponseRecovered:true,lostReleaseResponseRecovered:true,readyBatches:batchIds.length,
+      originalReviewCount:1,originalReleaseCount:1,monitorEvents:2,queueJobs:2,readOnlyOwnerReceipt:true,
+      cliMcpReceiptMatch:true,modelProvider:"NOT_INVOKED",workerExecution:"SIGNED_FICTIONAL_RESULTS"};
+  }finally{
+    try{await instance?.stop();}
+    finally{await inspector?.close();await rm(root,{force:true,recursive:true});}
+  }
+}
+
+if(process.argv[1]===entryPoint){
+  const [instanceRoot,objects,raw]=process.argv.slice(2);
+  const {at,readOnly,artifacts,queueDirectory}=JSON.parse(raw);
+  const now=()=>at,queue=fixtureQueue(queueDirectory,now);
+  const runner=async()=>{throw Error("Fixture must not execute Spark");};
+  runner.verify=async()=>{};
+  runner.descriptor={engine:"Apache Spark",isolation:"REMOTE_FUNCTION",transport:"PRIVATE_OSS_QUEUE",
+    healthVerified:true,publicWriteEnabled:true};
+  runner.durable={prepare:(input,id)=>queue.prepare(input,id),submit:(job,opts)=>queue.submitPrepared(job,opts),
+    read:(job,opts)=>queue.readPreparedResult(job,opts),cancel:job=>queue.cancelPrepared(job)};
+  const listener=startCloudV2Listener({...process.env,V2_FC_PUBLIC_READ_ONLY:String(readOnly),
+    V2_DURABLE_SQL_AGENT_ENABLED:String(!readOnly),V2_PRIVATE_RELEASE_ENABLED:String(!readOnly),
+    ...(readOnly?{}:{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"})},{
+    host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>readOnly?undefined:runner,
+    createArtifactStore:()=>new LocalArtifactStore(artifacts),createDataBackend:()=>fileObjects(objects),
+    openMetadataBackend:MySqlMetadataBackend.open,
+  });
+  const stop=()=>void listener.close().then(()=>process.exit(0),()=>process.exit(1));
+  process.once("SIGTERM",stop);process.once("disconnect",stop);
+  await listener.ready;
+  process.send({port:listener.server.address().port,pid:process.pid});
+}
