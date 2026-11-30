@@ -18,6 +18,7 @@ import { fixtureWealthReportPlanners } from "./accept-agent-wealth-report.mjs";
 import { verifyMysqlCustomerReports } from "./accept-mysql-customer-report.mjs";
 import { verifyMysqlLifecycleRestart } from "./accept-mysql-lifecycle-restart.mjs";
 import { verifyMysqlMetadataRecovery } from "./accept-mysql-metadata-recovery.mjs";
+import { verifyMysqlAgentPublication } from "./accept-mysql-agent-publication.mjs";
 import { verifyMysqlSyncContract } from "./accept-mysql-contract-gate.mjs";
 import { verifyMysqlIncrementalPublication } from "./accept-mysql-incremental-publication.mjs";
 
@@ -574,6 +575,7 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   if (process.env.SHUDUO_TEST_METADATA_PASSWORD || process.env.GITHUB_ACTIONS === "true") {
     const metadataRecovery = await verifyMysqlMetadataRecovery({ batch: batches[0], expectedRows: expectedAssetRows });
     t.diagnostic(JSON.stringify(metadataRecovery));
+    t.diagnostic(JSON.stringify(await verifyMysqlAgentPublication()));
   }
   t.diagnostic(JSON.stringify({engine:"MySQL", version:probe.serverVersion, sourceTable:table, metadataFields:fields.length,
     fullRows:baseline.finalCount, inserted:change.inserted, updated:change.updated, unchanged:change.unchanged,
