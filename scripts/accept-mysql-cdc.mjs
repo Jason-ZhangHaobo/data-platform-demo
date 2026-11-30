@@ -59,6 +59,13 @@ test('real Debezium restarts at its saved offset and a lost target receipt recov
     const child=capture;
     const exited=new Promise(resolve=>child.once('exit',resolve));
     const tail=()=>readFileSync(engineLog,'utf8').slice(-2600).replaceAll(capturePassword,'[redacted]').replaceAll(writerPassword,'[redacted]');
+    const capturedShape=()=>{
+      const archived=join(journal,'changes.jsonl');
+      return !existsSync(archived)?[]:readFileSync(archived,'utf8').trimEnd().split('\n').map(line=>{
+        const item=JSON.parse(line);
+        return {op:item.op,status:item.status,eventCount:item.event_count,position:item.source?.pos,ordinal:item.transaction?.total_order};
+      });
+    };
     return {journal,
       async awaitMarker(marker){
         for(let i=0;i<150;i++){
@@ -71,7 +78,7 @@ test('real Debezium restarts at its saved offset and a lost target receipt recov
       async stop(){
         writeFileSync(join(journal,'stop'),'stop');
         const code=await exited;
-        assert.equal(code,0,code===0?undefined:tail());
+        assert.equal(code,0,code===0?undefined:JSON.stringify(capturedShape())+'\n'+tail());
       },
     };
   };
@@ -173,6 +180,7 @@ test('real Debezium restarts at its saved offset and a lost target receipt recov
     committedTransactions:first.transactions+second.transactions,rowEvents:first.rowEvents+second.rowEvents,
     deleteEvents:recovered.deleted,finalRows:delta.finalRows,noNewSnapshotOnResume:true,
     committedWhileConnectorDown:second.rowEvents,recoveredOriginal:recovered.recoveredOriginal,
+    repeatedPreviousCommitMarker:Number(readFileSync(join(resumed.journal,'known-end-replays'),'utf8')),
     sameRunAfterResponseLoss:recovered.runId===lostRun.id,sourceRestarts:1,applicationRestarts:1,
     finishedBatches:tasks.length,historicalRows:prior.rows.length,rollbackExcluded:true};
   t.diagnostic(JSON.stringify(proof));
