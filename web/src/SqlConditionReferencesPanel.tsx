@@ -1,6 +1,6 @@
 import { Network, ArrowUpRight, AlertTriangle } from 'lucide-react';
 import type { SqlConditionReferences } from '../../src/v2/sql-condition-references.mjs';
-const kinds = { WHERE: '行筛选', GROUP_BY: '分组键', HAVING: '分组后筛选', JOIN_ON: '关联条件', JOIN: '关联关系', DISTINCT: '去重列集合' };
+const kinds = { WHERE: '行筛选', GROUP_BY: '分组键', HAVING: '分组后筛选', JOIN_ON: '关联条件', JOIN: '关联关系', DISTINCT: '去重列集合', WINDOW: '窗口范围', WINDOW_PARTITION: '窗口分区键', WINDOW_ORDER: '窗口排序键' };
 const statuses = { RESOLVED: '引用已解析', NO_COLUMN_REFERENCE: '无字段引用', UNRESOLVED: '尚未解析' };
 export function SqlConditionReferencesPanel({ value, onSource }: {
     value?: SqlConditionReferences;

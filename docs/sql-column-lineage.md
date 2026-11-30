@@ -33,7 +33,7 @@
 
 资产`GET /api/v2/assets/:id/lineage`及详情中新增`columnLineages`；CLI `assets lineage --id`与MCP `asset_lineage`读取相同结果。开发视图使用既有运行资源中的分析，没有新建执行通道或权限。修正摘要协议为`shuduo-sql-value-lineage-summary/v1`，只在既有模型调用中使用，不触发新调用。
 
-条件引用另用`shuduo-sql-condition-references/v1`，固定`STATIC_CONDITION_REFERENCES`及`semanticImpactAnalyzed=false`。COMPLETE仅表示本期支持条件的字段引用解析完成，未证明条件正确、行数变化、连接倍增、空值保留或权限效果。NO_COLUMN_REFERENCE包括无显式条件的笛卡尔连接，不能解读为无影响。当前不完整覆盖子查询、排序、LIMIT/OFFSET、窗口或任意外部数据源。
+条件引用另用`shuduo-sql-condition-references/v1`，固定`STATIC_CONDITION_REFERENCES`及`semanticImpactAnalyzed=false`。COMPLETE仅表示本期支持条件的字段引用解析完成，未证明条件正确、行数变化、连接倍增、空值保留或权限效果。NO_COLUMN_REFERENCE包括无显式条件的笛卡尔连接，不能解读为无影响。当前不完整覆盖子查询、全局排序、LIMIT/OFFSET、窗口框架或任意外部数据源。
 
 Agent修正中的条件摘要用`shuduo-sql-condition-reference-summary/v1`，同样核对当前SQL／结构和登记源字段；只保留种类、状态、关联类型、编号与源字段，不转发表达式、作用域标签或诊断原文。GUI默认折叠条件明细；资产页用表格并支持源字段跳转，窄开发结果区用卡片，保留原版证据与读取恢复。
 
@@ -46,3 +46,9 @@ Agent修正中的条件摘要用`shuduo-sql-condition-reference-summary/v1`，�
 旧运行没有分析时，页面会明确提示，查看不会自动重跑。生产或旧云Worker不因源码合并取得新证据，需单独部署和验收。Hive方言、任意外部表、复杂窗口／UDF、完整行集影响、历史重新分析和公司真实目录仍不在本次已验收范围；不通过静态结果宣称完整Spark兼容或生产血缘。
 
 后续条件引用增量完整CI1629项：1628通过、0失败、1既有跳过，类型、构建与入口体积门通过。再次用一个真实本机Spark进程验证相同五场景／测试SQL，以及独立预期的三组筛选、两组分组、两组关联和两组去重。解析／投影回归还覆盖未使用CTE、USING、笛卡尔连接、子查询与COUNT(*)部分解析、常量／注释隐藏、跨SQL摘要、未知列、截断和模型请求白名单。资产与独立开发界面实际验证折叠、键字段跳转、错条件摘要拒绝及恢复；两套界面只读且库摘要不变。API／CLI／MCP处理器回读同一9组证据，不代表外部MCP连接。上游发布／审阅仍为合成，开发仍为手工参考SQL，零真实模型／云变更，不计v3自主E2E。
+
+## 排名去重的窗口字段
+
+本机 Spark SQL 支持 `ROW_NUMBER() OVER (PARTITION BY … ORDER BY …)`。两组键都须写在 `OVER` 内，保留记录的顺序遵循明确业务口径。不同持仓编号仍应分别计入。同一排序值下若不能唯一确定要保留哪条业务记录，需要补充排序键或改用已登记的其他去重方案。
+
+原运行的字段来源分别展示窗口分区键、窗口排序键和外层筛选。回读沿用原运行、原代码和登记字段摘要。窗口名的继承以及窗口框架的行集影响仍未分析。修正请求只携带登记源字段和条件类型，不带 SQL 表达式、字面值或注释。旧运行不会补写字段来源。

@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {compareSqlRuns} from './run-comparison.mjs';
 import {resolveExplicitSqlRepairSource} from './sql-repair-source.mjs';
 import {validationFamilyForContext} from './context.mjs';
+import {isSqlConditionKind} from './sql-condition-references.mjs';
 
 const hash=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
@@ -67,7 +68,7 @@ export function safeRepairComparisonSummary(value,context,currentSql){
     states=['COMPARED','PARTIAL','UNAVAILABLE'],kinds=['ADDED','REMOVED','CHANGED','EVIDENCE_CHANGED'];
   const side=v=>{
     if(!v||!Array.isArray(v.sources)||v.sources.length>100||!['RESOLVED','UNRESOLVED','CONSTANT','NO_COLUMN_REFERENCE'].includes(v.status)||
-      v.target!==undefined&&!ident(v.target)||v.kind!==undefined&&!['JOIN_ON','JOIN','WHERE','GROUP_BY','HAVING','DISTINCT'].includes(v.kind)||
+      v.target!==undefined&&!ident(v.target)||v.kind!==undefined&&!isSqlConditionKind(v.kind)||
       v.joinType!==undefined&&!['INNER','LEFT','RIGHT','FULL','CROSS','SEMI','ANTI','LEFT_SEMI','LEFT_ANTI','UNKNOWN'].includes(v.joinType)||v.sources.some(s=>!allowed.has(s?.table+'.'+s?.column)))throw fail('模型对照引用未通过白名单核对');
     return view(v);
   };

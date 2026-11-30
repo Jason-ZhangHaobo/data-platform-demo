@@ -50,6 +50,12 @@ def validate_sql(sql, context):
         # operators, not external function calls. Still inspect all children.
         if isinstance(fn,(exp.And,exp.Or)):
             continue
+        if isinstance(fn,exp.RowNumber):
+            window=fn.parent
+            if (not isinstance(window,exp.Window) or window.this is not fn or window.args.get("alias")
+                or window.args.get("spec") or not window.args.get("partition_by") or not window.args.get("order")):
+                raise ValueError("ROW_NUMBER 须在 OVER 中明确指定 PARTITION BY 和 ORDER BY，不能引用命名窗口或自定义窗口框架")
+            continue
         name=(fn.name if isinstance(fn,exp.Anonymous) else fn.sql_name()).upper()
         if name not in FUNCTIONS:
             raise ValueError("不支持的 SQL 函数："+name)
@@ -134,6 +140,19 @@ def analyze_condition_references(scope,schema,binding):
             else:add(current,scope_id,label,"JOIN",[],join_type,force_unknown=bool(join.args.get("using") or join.args.get("method")))
         if expression.args.get("distinct") is not None:
             add(current,scope_id,label,"DISTINCT",expression.selects,force_unknown=bool(expression.args["distinct"].args.get("on")))
+        for window in find_all_in_scope(expression,exp.Window):
+            if not window.args.get("over"):
+                continue  # A named definition alone does not prove that it is used.
+            partition=window.args.get("partition_by")
+            order=window.args.get("order")
+            if partition:
+                add(current,scope_id,label,"WINDOW_PARTITION",partition)
+            if order is not None:
+                add(current,scope_id,label,"WINDOW_ORDER",order.expressions)
+            if window.args.get("alias"):
+                add(current,scope_id,label,"WINDOW",[],force_unknown=True)
+            elif not partition and order is None:
+                add(current,scope_id,label,"WINDOW",[])
     try:
         visit(scope)
         truncated=len(clauses)>100
