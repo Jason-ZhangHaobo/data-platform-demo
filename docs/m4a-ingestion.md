@@ -41,6 +41,14 @@ CI 的 `Verify MySQL source ingestion on the runner` 在独立 MySQL 8 测试库
 
 API 模式为 `INCREMENTAL_MIRROR`，CLI 用 `--mode mirror`，MCP 的 `sync_task_create` 使用相同模式和版本绑定。示例和验收均使用虚构证券持仓。运行方式为有界快照比对。[Debezium 日志归档](m4b-realtime.md#从归档接入已提交的-mysql-事务)
 
+### 按确切数据契约检查 MySQL 落地
+
+为现有落地资产登记契约后，在本机 MySQL 全量或按键增量任务里选择确切版本。任务保存契约编号、版本及策略摘要。提交时检查目标事务中实际的候选行，包括增量任务保留的旧行。字段类型、必填值和落地时效均按原契约核对。时效取候选行中最早的落地时间。
+
+检查失败或证据不足时回滚目标事务。同步历史保存候选检查、失败行数和字段原因，原目标及已提交快照保持可读。通过时在落地回执绑定同一检查。契约换版后须重新选择，旧执行回执沿用原策略和原检查。
+
+`POST /api/v2/sync/tasks` 可选 `contractSelection:{contractId,versionId}`。CLI `sync create` 可用 `--contract-id` 和 `--contract-version-id`，MCP `sync_task_create` 使用同一请求字段。同步任务列表及原请求回执返回检查摘要。选择是任务级的本机操作，适用于全量和按键增量。
+
 ## 实际本机证据
 
 - 全量源`f285582a-babe-4ffb-ade2-9875b9301edc`，V1 `5339d8e2-3ad8-49dc-97f7-30905290d3c2`；连接测试`8a633542-8a08-4ddd-bb58-579dcdc4089e`读取351字节、4行、7字段。

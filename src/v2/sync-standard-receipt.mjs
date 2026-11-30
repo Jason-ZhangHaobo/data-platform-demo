@@ -27,6 +27,7 @@ export const standardLandingOutput = receipt => ({
   unchanged: receipt.unchanged, deleted: receipt.deleted, finalCount: receipt.finalCount,
   targetHash: receipt.targetHash, snapshotStatus: receipt.snapshotStatus,
   landingSnapshotHash: receipt.landingSnapshotHash, watermark: receipt.watermark,
+  ...(receipt.contractCheckId ? { contractCheckId: receipt.contractCheckId } : {}),
 });
 
 export const syncLandingBinding = (task, project, sourceHash) => ({
@@ -50,6 +51,7 @@ export function checkedStandardSyncReceipt(row, projectId) {
   if (retained) fields.push('landingSnapshotHash');
   if (mirror) fields.push('sourceIdentity');
   if (Object.hasOwn(value, 'watermark')) fields.push('watermark');
+  if (Object.hasOwn(value, 'contractCheckId')) fields.push('contractCheckId');
   if (
     !exact(value, fields) || value.protocol !== standardSyncReceiptProtocol ||
     !matches(value.runId, uuid) || value.runId !== row.run_id ||
@@ -71,6 +73,8 @@ export function checkedStandardSyncReceipt(row, projectId) {
       mirror ? value.finalCount !== value.readCount : value.deleted !== 0) ||
     (retained ? !matches(value.landingSnapshotHash, digest) : value.snapshotStatus !== 'NOT_RETAINED_LIMIT') ||
     (Object.hasOwn(value, 'watermark') && typeof value.watermark !== 'string') ||
+    (Object.hasOwn(value, 'contractCheckId') &&
+      (!matches(value.contractCheckId, uuid) || mirror || value.sourceType !== 'SERVER_MYSQL')) ||
     !matches(row.receipt_hash, digest) || syncSnapshotDigest(value) !== row.receipt_hash
   ) throw invalid();
   return { ...value, receiptHash: row.receipt_hash };
@@ -95,6 +99,18 @@ export function verifyStandardRunReceipt({ store, landingStore, project, task, r
     return undefined;
   }
   const { sourceHash } = proof.binding;
+  if (Boolean(task.contractSelection) !== Boolean(proof.contractCheckId)) throw invalid();
+  if (task.contractSelection) {
+    const selected = task.contractSelection;
+    const check = store.get('data_contract_check', proof.contractCheckId, project);
+    if (check?.trigger !== 'SYNC_CONTRACT_GATE' || check.status !== 'PASSED' ||
+        check.contractId !== selected.contractId || check.contractVersionId !== selected.versionId ||
+        check.syncPolicyHash !== selected.policyHash || check.assetVersionId !== run.id ||
+        check.assetId !== 'landing:' + task.targetTable || check.assetEvidenceHash !== proof.targetHash ||
+        check.actualRows !== true || check.evaluatedRows !== proof.finalCount ||
+        check.rowSloPassed !== true || check.freshnessPassed !== true)
+      throw invalid();
+  }
   const csvMetadata = task.sourceType === 'LOCAL_CSV'
     ? store.get('source_metadata', task.metadataVersionId, project) : undefined;
   const startedAt = Date.parse(run.startedAt), landedAt = Date.parse(proof.landedAt);

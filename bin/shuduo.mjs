@@ -250,7 +250,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo sources test|metadata --id ID
   shuduo sources revision --id ID --file positions_schema_change.csv
   shuduo sync list
-  shuduo sync create --name 名称 --source-id ID --target-table raw_positions --mode full|incremental|changelog|mirror --mapping from:to,... --keys position_id [--watermark trade_date] [--source-revision-id ID --metadata-version-id ID] [--change-epoch UUID --operation-field op --sequence-field seq] [--request-id UUID]
+  shuduo sync create --name 名称 --source-id ID --target-table raw_positions --mode full|incremental|changelog|mirror --mapping from:to,... --keys position_id [--watermark trade_date] [--source-revision-id ID --metadata-version-id ID] [--contract-id ID --contract-version-id ID] [--change-epoch UUID --operation-field op --sequence-field seq] [--request-id UUID]
   shuduo sync prepare-cdc --archive PATH --source-config PATH --kind SNAPSHOT|CHANGES --out-file PATH
   shuduo sync apply-cdc --archive PATH --source-config PATH --kind SNAPSHOT|CHANGES --fixture-dir DIR --target-table NAME --checkpoint PATH
   shuduo sync run --id ID [--request-id UUID]
@@ -1415,6 +1415,8 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       const changeConfig=mode==='changelog'?csvChangeConfig({epochId:parsed.options.change_epoch,operationField:parsed.options.operation_field,sequenceField:parsed.options.sequence_field}):undefined;
       const sourceRevisionId=parsed.options.source_revision_id,metadataVersionId=parsed.options.metadata_version_id;
       if(Boolean(sourceRevisionId)!==Boolean(metadataVersionId))throw Error("--source-revision-id与--metadata-version-id须同时提供");
+      const contractId=parsed.options.contract_id,versionId=parsed.options.contract_version_id;
+      if(Boolean(contractId)!==Boolean(versionId))throw Error("--contract-id 与 --contract-version-id 须同时提供");
       result = await client.request("/sync/tasks", {
         method: "POST",
         ...(parsed.options.request_id?{idempotencyKey:csvChangeRequestId(parsed.options.request_id)}:{}),
@@ -1425,6 +1427,7 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
           mode: modes[mode],
           ...(changeConfig?{changeConfig}:{}),
           ...(sourceRevisionId?{sourceRevisionId,metadataVersionId}:{}),
+          ...(contractId?{contractSelection:{contractId,versionId}}:{}),
           mapping: mapping(required(parsed.options, "mapping")),
           keyFields: list(required(parsed.options, "keys"), "--keys"),
           ...(parsed.options.watermark

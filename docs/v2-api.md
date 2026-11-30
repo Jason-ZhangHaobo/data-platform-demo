@@ -365,7 +365,7 @@ FC 公网入口启用时，`GET /contexts` 通过入口、来源和项目检查�
 | POST /sources/:id/test | 空对象 | 真实读取文件并记录摘要、字节、行列数和耗时 |
 | POST /sources/:id/metadata | 空对象 | 实际扫描字段类型、可空、基数、结构摘要和变化 |
 | POST /sources/:id/revisions | fileName + 幂等键 | 创建不可变源版本；旧测试/元数据不自动复用 |
-| GET/POST /sync/tasks | 列表或映射/主键/水位/模式 | 创建绑定源及元数据版本的离线同步任务 |
+| GET/POST /sync/tasks | 列表或映射/主键/水位/模式；本机 MySQL 全量或按键增量可指定 `contractSelection:{contractId,versionId}` | 创建绑定源、元数据和所选契约版本的离线同步任务 |
 | GET /sync/tasks/:id | 任务详情 | 配置摘要、状态、水位和全部成功/失败运行 |
 | GET /sync/tasks/:id/recovery | 本机工程师，原失败的普通全量或按键增量任务 | 原批次、前后采集字段、建议映射与 `basisDigest`。MySQL 同时返回受影响的映射字段及原目标指针 |
 | POST /sync/tasks/:id/recovery | `{confirm:true,basisDigest,mapping}` | 保存新草稿并保留原失败关系；MySQL 须沿用原映射并在实际落地时再次核对目标 |

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { MetadataStore } from "../../src/v2/store.mjs";
@@ -11,6 +11,7 @@ import {
 import { createV2Server } from "../../src/v2/server.mjs";
 import {runV2Cli} from "../../bin/shuduo.mjs";
 import {handleV2Mcp} from "../../bin/shuduo-mcp.mjs";
+import { verifyMysqlSyncContract } from "../../scripts/accept-mysql-contract-gate.mjs";
 
 const header =
   "position_id,client_id,security_code,asset_class,industry,market_value,trade_date\n";
@@ -66,6 +67,39 @@ async function readySource(base, body, key) {
   assert.equal(metadata.body.status, "COLLECTED");
   return { source: source.body, tested: tested.body, metadata: metadata.body };
 }
+
+test("MySQL synchronization gates the actual candidate and restores the original results by request", async t => {
+  const root = mkdtempSync(join(tmpdir(), "shuduo-sync-contract-"));
+  const columns = [
+    { name: "position_id", type: "VARCHAR", nullable: false, ordinal: 1 },
+    { name: "market_value", type: "DECIMAL(18,2)", nullable: false, ordinal: 2 },
+    { name: "fixture_currency", type: "VARCHAR", nullable: true, ordinal: 3 },
+  ];
+  let currency = "CNY", reads = 0;
+  const { base, app } = await start({ root, env: { V2_LOCAL_DEVELOPMENT: "true", V2_RELEASE_SCHEDULER_MODE: "DISABLED" },
+    serverMysqlAdapter: { configured: true, supportsOfflineSync: true, allowTables: ["fixture_holdings"],
+      async probe() { return { serverVersion: "8.fixture" }; },
+      async describe() { return { columns, rowCount: 1 }; },
+      async readRows() { reads++; return { columns, rowCount: 1,
+        rows: [{ position_id: "POS-FICTIONAL", market_value: "1100.00", fixture_currency: currency }] }; },
+    } });
+  t.after(async () => {
+    await new Promise(resolveClose => { app.server.close(resolveClose); app.server.closeAllConnections(); });
+    app.store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const { source, metadata } = await readySource(base,
+    { name: "虚构持仓", sourceType: "SERVER_MYSQL", tableName: "fixture_holdings" }, "contract-fixture");
+  const api = async (path, status, body, key) => {
+    const response = await request(base, path, body, key);
+    assert.equal(response.status, status, String(response.body.code ?? path));
+    return response.body;
+  };
+  const report = await verifyMysqlSyncContract({ api, source, metadata,
+    mapping: { position_id: "position_id", market_value: "market_value" }, updateCurrency: value => { currency = value; } });
+  assert.equal(report.historicalReceiptRetained, true);
+  assert.equal(reads, 5);
+});
 async function waitForAgentPlan(base, id, expected) {
   for (let index = 0; index < 60; index++) {
     const response = await request(base, `/sync/agent/plans/${id}`);
