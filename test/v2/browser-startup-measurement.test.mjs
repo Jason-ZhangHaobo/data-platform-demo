@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {createHash, webcrypto} from "node:crypto";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { measureAgentStartup, openStartupWebDriver } from "../../scripts/measure-v2-browser-startup.mjs";
@@ -162,7 +163,16 @@ test("the narrow viewport confirms only a visible guest login and the read-only 
         performance: {
           now: () => ms, timeOrigin,
           getEntriesByType: () => [{ responseStart: 100, domContentLoadedEventStart: 120 }],
-          getEntriesByName: name => name === origin+"/api/v2/contexts?view=agent" ? [{ responseEnd: 100 }] : [],
+          getEntriesByName: name => {
+            if(name===origin+"/api/v2/contexts?view=agent") return [{entryType:"resource",startTime:82,responseEnd:100}];
+            if(name===origin+"/api/v2/status?include=session") return [
+              {entryType:"resource",startTime:101,responseStart:102,responseEnd:103,responseStatus:503},
+              {entryType:"resource",startTime:108,responseStart:117,responseEnd:120,responseStatus:200},
+            ];
+            if(name===expectedScript) return [{entryType:"resource",startTime:80,responseEnd:95}];
+            assert.ok([origin+"/api/v2/contexts",origin+"/api/v2/auth/session",origin+"/api/v2/status"].includes(name));
+            return [];
+          },
         },
         setTimeout: callback => { ms += 50; callback(); },
       }));
@@ -171,7 +181,51 @@ test("the narrow viewport confirms only a visible guest login and the read-only 
     assert.equal(sample.threeSecondTargetMet, expected);
     assert.equal(sample.reads[0].status, expected ? "OBSERVED" : "SELECTION_OR_GUEST_UNCONFIRMED");
     if (expected) assert.equal(sample.reads[0].contextsEndMs, 100);
+    assert.deepEqual(sample.reads[0].resourceTimings,[
+      {resource:"ENTRY_SCRIPT",startMs:80,endMs:95},
+      {resource:"AGENT_CONTEXTS",startMs:82,endMs:100},
+      {resource:"STATUS_WITH_SESSION",startMs:101,endMs:103,firstByteMs:102,httpStatus:503},
+      {resource:"STATUS_WITH_SESSION",startMs:108,endMs:120,firstByteMs:117,httpStatus:200},
+    ]);
   }
+});
+
+test("a script timeout keeps the already confirmed HTML and never retries or passes", async () => {
+  const html="<html>Fictional index</html>";
+  const proof={...entry,html:{bytes:Buffer.byteLength(html),digest:createHash("sha256").update(html).digest("hex")}};
+  const {session}=sampleFixture();
+  const requests=[];
+  session.execute = async (script,args) => {
+    if (typeof args[1]==="string") return args[2]===first.timeOrigin ? first : revisit;
+    const fetch=async(path,options)=>{
+      requests.push({path,credentials:options.credentials,redirect:options.redirect});
+      if (path==="/v2/") return new Response(html,{headers:{"Content-Type":"text/html"}});
+      options.signal.aborted=true;
+      throw Error("response lost");
+    };
+    return new Promise(done=>runInNewContext("(function(){"+script+"})(...args,done)",{
+      args,done,fetch,crypto:webcrypto,location:{href:page},performance:{timeOrigin:revisit.timeOrigin},
+      AbortSignal:{timeout:()=>({aborted:false})},
+    }));
+  };
+  const sample=await measureAgentStartup(session,{origin,networkLabel:"wifi",entry:proof});
+  assert.deepEqual(requests,["/v2/",entry.script.path].map(path=>({path,credentials:"omit",redirect:"error"})));
+  assert.deepEqual(sample.entryReadback,{status:"UNCONFIRMED",requests:2,htmlMatches:true,scriptMatches:undefined,
+    html:{status:"MATCHED"},script:{status:"UNCONFIRMED",reason:"TIMEOUT"}});
+  assert.equal(sample.threeSecondTargetMet,false);
+});
+
+test("resource timing accepts only the named public requests and strips arbitrary fields", async () => {
+  const timing={resource:"SESSION",startMs:50,endMs:60,httpStatus:200,ignored:"fixture"};
+  const project=async timings=>measureAgentStartup(sampleFixture([{...first,resourceTimings:timings},revisit,readback]).session,
+    {origin,networkLabel:"wifi",entry});
+  const report=await project([timing]);
+  assert.deepEqual(report.reads[0].resourceTimings,[{resource:"SESSION",startMs:50,endMs:60,httpStatus:200}]);
+  for (const invalid of [
+    [{...timing,resource:"/unrelated?private=1"}],
+    [{...timing,firstByteMs:61}],
+    Array(5).fill(timing),
+  ]) await assert.rejects(project(invalid),{code:"BROWSER_SAMPLE_INVALID"});
 });
 
 test("an empty document, destroyed context, or old same-URL document never triggers interaction or reload again", async () => {

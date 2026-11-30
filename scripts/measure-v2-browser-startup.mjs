@@ -99,13 +99,31 @@ function observeInPage(expectedUrl, expectedScript, timeOrigin, done) {
     const {name, duration}=indexTimings[0];
     samples.indexTiming={phase:name.slice("shuduo_index_".length),durationMs:duration};
   }
+  const origin = location.origin;
+  const resources = [
+    ["ENTRY_SCRIPT", expectedScript],
+    ["AGENT_CONTEXTS", origin + "/api/v2/contexts?view=agent"],
+    ["CONTEXTS", origin + "/api/v2/contexts"],
+    ["STATUS_WITH_SESSION", origin + "/api/v2/status?include=session"],
+    ["STATUS", origin + "/api/v2/status"],
+    ["SESSION", origin + "/api/v2/auth/session"],
+  ];
+  const complete = result => {
+    const resourceTimings = resources.flatMap(([resource, url]) =>
+      performance.getEntriesByName(url).filter(item => item.entryType === "resource").slice(-4).map(item => ({
+        resource, startMs:Math.round(item.startTime), endMs:Math.round(item.responseEnd),
+        ...(item.responseStart > 0 && {firstByteMs:Math.round(item.responseStart)}),
+        ...(item.responseStatus > 0 && {httpStatus:item.responseStatus}),
+      })));
+    done({...samples,...result,resourceTimings});
+  };
   let selected, initialDefinition;
   function tick() {
     if (location.href !== expectedUrl || performance.timeOrigin !== timeOrigin)
-      return done({...samples,status:"NAVIGATION_NOT_CONFIRMED"});
+      return complete({status:"NAVIGATION_NOT_CONFIRMED"});
     if (![...document.scripts].some(script => script.src === expectedScript)) {
       if (document.readyState === "loading" && performance.now() < deadline) return setTimeout(tick,50);
-      return done({...samples,status:"ENTRY_SCRIPT_MISMATCH"});
+      return complete({status:"ENTRY_SCRIPT_MISMATCH"});
     }
     const picker = document.querySelector('select[aria-label="Agent 验证数据"]');
     const panel = picker?.closest(".agent-startup-preview, .agent-dev");
@@ -142,12 +160,12 @@ function observeInPage(expectedUrl, expectedScript, timeOrigin, done) {
             panel.querySelector(".agent-dev-boundary")?.textContent.includes("只读验收")) {
           const catalog = performance.getEntriesByName(location.origin+"/api/v2/contexts?view=agent")[0]
             ?? performance.getEntriesByName(location.origin+"/api/v2/contexts")[0];
-          return done({...samples,...selected,status:"OBSERVED",guestReadOnly:true,guestReadyMs:Math.round(performance.now()),contextsEndMs:
+          return complete({...selected,status:"OBSERVED",guestReadOnly:true,guestReadyMs:Math.round(performance.now()),contextsEndMs:
             Math.round(catalog?.responseEnd ?? 0)});
         }
       }
     }
-    if (performance.now() >= deadline) return done({...samples,...selected,status:selected ? "SELECTION_OR_GUEST_UNCONFIRMED" : "FIRST_SCREEN_UNCONFIRMED"});
+    if (performance.now() >= deadline) return complete({...selected,status:selected ? "SELECTION_OR_GUEST_UNCONFIRMED" : "FIRST_SCREEN_UNCONFIRMED"});
     setTimeout(tick,50);
   }
   tick();
@@ -157,34 +175,74 @@ async function checkEntryInPage(expectedUrl, entry, htmlLimit, scriptLimit, time
   if (location.href !== expectedUrl || performance.timeOrigin !== timeOrigin)
     return done({status:"NAVIGATION_NOT_CONFIRMED",requests:0});
   let requests = 0;
-  const matches = async (path, limit, expected, mime) => {
+  const check = async (path, limit, expected, mime) => {
     requests++;
-    const response = await fetch(path,{credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(8000)});
-    if (response.status !== 200 || !mime.test(response.headers.get("content-type") ?? "") ||
-        Number(response.headers.get("content-length")) > limit) {
-      await response.body?.cancel();
-      return false;
-    }
-    const buffer = new Uint8Array(limit), reader=response.body?.getReader();
-    let bytes = 0;
-    if (!reader) return false;
+    const signal = AbortSignal.timeout(8000);
     try {
-      for (;;) {
-        const {done:ended,value} = await reader.read();
-        if (ended) break;
-        if (bytes + value.length > limit) { await reader.cancel(); return false; }
-        buffer.set(value,bytes); bytes += value.length;
+      const response = await fetch(path,{credentials:"omit",cache:"no-store",redirect:"error",signal});
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        return {status:"UNCONFIRMED",reason:"HTTP_STATUS",httpStatus:response.status};
       }
-    } finally { reader.releaseLock(); }
-    if (bytes !== expected.bytes) return false;
-    const hash = await crypto.subtle.digest("SHA-256",buffer.subarray(0,bytes));
-    return [...new Uint8Array(hash)].map(byte=>byte.toString(16).padStart(2,"0")).join("") === expected.digest;
+      if (!mime.test(response.headers.get("content-type") ?? "") || Number(response.headers.get("content-length")) > limit) {
+        await response.body?.cancel();
+        return {status:"MISMATCH",reason:"CONTENT"};
+      }
+      const buffer = new Uint8Array(limit), reader=response.body?.getReader();
+      let bytes = 0;
+      if (!reader) return {status:"UNCONFIRMED",reason:"TRANSPORT"};
+      try {
+        for (;;) {
+          const {done:ended,value} = await reader.read();
+          if (ended) break;
+          if (bytes + value.length > limit) { await reader.cancel(); return {status:"MISMATCH",reason:"CONTENT"}; }
+          buffer.set(value,bytes); bytes += value.length;
+        }
+      } finally { reader.releaseLock(); }
+      if (bytes !== expected.bytes) return {status:"MISMATCH",reason:"CONTENT"};
+      const hash = await crypto.subtle.digest("SHA-256",buffer.subarray(0,bytes));
+      const digest = [...new Uint8Array(hash)].map(byte=>byte.toString(16).padStart(2,"0")).join("");
+      return digest === expected.digest ? {status:"MATCHED"} : {status:"MISMATCH",reason:"CONTENT"};
+    } catch {
+      return {status:"UNCONFIRMED",reason:signal.aborted?"TIMEOUT":"TRANSPORT"};
+    }
   };
-  try {
-    const htmlMatches = await matches("/v2/",htmlLimit,entry.html,/^text\/html(?:;|$)/i);
-    const scriptMatches = htmlMatches && await matches(entry.script.path,scriptLimit,entry.script,/^(?:text|application)\/javascript(?:;|$)/i);
-    done({status:htmlMatches && scriptMatches ? "MATCHED" : "MISMATCH",requests,htmlMatches,scriptMatches});
-  } catch { done({status:"UNCONFIRMED",requests}); }
+  const html = await check("/v2/",htmlLimit,entry.html,/^text\/html(?:;|$)/i);
+  const script = html.status === "MATCHED" && location.href === expectedUrl && performance.timeOrigin === timeOrigin
+    ? await check(entry.script.path,scriptLimit,entry.script,/^(?:text|application)\/javascript(?:;|$)/i)
+    : {status:"NOT_REQUESTED"};
+  const status = html.status !== "MATCHED" ? html.status : script.status === "NOT_REQUESTED" ? "NAVIGATION_NOT_CONFIRMED" : script.status;
+  done({status,requests,html,script,
+    ...(html.status !== "UNCONFIRMED" && {htmlMatches:html.status === "MATCHED"}),
+    ...(["MATCHED","MISMATCH"].includes(script.status) && {scriptMatches:script.status === "MATCHED"})});
+}
+
+const timedResources = new Set(["ENTRY_SCRIPT","AGENT_CONTEXTS","CONTEXTS","STATUS_WITH_SESSION","STATUS","SESSION"]);
+function verifiedResourceTimings(value) {
+  if (value === undefined) return undefined;
+  requireCondition(Array.isArray(value) && value.length<=timedResources.size*4,"BROWSER_SAMPLE_INVALID");
+  const counts=new Map();
+  return Array.from(value,item => {
+    const {resource,startMs,endMs,firstByteMs,httpStatus} = item ?? {};
+    const count=(counts.get(resource) ?? 0)+1;
+    counts.set(resource,count);
+    requireCondition(timedResources.has(resource) && count<=4 &&
+      Number.isFinite(startMs) && startMs>=0 && Number.isFinite(endMs) && endMs>=startMs &&
+      (firstByteMs===undefined || Number.isFinite(firstByteMs) && firstByteMs>=startMs && firstByteMs<=endMs) &&
+      (httpStatus===undefined || Number.isInteger(httpStatus) && httpStatus>=100 && httpStatus<=599),"BROWSER_SAMPLE_INVALID");
+    return {resource,startMs,endMs,...(firstByteMs!==undefined && {firstByteMs}),...(httpStatus!==undefined && {httpStatus})};
+  });
+}
+
+function verifiedReadbackPart(value) {
+  if (value===undefined) return undefined;
+  const {status,reason,httpStatus}=value ?? {};
+  const valid=(status==="MATCHED" || status==="NOT_REQUESTED") ? reason===undefined && httpStatus===undefined
+    : status==="MISMATCH" ? reason==="CONTENT" && httpStatus===undefined
+    : status==="UNCONFIRMED" && (reason==="HTTP_STATUS" ? Number.isInteger(httpStatus) && httpStatus>=100 && httpStatus<=599 && httpStatus!==200
+      : ["TIMEOUT","TRANSPORT"].includes(reason) && httpStatus===undefined);
+  requireCondition(valid,"BROWSER_SAMPLE_INVALID");
+  return {status,...(reason && {reason}),...(httpStatus!==undefined && {httpStatus})};
 }
 
 export async function measureAgentStartup(session, { origin, networkLabel, entry }) {
@@ -232,9 +290,10 @@ export async function measureAgentStartup(session, { origin, networkLabel, entry
         Number.isFinite(guestReadyMs) && guestReadyMs>=changedMs &&
         Number.isFinite(contextsEndMs) && contextsEndMs>=0),
     "BROWSER_SAMPLE_INVALID");
+    const resourceTimings=verifiedResourceTimings(view.resourceTimings);
     reads.push({visit,status,timeOrigin,htmlFirstByteMs,viewport:{width:viewport.width,height:viewport.height},
       observationStartedMs,openingDocumentLoading,from,to,selectableMs,changedMs,stage,guestReadOnly,contextsEndMs,
-      changedBeforeDOMContentLoaded,guestReadyMs,...(indexTiming && {
+      changedBeforeDOMContentLoaded,guestReadyMs,...(resourceTimings && {resourceTimings}),...(indexTiming && {
         indexTiming:{phase:indexTiming.phase,durationMs:indexTiming.durationMs},
       })});
     if (status==="NAVIGATION_NOT_CONFIRMED" || status==="ENTRY_SCRIPT_MISMATCH") break;
@@ -245,7 +304,16 @@ export async function measureAgentStartup(session, { origin, networkLabel, entry
     : await invoke(checkEntryInPage,[expectedUrl,entry,WEB_INDEX_LIMIT,WEB_ENTRY_SCRIPT_LIMIT,readbackOrigin]);
   requireCondition(checked && ["MATCHED","MISMATCH","UNCONFIRMED","NAVIGATION_NOT_CONFIRMED"].includes(checked.status) &&
     Number.isInteger(checked.requests) && checked.requests >= 0 && checked.requests <= 2,"BROWSER_SAMPLE_INVALID");
-  const entryReadback = {status:checked.status,requests:checked.requests,htmlMatches:checked.htmlMatches,scriptMatches:checked.scriptMatches};
+  const html=verifiedReadbackPart(checked.html),script=verifiedReadbackPart(checked.script);
+  if (html || script) requireCondition(html?.status!=="NOT_REQUESTED" && script &&
+    checked.requests===(script.status==="NOT_REQUESTED"?1:2) &&
+    (html?.status==="MATCHED" || script.status==="NOT_REQUESTED") &&
+    checked.status===(html?.status!=="MATCHED"?html?.status:script.status==="NOT_REQUESTED"?"NAVIGATION_NOT_CONFIRMED":script.status) &&
+    checked.htmlMatches===(html?.status==="UNCONFIRMED"?undefined:html?.status==="MATCHED") &&
+    checked.scriptMatches===(script.status==="NOT_REQUESTED"||script.status==="UNCONFIRMED"?undefined:script.status==="MATCHED"),
+  "BROWSER_SAMPLE_INVALID");
+  const entryReadback = {status:checked.status,requests:checked.requests,htmlMatches:checked.htmlMatches,scriptMatches:checked.scriptMatches,
+    ...(html && {html}),...(script && {script})};
   const targetMet = entryReadback.status==="MATCHED" && entryReadback.requests===2 &&
     entryReadback.htmlMatches===true && entryReadback.scriptMatches===true &&
     reads.length===2 && reads[0].timeOrigin<reads[1].timeOrigin && reads.every(view=>view.status==="OBSERVED" &&
