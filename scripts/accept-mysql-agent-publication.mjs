@@ -11,8 +11,10 @@ import { createDeliveryPackage, sha256 } from "../src/v2/delivery.mjs";
 import { ReplicatedMetadataStore } from "../src/v2/metadata-replica.mjs";
 import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
 import { publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from "../src/v2/publication-request.mjs";
-import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult } from "../src/v2/remote-spark-queue.mjs";
+import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult, verifyQueuedSparkResult } from "../src/v2/remote-spark-queue.mjs";
+import { createRemoteSparkWorker } from "../src/v2/remote-spark-worker.mjs";
 import { signSchedulerTick } from "../src/v2/scheduler-tick.mjs";
+import { runSpark, runtimeConfig } from "../src/v2/spark.mjs";
 import { PROJECT } from "../src/v2/request-scope.mjs";
 import { runV2Cli } from "../bin/shuduo.mjs";
 import { handleV2Mcp } from "../bin/shuduo-mcp.mjs";
@@ -29,7 +31,7 @@ const readinessJobId = "6675900a-30cf-402a-b9ad-dc4ab8b7b634";
 const queueConfig = {
   projectId: PROJECT, sharedSecret: "local-agent-publication-recovery-queue-key",
   jobPrefix: SPARK_QUEUE_PREFIXES.jobs, resultPrefix: SPARK_QUEUE_PREFIXES.results,
-  cancellationPrefix: SPARK_QUEUE_PREFIXES.cancellations, timeoutMs: 180000,
+  cancellationPrefix: SPARK_QUEUE_PREFIXES.cancellations, timeoutMs: 180000, pollMs: 1000,
 };
 const context = getContext("holdings-t1"), validationContexts = contextIds.map(id => getContext(id));
 const validation = { passed: true, contractId: validationContractId,
@@ -39,12 +41,13 @@ function queueFile(directory, key) {
   const prefix=Object.values(SPARK_QUEUE_PREFIXES).find(item=>key.startsWith(item+"/"));
   assert.ok(prefix);
   const file=key.slice(prefix.length+1);
-  assert.match(file,/^[a-f0-9-]{36}(?:\.cancel)?\.json$/);
+  assert.match(file,/^[a-f0-9-]{36}(?:(?:\.cancel)?\.json|\.claim)$/);
   return join(directory,prefix.replaceAll("/","-")+"-"+file);
 }
 
-function fixtureQueue(directory, now) {
-  return new RemoteSparkQueueClient(queueConfig,{
+function fixtureQueueTransport(directory) {
+  return {
+    config:{bucket:eventBucket},
     read:async key=>{
       try{return await readFile(queueFile(directory,key),"utf8");}
       catch(error){if(error.code==="ENOENT")return;throw error;}
@@ -58,7 +61,11 @@ function fixtureQueue(directory, now) {
         return {created:false};
       }
     },
-  },{now});
+  };
+}
+
+function fixtureQueue(directory, now) {
+  return new RemoteSparkQueueClient(queueConfig,fixtureQueueTransport(directory),{now});
 }
 
 // Review gates are exercised with deliberately fictional saved development
@@ -108,10 +115,10 @@ function timerEvent(releaseId, when, sequence) {
   return {triggerName,triggerTime:new Date(when).toISOString(),payload};
 }
 
-function resultEvent(batch, when) {
+function queueEvent(key, when) {
   return {events:[{
-    eventName:"ObjectCreated:PutObject",eventSource:"acs:oss",eventVersion:"1.0",eventTime:new Date(when).toISOString(),
-    oss:{bucket:{name:eventBucket,ownerIdentity:eventAccount},object:{key:batch.remoteSubmission.prepared.resultKey}},
+    eventName:"ObjectCreated:PutObject",eventSource:"acs:oss",eventVersion:"1.0",region:"cn-hangzhou",eventTime:new Date(when).toISOString(),
+    oss:{bucket:{name:eventBucket,ownerIdentity:eventAccount},object:{key}},
   }]};
 }
 
@@ -125,6 +132,66 @@ async function completeFixtureResult(directory, batch, when) {
     queueJobDigest:sha256(prepared.serialized),log:"Isolated CI uses a signed fictional Worker result."};
   await writeFile(queueFile(directory,prepared.resultKey),JSON.stringify(createQueuedSparkResult(prepared.job,result,queueConfig,when)),
     {flag:"wx",mode:0o600});
+}
+
+async function executeQueuedBatch(directory, artifactRoot, prepared) {
+  const transport=fixtureQueueTransport(directory);
+  assert.equal(await transport.read(prepared.jobKey),prepared.serialized);
+  const runtime=runtimeConfig({...process.env,V2_ARTIFACT_ROOT:artifactRoot,V2_RETAIN_SPARK_ARTIFACTS:"false"});
+  assert.ok(runtime.available,"Install the pinned Spark runtime before running this CI fixture");
+  const payload=JSON.parse(prepared.job.body);
+  // The Worker uses the batch's execution timeline while the restarted
+  // controller observes the later delivery of the signed result object.
+  const started=Date.now(), submittedAt=Date.parse(payload.submittedAt);
+  const now=()=>submittedAt+Date.now()-started;
+  let executions=0;
+  const worker=createRemoteSparkWorker({
+    env:{V2_SPARK_WORKER_SECRET:queueConfig.sharedSecret,V2_SPARK_QUEUE_CONSUMER_ENABLED:"true"},
+    queueConfig,queueTransport:transport,now,
+    runner:async input=>{
+      executions++;
+      assert.equal(input.context.id,context.id);
+      assert.ok(input.testSql);
+      return runSpark(input,runtime);
+    },
+  });
+  await new Promise((resolve,reject)=>{
+    worker.server.once("error",reject);
+    worker.server.listen(0,"127.0.0.1",resolve);
+  });
+  try{
+    const body=JSON.stringify(queueEvent(prepared.jobKey,submittedAt));
+    const invoke=async()=>{
+      const response=await fetch("http://127.0.0.1:"+worker.server.address().port+"/invoke",{
+        method:"POST",headers:{"Content-Type":"application/octet-stream"},body,
+        signal:AbortSignal.timeout(queueConfig.timeoutMs+5000),
+      });
+      const value=await response.json();
+      assert.equal(response.status,202,value.code??value.message);
+      assert.equal(value.jobId,prepared.job.jobId);
+      assert.equal(value.status,"SUCCEEDED");
+    };
+    await invoke();
+    const signed=await transport.read(prepared.resultKey);
+    const envelope=JSON.parse(signed);
+    const result=verifyQueuedSparkResult(envelope,prepared.job.jobId,queueConfig);
+    assert.ok(Date.parse(envelope.completedAt)<Date.parse(prepared.job.expiresAt));
+    assert.equal(result.queueJobDigest,sha256(prepared.serialized));
+    assert.equal(result.engineVersion,"3.5.9");
+    assert.equal(result.mainSqlExecuted,true);
+    assert.equal(result.testSqlValidation?.passed,true);
+    assert.equal(result.testSqlValidation.sqlHash,sha256(payload.testSql));
+    assert.equal(result.validation?.passed,true);
+    assert.deepEqual(result.validation.regressions.map(item=>({contextId:item.contextId,passed:item.passed})),validation.regressions);
+    assert.deepEqual(result.rows,context.expected);
+    await invoke();
+    assert.equal(executions,1);
+    assert.equal(await transport.read(prepared.resultKey),signed);
+    return result;
+  }finally{
+    worker.server.closeAllConnections();
+    await new Promise(resolve=>worker.server.close(resolve));
+  }
 }
 
 export async function verifyMysqlAgentPublication() {
@@ -237,7 +304,8 @@ export async function verifyMysqlAgentPublication() {
     await invoke(secondEvent);
     const second=(await records("release_run")).release_run.find(item=>item.id===batchIds[1]);
     assert.equal(second.status,"RUNNING");
-    const lateAt=Date.parse(second.remoteSubmission.prepared.job.expiresAt)+1;
+    const secondPrepared=second.remoteSubmission.prepared;
+    const lateAt=Date.parse(secondPrepared.job.expiresAt)+1;
     await boot(lateAt,{readOnly:true,expiredWorker:true});
     const degraded=await read("/status");
     assert.equal(degraded.spark.healthVerified,false);
@@ -248,17 +316,18 @@ export async function verifyMysqlAgentPublication() {
     const revisionBeforeResult=(await inspector.load(PROJECT)).revision;
     assert.equal((await call(path,403,{body:{...body,approvalId:approved.approvalId},headers:owner,key:requestId})).value.code,"PUBLIC_READ_ONLY");
     assert.equal((await invoke(timerEvent(release.id,lateAt,3),401)).value.code,"PRIVATE_RELEASE_TIMER_INVALID");
-    const originalResultEvent=resultEvent(second,lateAt);
+    const originalResultEvent=queueEvent(secondPrepared.resultKey,lateAt);
     assert.equal((await invoke(originalResultEvent,404,"/http-invoke")).value.code,"INGRESS_DENIED");
-    assert.equal((await invoke(resultEvent(first,lateAt))).value.state,"RELEASE_BATCH_ALREADY_SETTLED");
+    assert.equal((await invoke(queueEvent(first.remoteSubmission.prepared.resultKey,lateAt))).value.state,"RELEASE_BATCH_ALREADY_SETTLED");
     const firstResult=await readFile(queueFile(queueDirectory,first.remoteSubmission.prepared.resultKey));
-    const secondResultFile=queueFile(queueDirectory,second.remoteSubmission.prepared.resultKey);
+    const secondResultFile=queueFile(queueDirectory,secondPrepared.resultKey);
     await writeFile(secondResultFile,firstResult,{flag:"wx",mode:0o600});
     assert.equal((await invoke(originalResultEvent,502)).value.code,"SPARK_QUEUE_RESULT_INVALID");
     await unlink(secondResultFile);
     assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeResult);
     assert.equal((await read(original)).runs[1].status,"RUNNING");
-    await completeFixtureResult(queueDirectory,second,lateAt);
+    const sparkResult=await executeQueuedBatch(queueDirectory,root,secondPrepared);
+    assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeResult,"Worker output alone must not submit another batch");
     assert.equal((await invoke(originalResultEvent)).value.state,"RELEASE_BATCH_SETTLED");
     const settledRevision=(await inspector.load(PROJECT)).revision;
     assert.ok(settledRevision>revisionBeforeResult);
@@ -281,8 +350,15 @@ export async function verifyMysqlAgentPublication() {
     assert.equal(committed.release.length,1);assert.equal(committed.delivery_review.length,1);
     assert.equal(committed.release_approval.length,1);assert.equal(committed.monitor_event.length,2);
     assert.deepEqual(committed.release_run.map(item=>item.rows),[context.expected,context.expected]);
+    const recovered=committed.release_run.find(item=>item.id===second.id);
+    assert.equal(recovered.engineVersion,sparkResult.engineVersion);
+    assert.equal(recovered.durationMs,sparkResult.durationMs);
+    assert.deepEqual(recovered.validation,sparkResult.validation);
     assert.equal((await createdJobs()).length,2);
-    assert.equal((await readdir(queueDirectory)).length,4,"Expected only two jobs and their two results");
+    assert.deepEqual((await readdir(queueDirectory)).sort(),[
+      ...[first.remoteSubmission.prepared,secondPrepared].flatMap(item=>[item.jobKey,item.resultKey]),
+      secondPrepared.resultKey.replace(/\.json$/,".claim"),
+    ].map(key=>queueFile("",key)).sort(),"Expected two jobs, two results and the one actual Worker claim");
     await boot(lateAt+1000,{readOnly:true});
     assert.deepEqual(await read(original),final);
     assert.deepEqual(await read(historyPath),savedHistory);
@@ -303,7 +379,9 @@ export async function verifyMysqlAgentPublication() {
       originalReviewCount:1,originalReleaseCount:1,monitorEvents:2,queueJobs:2,readOnlyOwnerReceipt:true,
       cliMcpReceiptMatch:true,lateWorkerResultSettled:true,expiredWorkerReadinessVerified:true,
       wrongBatchResultRejected:true,duplicateResultNoWrite:true,schedulingClosedDuringSettlement:true,
-      modelProvider:"NOT_INVOKED",workerExecution:"SIGNED_FICTIONAL_RESULTS"};
+      modelProvider:"NOT_INVOKED",workerExecution:"ONE_ACTUAL_SPARK_BATCH_AND_ONE_SIGNED_FIXTURE",
+      sparkVersion:sparkResult.engineVersion,sparkExecutions:1,sparkResultScenarios:sparkResult.validation.regressions.length,
+      deliveryTestSqlExecuted:sparkResult.testSqlValidation.passed};
   }finally{
     try{await instance?.stop();}
     finally{await inspector?.close();await rm(root,{force:true,recursive:true});}
