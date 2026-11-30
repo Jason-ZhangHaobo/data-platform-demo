@@ -25,6 +25,31 @@ def preflight_execution_contexts(context, others):
     else:
         preflight_contexts(context, others)
 
+def row_number_window(number):
+    """Resolve a ranking window within its own SELECT."""
+    message = "ROW_NUMBER 须在当前 SELECT 的内联或命名窗口中指定 PARTITION BY 和 ORDER BY，且不能使用自定义窗口框架"
+    window = number.parent
+    if not isinstance(window, exp.Window) or window.this is not number:
+        raise ValueError(message)
+    scope = window.find_ancestor(exp.Select)
+    definitions = (scope.args.get("windows") or []) if scope is not None else []
+    spec = window
+    seen = set()
+    while spec.alias:
+        name = spec.alias
+        # Spark permits a named window to reference one concrete definition.
+        if (len(seen) >= 2 or name in seen or spec.args.get("partition_by") or spec.args.get("order") or spec.args.get("spec")):
+            raise ValueError(message)
+        seen.add(name)
+        matches = [item for item in definitions if isinstance(item, exp.Window) and item.name == name]
+        if len(matches) != 1:
+            raise ValueError(message)
+        spec = matches[0]
+    if spec.args.get("spec") or not spec.args.get("partition_by") or not spec.args.get("order"):
+        raise ValueError(message)
+    return spec
+
+
 def validate_sql(sql, context):
     if not isinstance(sql, str) or not 6 <= len(sql) <= 20000:
         raise ValueError("SQL 长度必须在 6—20000 字符之间")
@@ -51,10 +76,7 @@ def validate_sql(sql, context):
         if isinstance(fn,(exp.And,exp.Or)):
             continue
         if isinstance(fn,exp.RowNumber):
-            window=fn.parent
-            if (not isinstance(window,exp.Window) or window.this is not fn or window.args.get("alias")
-                or window.args.get("spec") or not window.args.get("partition_by") or not window.args.get("order")):
-                raise ValueError("ROW_NUMBER 须在 OVER 中明确指定 PARTITION BY 和 ORDER BY，不能引用命名窗口或自定义窗口框架")
+            row_number_window(fn)
             continue
         name=(fn.name if isinstance(fn,exp.Anonymous) else fn.sql_name()).upper()
         if name not in FUNCTIONS:
@@ -175,8 +197,22 @@ def analyze_column_lineage(sql, context, output_columns):
     try:
         validated=validate_sql(sql,context)
         tree=sqlglot.parse_one(validated,read="spark")
-        if len(list(tree.walk()))>2500 or not 1<=len(output_columns)<=200 or len(set(output_columns))!=len(output_columns):
+        node_count = sum(1 for _ in tree.walk())
+        if node_count>2500 or not 1<=len(output_columns)<=200 or len(set(output_columns))!=len(output_columns):
             raise ValueError("UNSUPPORTED_ANALYSIS_SIZE")
+        # Qualify expanded references so a downstream filter on rank traces
+        # both the partition and order keys. Spark still executes the original SQL.
+        for number in list(tree.find_all(exp.RowNumber)):
+            window = number.parent
+            if window.alias:
+                spec = row_number_window(number)
+                partition, order = spec.args["partition_by"], spec.args["order"]
+                node_count += sum(1 for expression in [*partition, order] for _ in expression.walk())
+                if node_count > 2500:
+                    raise ValueError("UNSUPPORTED_ANALYSIS_SIZE")
+                window.set("partition_by", [item.copy() for item in partition])
+                window.set("order", order.copy())
+                window.set("alias", None)
         qualified=qualify(tree,dialect="spark",schema=schema,validate_qualify_columns=True,identify=False,quote_identifiers=False)
         scope=build_scope(qualified)
         if [s.alias_or_name for s in qualified.selects]!=output_columns:
