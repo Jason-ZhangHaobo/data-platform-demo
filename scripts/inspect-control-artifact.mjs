@@ -35,11 +35,12 @@ export function verifyControlArtifactSources(sourceRoot,extract){
  return sources;
 }
 const controlBuildWorkflow='.github/workflows/build-v2-control-plane.yml';
+const ciWorkflow='.github/workflows/ci.yml';
 const trackedBuildProtocol='shuduo-control-build-source/v2';
 
-export function requiresTrackedControlSources(build, workflow) {
+export function requiresTrackedControlSources(build, workflow, requireDeclaration=false) {
  const marker=workflow.match(/^\s*V2_CONTROL_BUILD_PROTOCOL:\s*(\S+)\s*$/m);
- if(marker) check(marker[1]===trackedBuildProtocol && build?.protocol===trackedBuildProtocol,'BUILD_SOURCE_PROTOCOL_MISMATCH');
+ if(marker || requireDeclaration) check(marker?.[1]===trackedBuildProtocol && build?.protocol===trackedBuildProtocol,'BUILD_SOURCE_PROTOCOL_MISMATCH');
  return build?.protocol===trackedBuildProtocol;
 }
 
@@ -51,14 +52,20 @@ export function verifyTrackedControlSources(sourceRoot,archive) {
 
 export function validateArtifactIdentity(run,artifact,{source,buildRunId,artifactId},build){
  check(/^[a-f0-9]{40}$/.test(source)&&/^\d+$/.test(buildRunId)&&/^\d+$/.test(artifactId),'IDENTITY_INVALID');
- check(String(run.id)===buildRunId&&run.name==='Build V2 control plane package'&&run.conclusion==='success'&&run.status==='completed','BUILD_NOT_VERIFIED');
- if(build || run.head_sha!==source){
+ const fromCI=run.name==='CI';
+ check(String(run.id)===buildRunId&&(fromCI||run.name==='Build V2 control plane package')&&run.conclusion==='success'&&run.status==='completed','BUILD_NOT_VERIFIED');
+ if(fromCI){
+  check(run.path===ciWorkflow&&run.event==='push'&&run.head_branch==='main'&&run.head_sha===source&&
+    build?.protocol===trackedBuildProtocol,'BUILD_SOURCE_NOT_VERIFIED');
+ } else if(build || run.head_sha!==source){
   check(['shuduo-control-build-source/v1',trackedBuildProtocol].includes(build?.protocol)&&run.path===controlBuildWorkflow&&run.event==='workflow_dispatch'&&
-    (run.head_sha===source||run.head_branch==='main')&&/^[a-f0-9]{40}$/.test(run.head_sha??'')&&
-    build.workflowSource===run.head_sha&&build.applicationSource===source&&build.buildRunId===buildRunId&&
-    Number.isSafeInteger(run.run_attempt)&&run.run_attempt>0&&build.buildAttempt===String(run.run_attempt),'BUILD_SOURCE_NOT_VERIFIED');
+    (run.head_sha===source||run.head_branch==='main')&&/^[a-f0-9]{40}$/.test(run.head_sha??''),'BUILD_SOURCE_NOT_VERIFIED');
  }
- check(String(artifact.id)===artifactId&&!artifact.expired&&String(artifact.workflow_run?.id)===buildRunId&&artifact.name===`shuduo-v2-control-${source}`&&/^sha256:[a-f0-9]{64}$/.test(artifact.digest??''),'ARTIFACT_NOT_VERIFIED');
+ if(build) check(build.workflowSource===run.head_sha&&build.applicationSource===source&&build.buildRunId===buildRunId&&
+    Number.isSafeInteger(run.run_attempt)&&run.run_attempt>0&&build.buildAttempt===String(run.run_attempt),'BUILD_SOURCE_NOT_VERIFIED');
+ const expectedName=`shuduo-v2-control-${source}`+(fromCI ? `-attempt-${run.run_attempt}` : '');
+ check(String(artifact.id)===artifactId&&!artifact.expired&&String(artifact.workflow_run?.id)===buildRunId&&artifact.name===expectedName&&/^sha256:[a-f0-9]{64}$/.test(artifact.digest??''),'ARTIFACT_NOT_VERIFIED');
+ return fromCI ? ciWorkflow : controlBuildWorkflow;
 }
 
 export function verifyControlBuildBytes(build,applicationTree,bytes){
@@ -74,7 +81,7 @@ export async function inspectControlArtifact(env=process.env){
  const run=await api(`actions/runs/${identity.buildRunId}`),artifact=await api(`actions/artifacts/${identity.artifactId}`);
  const buildPath='.artifact-package/control-build-source.json';
  const build=existsSync(buildPath)?JSON.parse(readFileSync(buildPath,'utf8')):undefined;
- validateArtifactIdentity(run,artifact,identity,build);
+ const workflowPath=validateArtifactIdentity(run,artifact,identity,build);
  const path='.artifact-package/v2-function.zip',bytes=readFileSync(path);check(bytes.length>0&&bytes.length<73400320,'PACKAGE_SIZE_INVALID');
  const sourceRef=ref=>execFileSync('git',['-C','.artifact-source','rev-parse',ref],{encoding:'utf8'}).trim();
  check(sourceRef('HEAD')===identity.source,'SOURCE_CHECKOUT_MISMATCH');
@@ -85,9 +92,9 @@ export async function inspectControlArtifact(env=process.env){
  const extract=name=>execFileSync('unzip',['-p',path,name],{maxBuffer:10000000});
  // Read the declaration from the build run's Git revision, independently of
  // the downloaded manifest. A missing or downgraded v2 receipt must fail.
- const workflow=await api(`contents/${controlBuildWorkflow}?ref=${run.head_sha}`);
+ const workflow=await api(`contents/${workflowPath}?ref=${run.head_sha}`);
  check(workflow.encoding==='base64'&&typeof workflow.content==='string','BUILD_WORKFLOW_NOT_VERIFIED');
- const tracked=requiresTrackedControlSources(build,Buffer.from(workflow.content,'base64').toString('utf8'));
+ const tracked=requiresTrackedControlSources(build,Buffer.from(workflow.content,'base64').toString('utf8'),workflowPath===ciWorkflow);
  const sources=tracked ? verifyTrackedControlSources('.artifact-source',path) : verifyControlArtifactSources('.artifact-source',extract);
  const index=extract('web-dist/index.html');
  const report={protocol:'shuduo-control-artifact-inspection/v1',operatorSource:env.GITHUB_SHA,inspectionRunId:env.GITHUB_RUN_ID,applicationSource:identity.source,buildRunId:identity.buildRunId,artifactId:identity.artifactId,artifactDigest:artifact.digest,sha256:sha(bytes),bytes:bytes.length,webIndexSha256:sha(index),webIndexBytes:index.length,sourceChecks:sources.length,sourceFiles:sources,zipValid:true,sensitivePaths:0,
