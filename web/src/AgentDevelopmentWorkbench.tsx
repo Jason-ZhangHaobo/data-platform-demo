@@ -19,7 +19,7 @@ import {agentSubmissionRequest,agentSubmissionLocation,createAgentSubmission,age
 import { fundExecutionBody, fundExecutionReceiptMatches } from "../../src/v2/fund-preparation-client.mjs";
 import type { FundExecutionBinding, FundPreparationReceipt } from "../../src/v2/fund-preparation-client.mjs";
 import {AgentSubmissionRecovery} from "./AgentSubmissionRecovery";
-import {initialAgentTaskId,loadHistoryAfterTarget,mergeTaskHistory,checkedAgentTask,checkedAgentRun} from "./agent-history-loading";
+import {initialAgentTaskId,loadHistoryAfterTarget,mergeTaskHistory,checkedAgentTask,checkedAgentRun,checkedHistoricalRunSql} from "./agent-history-loading";
 import {chatEditorSource,clearChatEditorSource} from "./agent-chat-editor-location";
 import {invitedEditorSource,invitedEditorLocation,invitedTaskSelection,clearInvitedEditorSource} from "./invited-task-location";
 import {readInvitedSqlContext} from '../../src/v2/invited-sql-context-client.mjs';
@@ -62,7 +62,7 @@ type Context = { id: string; name: string; definition: string; businessDate?:str
 type SyncSelection = import('../../src/v2/sync-sql-selection.mjs').SyncSqlSelection;
 type SyncInput = SyncSelection & {metadataVersionId:string;sourceRevisionId:string;rowCount:number;snapshotId:string;snapshotHash:string};
 type DevelopmentDriver = { attempt: number; modelTrigger: string; spark?: { runId: string; submissionTriggers: string[] } };
-type Task = { requestBound?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
+type Task = { requestBound?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; explanation?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
 type Run = { syncInput?: SyncInput; id: string; status: string; agentTaskId?:string; contextId?:string; createdAt?: string; validationContractId?: string; validationDetails?:ValidationDetailsReport; syncOutputSchema?:unknown; revisionId?: string; revisionHash?: string; engine?: string; engineVersion?: string; mainSqlExecuted?:boolean;columnLineage?:unknown;testDouble?:boolean;sourceKind?:string;sourceAttribution?:unknown; rows?: Record<string, unknown>[]; columns?: { name: string; type: string }[]; error?: string; log?: string; stage?: string; validation?: { passed: boolean; contractId?:string; issues?: string[]; regressions?: { contextId: string; name: string; passed: boolean }[] } };
 type Api = <T>(path: string, body?: unknown, options?: { idempotencyKey?: string }) => Promise<T>;
 type SavedRevision = {syncInput?:SyncInput;id:string;sql:string;hash?:string;contextId:string;source?:string;manualProvenance?:{originAgentTaskId?:string;kind:string;agentIndependentE2E:boolean}};
@@ -130,6 +130,11 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     setTab(name);
   }
   const [baselineRevisionId, setBaselineRevisionId] = useState<string>();
+  const [historyCode,setHistoryCode]=useState<{taskId:string;runId:string;sql?:string}>();
+  const historyCodeRegion=useRef<HTMLElement>(null);
+  const selectedHistoryCode=historyCode?.taskId===task?.id&&historyCode?.runId===run?.id?historyCode:undefined;
+  const historyExplanation=selectedHistoryCode&&task?.attempts.find(item=>item.runId===selectedHistoryCode.runId)?.explanation;
+  useEffect(()=>{if(selectedHistoryCode)historyCodeRegion.current?.focus();},[selectedHistoryCode]);
   const [automatic, setAutomatic] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
   const [retryConsent, setRetryConsent] = useState(false);
   const initialDerivation=typeof window==="undefined"?{status:"ABSENT" as const}:contextDerivationFromLocation(window.location.href);
@@ -513,7 +518,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     catch (cause) { if (cause instanceof Error) failure = cause.message; }
     if (alive.current && epoch.current === token && selectedId.current === id) await selectTask(id,false,failure);
   }
-  async function readAttemptRun(runId:string,revisionId:string|undefined,label:string,source=false,view="日志") {
+  async function readAttemptRun(runId:string,revisionId:string|undefined,label:string,source=false,view?:string) {
     if(!task||working)return;
     const token=epoch.current,taskId=task.id,context=task.contextId;
     const active=()=>alive.current&&epoch.current===token&&selectedId.current===taskId;
@@ -521,7 +526,21 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     try {
       const actual=checkedAgentRun<Run>(await api<unknown>(`/runs/${runId}`),{...(source?{}:{id:taskId}),contextId:context,runId,revisionId});
       if(!active())return;
-      setRun(actual);chooseFeedback(view);setNotice(label+" 编辑器保留当前代码；结果以原批次所绑定版本为准，没有新增计算。");
+      let historical;
+      if(actual.id!==task.runId){
+        try {
+          const revision=actual.revisionId?await api<unknown>(`/revisions/${actual.revisionId}`):undefined;
+          const sql=await checkedHistoricalRunSql(revision,actual);
+          historical={taskId,runId,sql};
+        } catch {
+          historical={taskId,runId};
+        }
+      }
+      if(!active())return;
+      setHistoryCode(historical);
+      setRun(actual);
+      chooseFeedback(view??(["FAILED","VALIDATION_FAILED"].includes(actual.status)?"校验":"日志"));
+      setNotice(label+" 编辑器保留当前代码；结果以原批次所绑定版本为准，没有新增计算。");
     } catch(cause) {if(active())setError((cause as Error).message+" 已展示的原批次保持不变。");}
     finally {if(active())setBusy(false);}
   }
@@ -989,6 +1008,15 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
       <section id="agent-code" className="agent-dev-artifacts"><header><div><FileCode2 size={16} /><strong>main.sql</strong><span>{dirty ? "修改待验证" : baselineRevisionId ? `版本 ${baselineRevisionId.slice(0,8)}` : "等待生成"}</span></div><div><button className="icon-button" aria-label="查看代码差异" disabled={!dirty && !task?.initialSql} title={!dirty && !task?.initialSql ? "没有原始草稿，不能重建历史差异" : "对照原始或未修改版本"} aria-pressed={diff} onClick={() => setDiff(!diff)}><GitCompareArrows size={16} /></button><button className="icon-button" disabled={working || !dirty} aria-label="撤销未保存修改" onClick={() => setDraft(baseline)}><Undo2 size={15} /></button></div></header>
         <div className="agent-dev-editor"><Suspense fallback={<div className="agent-dev-empty">正在加载代码编辑器…</div>}><SqlEditor value={draft} original={codeOriginal} diff={diff} onChange={setDraft} readOnly={derivationActive||readOnly||!scopeEditable||Boolean(publicationTarget)||working||fundTask} /></Suspense></div>
         <div className="agent-dev-code-actions"><small><Code2 size={14} />{fundTask?"此处展示与准备回执绑定的生成代码":derivationActive?"源SQL已冻结；新任务确认后才按目标口径生成新版本":readOnly ? "代码只读；编辑与执行尚未开放" : !scopeEditable ? "其他任务只读；请查看指定任务续接" : automatic ? "Agent 处理中，可随时停止后接管" : "可直接编辑；修改后需重新验证"}</small>{runPending && !automatic && <button className="button" disabled={!canWrite || busy} onClick={async () => { if (!run) return; setBusy(true); try { setRun(await api<Run>(`/runs/${run.id}/cancel`, {})); setNotice("取消标记已保存；迟到结果不会覆盖已取消状态。"); } catch(e) { setError((e as Error).message); } finally { setBusy(false); } }}><Square size={13} />停止运行</button>}{!fundTask&&<button className="button" disabled={derivationActive||!canWrite || working || runPending || manualUnconfirmed || Boolean(pendingSaveKey) || Boolean(pendingAgentKey) || (maySelectSync && syncRequested) || !draft.trim()} onClick={() => void runDraft()}><Play size={14} />保存并运行我的代码</button>}</div>
+        {selectedHistoryCode&&task&&run&&<section ref={historyCodeRegion} tabIndex={-1} className="agent-dev-history-code" aria-label="历史运行证据">
+          <div className="agent-dev-history-code-title"><strong>历史运行 · {run.id.slice(0,8)}</strong>
+            {task.runId&&<button type="button" className="button" disabled={working} onClick={()=>void readAttemptRun(task.runId!,task.revisionId,"已返回当前保存的运行。",false,"结果")}>返回当前运行</button>}
+          </div>
+          {run.revisionId&&<p>原代码版本 <code>{run.revisionId.slice(0,8)}</code></p>}
+          {selectedHistoryCode.sql===undefined?<p role="status">原 SQL 尚未核对，可继续查看该批次的断言和日志。</p>:
+            <details><summary>展开原运行 SQL</summary><pre aria-label="历史运行 SQL" tabIndex={0}><code>{selectedHistoryCode.sql}</code></pre></details>}
+          {historyExplanation&&<p>{historyExplanation}</p>}
+        </section>}
         <div id="agent-development-result" className="agent-dev-result-tabs" role="tablist" aria-label="开发执行反馈">{["结果","字段来源","运行对照","校验","日志"].map(name => <button key={name} role="tab" aria-selected={tab === name} onClick={() => chooseFeedback(name)}>{name}</button>)}<span>{runRead.state==="LOADING"?"正在读取原运行记录":runRead.state==="ERROR"?"运行结果未确认":run ? `${displayedRunStatus} · ${run.id.slice(0,8)}` : "尚未执行"}</span></div>
         <div className={`agent-dev-results ${tab==='运行对照'?'agent-dev-results-compare':''}`}>{!run ? runRead.state!=="IDLE"?<div className="agent-dev-empty" role={runRead.state==="ERROR"?"alert":"status"}>{runRead.state==="LOADING"?"正在核对原任务的运行记录；不重新执行计算。":<>{runRead.message}<p>已读代码与草稿保留，不显示其他任务的结果。</p><button className="button" disabled={working||!task} onClick={()=>task&&void selectTask(task.id,false)}>重新读取原任务与运行</button></>}</div>:<div className="agent-dev-empty">执行后的真实结果、校验与日志会显示在这里。<br />不会预先填入报表结果。</div> : <>
           {run.error && <p className="agent-dev-error-text" role="alert">{run.error}</p>}
@@ -997,7 +1025,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
           {tab === "结果" && (resultFields.length ? <><ValidationResultScope contextId={run.contextId} contextName={availableContexts.find(item=>item.id===run.contextId)?.name} runId={run.id} revisionId={run.revisionId} dirty={dirty} /><div className="agent-dev-table-scroll"><table><thead><tr>{resultFields.map(k => <th key={k} title={k}>{resultLabel(k)}</th>)}</tr></thead><tbody>{run.rows?.map((row,i) => <tr key={i}>{resultFields.map(k => <td key={k}>{String(row[k] ?? "—")}</td>)}</tr>)}</tbody></table></div><p>{run.engine} {run.engineVersion} · {run.rows?.length} 行 · 结果绑定版本 {run.revisionId?.slice(0,8)}</p></> : <p className="agent-dev-empty">{terminal(run.status) ? "本次未产生可展示的数据行。请查看校验和日志。" : "Spark 正在执行，结果完成后显示。"}</p>)}
           {tab === "字段来源" && <Suspense fallback={<p role="status">正在加载字段来源视图…</p>}><RunColumnLineagePanel key={run.id} run={run} revisionId={baselineRevisionId} sql={baseline} context={context} dirty={dirty}/></Suspense>}
           {tab === "运行对照" && <Suspense fallback={<p role="status">正在加载已保存运行对照…</p>}><RunComparisonPanel key={run.id} api={api} runId={run.id} revisionHash={run.revisionHash} contextId={run.contextId??contextId} snapshotHash={frozenInput?.snapshotHash} runStatus={run.status} dirty={dirty} repairReason={failedRunRepairAction(repairInput).request?undefined:failedRunRepairAction(repairInput).reason} onRepair={frozenInput ? undefined : basis=>send('参考所选成功基线的已核验差异，修正当前失败 SQL；以实际运行与独立断言验证，不继承发布批准。',basis.sourceRunId,basis)}/></Suspense>}
-          {tab === "校验" && <><h4>{run.validation?.passed ? "独立业务断言通过" : "校验尚未通过"}</h4>{run.validation?.issues?.map((x,i) => <p key={i}>{x}</p>)}{developmentValidationScenarios(run.validation?.regressions).map(r => <div className="agent-dev-check" key={r.contextId}><span>{r.name ?? r.contextId}</span><strong className={r.passed?undefined:"agent-dev-error-text"}>{r.passed ? "通过" : "未通过"}</strong></div>)}{!frozenInput&&!context?.outputContract&&<ValidationDetails details={run.validationDetails} expectedSource={{runId:run.id,revisionId:baselineRevisionId,contextId,revisionHash:run.revisionHash,contractId:run.validationContractId}} dirty={dirty} />}{context?.outputContract&&<p className="agent-dev-notice">{fundTask?"按组合、交易日、资产类别核对敞口金额与六位占比，查看每次运行可复核原结果。":"分布按客户/交易日/分类复合键与六位占比独立核验；具体失败见各场景摘要，不套用旧客户级差异表。"}</p>}</>}
+          {tab === "校验" && <><h4>{run.validation?.passed ? "独立业务断言通过" : "校验尚未通过"}</h4>{run.validation?.issues?.map((x,i) => <p key={i}>{x}</p>)}{developmentValidationScenarios(run.validation?.regressions).map(r => <div className="agent-dev-check" key={r.contextId}><span>{r.name ?? r.contextId}</span><strong className={r.passed?undefined:"agent-dev-error-text"}>{r.passed ? "通过" : "未通过"}</strong></div>)}{!frozenInput&&!context?.outputContract&&<ValidationDetails details={run.validationDetails} expectedSource={{runId:run.id,revisionId:selectedHistoryCode?run.revisionId:baselineRevisionId,contextId,revisionHash:run.revisionHash,contractId:run.validationContractId}} dirty={dirty&&!selectedHistoryCode} historical={Boolean(selectedHistoryCode)} />}{context?.outputContract&&<p className="agent-dev-notice">{fundTask?"按组合、交易日、资产类别核对敞口金额与六位占比，查看每次运行可复核原结果。":"分布按客户/交易日/分类复合键与六位占比独立核验；具体失败见各场景摘要，不套用旧客户级差异表。"}</p>}</>}
           {tab === "日志" && <pre>{developmentRunLog(run)}</pre>}
         </>}</div>
         {run&&!frozenInput&&tab!=='运行对照'&&<AgentRepairAction input={repairInput} onSubmit={request=>send(request.message,request.sourceRunId)} onExplain={setNotice} />}

@@ -137,7 +137,8 @@ test('current result heading explicitly names its own scenario and saved version
 test('workbench and delivery report reuse the same source-checked renderer and retain original pass/fail UI',()=>{
   const workbench=readFileSync('web/src/AgentDevelopmentWorkbench.tsx','utf8'),panel=readFileSync('web/src/AgentDeliveryPanel.tsx','utf8');
   assert.match(workbench,/ValidationDetails details=\{run\.validationDetails\}/);
-  assert.match(workbench,/runId:run\.id,revisionId:baselineRevisionId,contextId/);
+  assert.match(workbench,/runId:run\.id,revisionId:selectedHistoryCode\?run\.revisionId:baselineRevisionId,contextId/);
+  assert.match(workbench,/historical=\{Boolean\(selectedHistoryCode\)\}/);
   assert.match(workbench,/developmentValidationScenarios\(run\.validation\?\.regressions\)\.map/);
   assert.match(workbench,/<ValidationResultScope contextId=\{run\.contextId\}/);
   assert.match(panel,/report\?\.validationDetails/);assert.match(panel,/runId:report\?\.runId,revisionId:report\?\.revisionId,contextId:report\?\.contextId/);

@@ -1,9 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {initialAgentTaskId,loadHistoryAfterTarget,mergeTaskHistory,checkedAgentHistory,checkedAgentTask,checkedAgentRun} from '../../web/src/agent-history-loading.ts';
+import {createHash} from 'node:crypto';
+import {initialAgentTaskId,loadHistoryAfterTarget,mergeTaskHistory,checkedAgentHistory,checkedAgentTask,checkedAgentRun,checkedHistoricalRunSql} from '../../web/src/agent-history-loading.ts';
 const taskId='11111111-1111-4111-8111-111111111111';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
 const sampleTask=()=>({id:taskId,version:2,message:'虚构证券持仓加工',contextId:'holdings-t1',status:'SUCCEEDED',stage:'SUCCEEDED',language:'SPARK_SQL',attempts:[],sql:'SELECT 1',revisionId:'22222222-2222-4222-8222-222222222222',runId:'33333333-3333-4333-8333-333333333333'});
+
+test('historical SQL is displayed only with the run’s exact version, context and bytes',async()=>{
+  const {revisionId,contextId}=sampleTask(),sql="SELECT 'original fictional result'";
+  const revisionHash=createHash('sha256').update(sql).digest('hex');
+  const run={revisionId,contextId,revisionHash};
+  const revision={id:revisionId,contextId,hash:revisionHash,sql};
+  assert.equal(await checkedHistoricalRunSql(revision,run),sql);
+  for(const value of [
+    {...revision,id:taskId},
+    {...revision,contextId:'cash-change'},
+    {...revision,hash:'0'.repeat(64)},
+    {...revision,sql:sql+'\n'},
+    undefined,
+  ]) await assert.rejects(checkedHistoricalRunSql(value,run),/历史 SQL/);
+  await assert.rejects(checkedHistoricalRunSql(revision,{...run,revisionHash:undefined}),/历史 SQL/);
+});
 
 test('an exact task link is restored before a delayed history request starts',async()=>{
   const target=deferred(),history=deferred(),calls=[],visible={};

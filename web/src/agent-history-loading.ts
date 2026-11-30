@@ -25,7 +25,8 @@ export function checkedAgentTask<T extends HistoryTask>(value:unknown,expectedId
   const attempts=value.attempts;
   if(!clarificationReceiptMatches(value)||value.humanClarified===true&&(value.directAutonomousEligible!==false||!identifier(value.clarificationOriginTaskId)))throw invalid();
   if(!attempts.every(attempt=>record(attempt)&&Number.isSafeInteger(attempt.attempt)&&Number(attempt.attempt)>0&&typeof attempt.status==="string"&&
-    ["revisionId","runId","sourceRunId"].every(key=>attempt[key]===undefined||identifier(attempt[key]))&&optionalText(attempt.model)&&
+    ["revisionId","runId","sourceRunId"].every(key=>attempt[key]===undefined||identifier(attempt[key]))&&
+    optionalText(attempt.model)&&optionalText(attempt.explanation)&&
     (attempt.diagnostic===undefined||record(attempt.diagnostic)&&typeof attempt.diagnostic.code==="string"&&typeof attempt.diagnostic.phase==="string"&&
       typeof attempt.diagnostic.elapsedMs==="number"&&Number.isFinite(attempt.diagnostic.elapsedMs)&&attempt.diagnostic.elapsedMs>=0&&
       typeof attempt.diagnostic.requestMayHaveBeenSent==="boolean"&&
@@ -53,6 +54,18 @@ export function checkedAgentRun<T extends {id:string;status:string;revisionId?:s
     validation.regressions!==undefined&&(!Array.isArray(validation.regressions)||!validation.regressions.every(item=>record(item)&&typeof item.contextId==="string"&&optionalText(item.name)&&typeof item.passed==="boolean"))))
     throw Error("运行校验响应不完整；已读任务和代码保留，运行结果未确认。");
   return value as T;
+}
+
+export async function checkedHistoricalRunSql(value:unknown, run:{contextId?:string;revisionId?:string;revisionHash?:string}) {
+  const invalid=()=>Error("历史 SQL 与原运行的代码版本、业务口径或摘要未核对一致。");
+  if(!record(value)||!identifier(run.revisionId)||value.id!==run.revisionId||
+    typeof run.contextId!=="string"||value.contextId!==run.contextId||
+    typeof run.revisionHash!=="string"||!/^[a-f0-9]{64}$/.test(run.revisionHash)||value.hash!==run.revisionHash||
+    typeof value.sql!=="string"||!value.sql.trim()||value.sql.length>20000)throw invalid();
+  const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value.sql));
+  const digest=Array.from(new Uint8Array(bytes),byte=>byte.toString(16).padStart(2,"0")).join("");
+  if(digest!==run.revisionHash)throw invalid();
+  return value.sql;
 }
 
 export function initialAgentTaskId(url: string) {
