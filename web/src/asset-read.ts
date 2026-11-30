@@ -122,7 +122,11 @@ export const assetSummaryValid = (value: unknown): boolean => {
     (!v.annotation || typeof v.annotation === "object" && Number.isSafeInteger((v.annotation as { revision?: unknown }).revision) && Number((v.annotation as { revision: number }).revision) >= 0));
 };
 export const assetDetailValid = (value: unknown, id: string): boolean => {
-  const v = value as { id?: string; lineage?: { focusAssetId?: string; nodes?: unknown[]; columnLineages?:unknown[];sqlColumnLineageParsed?:boolean;edges?: { id?: unknown; from?: unknown; to?: unknown; type?: unknown; fieldMappings?: unknown[] }[] }; metrics?: unknown[]; standards?: unknown[] } | null;
+  const v = value as { id?: string; kind?:string; versionId?:string; streamWindow?:{runId?:unknown;savepointDigest?:unknown;restoredRunId?:unknown}; lineage?: { focusAssetId?: string; nodes?: unknown[]; columnLineages?:unknown[];sqlColumnLineageParsed?:boolean;edges?: { id?: unknown; from?: unknown; to?: unknown; type?: unknown; fieldMappings?: unknown[] }[] }; metrics?: unknown[]; standards?: unknown[] } | null;
+  const stream=v?.streamWindow, isRunId=(key:unknown)=>typeof key==="string"&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(key);
+  if (v?.kind==="STREAM_WINDOW_SNAPSHOT" ? !stream || !isRunId(stream.runId) || stream.runId!==v.versionId ||
+      id!=="stream-window:"+stream.runId || typeof stream.savepointDigest!=="string" || !/^[a-f0-9]{64}$/.test(stream.savepointDigest) ||
+      stream.restoredRunId!==undefined&&!isRunId(stream.restoredRunId) : stream!==undefined) return false;
   return Boolean(assetSummaryValid(value) && v?.id === id && v.lineage?.focusAssetId === id && Array.isArray(v.lineage.nodes) && v.lineage.nodes.every(assetSummaryValid) &&
     Array.isArray(v.lineage.edges) && v.lineage.edges.every(edge => edge && [edge.id, edge.from, edge.to, edge.type].every(text => typeof text === "string") && Array.isArray(edge.fieldMappings)) && Array.isArray(v.metrics) && Array.isArray(v.standards)&&
     (v.lineage.columnLineages===undefined||Array.isArray(v.lineage.columnLineages)&&v.lineage.columnLineages.every(item=>sqlValueLineageValid(item,v.lineage!.nodes!))&&new Set(v.lineage.columnLineages.map(item=>(item as {assetId:string}).assetId)).size===v.lineage.columnLineages.length&&

@@ -16,6 +16,7 @@ const planPath=id=>'/data-services/agent/plans/'+id;
 const read=(f,id)=>f.call(planPath(id),undefined,f.a);
 const advance=(f,p,extra={})=>f.call(planPath(p.id)+'/advance',{expectedVersion:p.version,...extra},f.a);
 const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
+const sameBillingMonthClock=Date.parse('2026-11-15T03:00:00Z');
 
 test('a private planning profile cannot rely on a missing or writable ingress despite an env read-only flag',()=>{
  assert.throws(()=>assertServiceAgentIngress({configured:true},undefined),/PRIVATE_SERVICE_AGENT_READONLY_INGRESS_REQUIRED/);
@@ -63,7 +64,8 @@ test('stale bills and revoked membership stop before model, and contradictory us
 });
 
 test('trusted bill refresh preserves the same window identity and all unknown usage rather than opening new quotas',async t=>{
- const f=await durableServiceFixture(t,{profilePatch:{expiresAt:new Date(Date.now()+3600000).toISOString()}});f.setNext(()=>{throw Error('synthetic unknown');});
+ const initialClock=sameBillingMonthClock;
+ const f=await durableServiceFixture(t,{initialClock,profilePatch:{expiresAt:new Date(initialClock+3600000).toISOString()}});f.setNext(()=>{throw Error('synthetic unknown');});
  const p=(await f.create()).body,unknown=(await advance(f,p)).body,oldFingerprint=privateServiceAgentProfile(f.env).fingerprint;
  f.moveClock(1800001);assert.equal((await advance(f,unknown,{confirmModelRetry:true})).body.code,'SERVICE_AGENT_BILL_STALE');
  f.env.V2_PRIVATE_SERVICE_AGENT_PROFILE=JSON.stringify({...f.profile,bill:{...f.profile.bill,observedAt:new Date(f.now()).toISOString(),spendCny:42}});
@@ -161,9 +163,11 @@ test('a second controller recovers an expired lease in the same SQLite record an
 });
 
 test('model lease cannot outlive its approved execution window and an expiry result cannot reopen work',async t=>{
- const f=await durableServiceFixture(t),started=deferred(),work=deferred(),p=(await f.create()).body;
+ const f=await durableServiceFixture(t,{initialClock:sameBillingMonthClock}),started=deferred(),work=deferred(),p=(await f.create()).body;
  f.moveClock(Date.parse(f.profile.expiresAt)-f.now()-10000);f.setNext(()=>{started.resolve();return work.promise;});
- const pending=advance(f,p);await started.promise;const raw=f.store.get('service_agent_plan',p.id,f.project);
+ const pending=advance(f,p);
+ await Promise.race([started.promise,pending.then(response=>assert.fail('Model did not start: '+response.body.code))]);
+ const raw=f.store.get('service_agent_plan',p.id,f.project);
  assert.equal(raw.durable.leaseExpiresAt,f.profile.expiresAt);f.moveClock(10001);work.resolve(result(f));
  const expired=(await pending).body;assert.equal(expired.stage,'MODEL_OUTCOME_UNKNOWN');assert.equal(expired.usedTokens,8000);
  assert.equal((await advance(f,expired,{confirmModelRetry:true})).body.code,'SERVICE_AGENT_WINDOW_CLOSED');assert.equal(f.counts().calls,1);

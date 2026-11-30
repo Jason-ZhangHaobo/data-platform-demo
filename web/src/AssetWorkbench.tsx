@@ -119,6 +119,7 @@ type AssetDetail = Asset & {
   lineage: Lineage;
   metrics: Metric[];
   standards: Standard[];
+  streamWindow?: {runId:string;savepointDigest:string;restoredRunId?:string};
 };
 type AgentTask = {
   id: string;
@@ -142,9 +143,15 @@ const kindLabels: Record<string, string> = {
   LANDING_TABLE: "落地表",
   STREAM_SOURCE: "实时源",
   STREAM_STATE_TABLE: "实时状态",
+  KAFKA_WINDOW_INPUT: "Kafka 输入",
+  STREAM_WINDOW_SNAPSHOT: "实时窗口快照",
   PUBLISHED_DATASET: "发布数据集",
   DAPI: "DAPI",
   XAPI: "XAPI",
+};
+const lineageTypeLabels: Record<string,string> = {
+  FLINK_WINDOW: "Flink 窗口聚合",
+  FLINK_SAVEPOINT_RESTORE: "保存点续接",
 };
 const statusLabels: Record<string, string> = {
   READY: "已就绪",
@@ -152,6 +159,7 @@ const statusLabels: Record<string, string> = {
   CAUGHT_UP: "已追平",
   PUBLISHED: "已发布",
   PUBLISHED_LOCAL: "本机发布",
+  VERIFIED: "已核验",
   VERIFIED_FIXTURE: "已验证样例",
   UNCONFIRMED: "待核对",
   FAILED: "失败",
@@ -470,6 +478,11 @@ export function AssetWorkbench({
             {tab === "overview" && <div className="asset-overview-v2">
               <div className="asset-proof-v2"><div><span>真实行数</span><strong>{detail.rowCount ?? "—"}</strong></div><div><span>业务域</span><strong>{detail.domain}</strong></div><div><span>责任人</span><strong>{detail.owner ?? "待补充"}</strong></div><div><span>说明版本</span><strong>V{detail.annotation?.revision ?? 0}</strong></div></div>
               <article className="asset-description-v2"><Layers3 size={18} /><div><strong>{detail.description}</strong><p>{detail.tags.join(" · ")}</p></div></article>
+              {detail.streamWindow&&<article className="asset-description-v2"><ShieldCheck size={16}/><div>
+                <strong>本次窗口运行 <code title={detail.streamWindow.runId}>{detail.streamWindow.runId.slice(0,8)}</code></strong>
+                <p>保存点 <code title={detail.streamWindow.savepointDigest}>{detail.streamWindow.savepointDigest.slice(0,12)}</code>
+                  {detail.streamWindow.restoredRunId&&<> · 续接自 <code>{detail.streamWindow.restoredRunId.slice(0,8)}</code></>}</p>
+              </div></article>}
               {detailReady&&detail.id.startsWith("dataset:sync-holdings:")&&<FrozenAssetQualityPanel
                 key={detail.id+":"+detail.evidenceHash} api={api} source={{assetId:detail.id,evidenceHash:detail.evidenceHash,rowCount:detail.rowCount}} canWrite={canWrite}/>}
               <details className="asset-annotation-v2"><summary><Tag size={14} />编辑业务说明{draftDirty?" · 有本页草稿":""}</summary>{draftDirty&&<p role="status">本页说明草稿基于已读V{annotation?.revision}；切换资产和重读不会覆盖，尚未保存。</p>}{draftConflict&&annotation&&<div className="asset-draft-conflict" role="alert"><strong>新读取版本与草稿基线不同，先核对再保存。</strong><table><thead><tr><th>字段</th><th>草稿基线</th><th>本次读取</th><th>本页编辑</th></tr></thead><tbody>{(Object.keys(annotation.values) as (keyof AnnotationValues)[]).map(field=><tr key={field}><th>{{businessName:"业务名称",description:"说明",domain:"业务域",owner:"负责人",tagText:"标签"}[field]}</th><td>{annotation.base[field]}</td><td>{annotationValues(detail)[field]}</td><td>{annotation.values[field]}</td></tr>)}</tbody></table><button className="button" disabled={!originalCanWrite||!detailReady||!!busy} onClick={()=>{const next=rebaseAnnotation(annotation,detail);drafts.current.set(detail.id,next);setAnnotation(next);}}>审阅后沿用当前已读版本</button></div>}<div><label>业务名称<input readOnly={!originalCanWrite||busy==="annotation"} value={businessName} onChange={event=>editAnnotation("businessName",event.target.value)} /></label><label>业务域<input readOnly={!originalCanWrite||busy==="annotation"} value={domain} onChange={event=>editAnnotation("domain",event.target.value)} /></label><label>负责人<input readOnly={!originalCanWrite||busy==="annotation"} value={owner} onChange={event=>editAnnotation("owner",event.target.value)} /></label><label>标签<input readOnly={!originalCanWrite||busy==="annotation"} value={tagText} onChange={event=>editAnnotation("tagText",event.target.value)} /></label><label className="wide">说明<textarea readOnly={!originalCanWrite||busy==="annotation"} rows={2} value={description} onChange={event=>editAnnotation("description",event.target.value)} /></label><button className="button" onClick={saveAnnotation} disabled={!canWrite || !draftDirty || draftConflict || !!busy || Boolean(annotationPending) || initialAnnotation.state==='INVALID'}><Save size={14} />保存新版本</button></div></details>
@@ -482,7 +495,7 @@ export function AssetWorkbench({
                 if(!id){setError("当前血缘中未找到该原字段来源。");return;}
                 setError("");selectAsset(id);setTab('fields');
               }}/>}
-              <div className="lineage-edges-v2">{detail.lineage.edges.map((edge) => <article key={edge.id}><div><span>{kindLabels[nodeById.get(edge.from)?.kind ?? ""] ?? nodeById.get(edge.from)?.kind}</span><strong>{nodeById.get(edge.from)?.businessName ?? edge.from}</strong><code>{edge.from}</code></div><div className="lineage-arrow-v2"><span>{edge.type}</span><ArrowRight size={21} /><small>{edge.fieldMappings.length}字段映射</small></div><div><span>{kindLabels[nodeById.get(edge.to)?.kind ?? ""] ?? nodeById.get(edge.to)?.kind}</span><strong>{nodeById.get(edge.to)?.businessName ?? edge.to}</strong><code>{edge.to}</code></div></article>)}</div>
+              <div className="lineage-edges-v2">{detail.lineage.edges.map((edge) => <article key={edge.id}><div><span>{kindLabels[nodeById.get(edge.from)?.kind ?? ""] ?? nodeById.get(edge.from)?.kind}</span><strong>{nodeById.get(edge.from)?.businessName ?? edge.from}</strong><code>{edge.from}</code></div><div className="lineage-arrow-v2"><span title={edge.type}>{lineageTypeLabels[edge.type] ?? edge.type}</span><ArrowRight size={21} /><small>{edge.fieldMappings.length}字段映射</small></div><div><span>{kindLabels[nodeById.get(edge.to)?.kind ?? ""] ?? nodeById.get(edge.to)?.kind}</span><strong>{nodeById.get(edge.to)?.businessName ?? edge.to}</strong><code>{edge.to}</code></div></article>)}</div>
             </div>}
             {tab === "governance" && <div className="asset-governance-v2">
               {!detail.executableMetrics && !landingEvidenceProblem && <div className="lineage-boundary-v2"><AlertTriangle size={16} /><div><strong>该资产首版只读</strong><p>指标与标准执行目前只对有实际本机行数据的落地表和实时状态表开放。</p></div></div>}

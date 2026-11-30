@@ -4,7 +4,8 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
 export class MetadataStore {
-  constructor(path, { readOnly = false } = {}) {
+  constructor(path, { readOnly = false, now = Date.now } = {}) {
+    this.now = now;
     if (!readOnly) mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path, { readOnly });
     if (readOnly) return;
@@ -31,7 +32,7 @@ export class MetadataStore {
       ...data,
       id: randomUUID(),
       projectId: project,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(this.now()).toISOString(),
       version: 1,
     };
     this.db
@@ -50,7 +51,7 @@ export class MetadataStore {
       id,
       projectId: project,
       version: old.version + 1,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(this.now()).toISOString(),
     };
     const change = this.db
       .prepare(

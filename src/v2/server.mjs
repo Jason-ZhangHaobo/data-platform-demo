@@ -1433,6 +1433,7 @@ export function createV2Server(options = {}) {
     });
   const assets = new AssetCatalogManager({
     allowLocalPublishedEvidence:local,
+    liveWindowRoot: local && !options.ingress ? join(root, ".runtime", "realtime-kafka-flink") : undefined,
     store,
     landingStore,
     stateStore: streamStateStore,
