@@ -58,6 +58,14 @@ const staleSyncErrors = {
   SOURCE_REVISION_STALE: "数据源版本已变化，请新建同步任务版本",
   METADATA_STALE: "元数据版本已变化，请重新配置同步任务",
 };
+const syncRecoveryModes = new Set(["FULL", "INCREMENTAL_UPSERT"]);
+const changedMysqlMappingFields = (mapping, previous, current) => {
+  const proposed = new Map(current.columns.map(column => [column.name, column]));
+  return previous.columns.filter(column => Object.hasOwn(mapping, column.name) &&
+    (proposed.get(column.name)?.type !== column.type || proposed.get(column.name)?.nullable !== column.nullable))
+    .map(column => column.name);
+};
+const recoveryTargetChanged = () => fail(409, "目标表已由其他批次推进，请核对原落地记录", "SYNC_RECOVERY_TARGET_CHANGED");
 const text = (value, name, min = 1, max = 100) => {
   if (
     typeof value !== "string" ||
@@ -231,7 +239,7 @@ export class LandingStore {
     this.mutationListener = listener;
   }
 
-  sync({ targetTable, mode, rows, mapping, keyFields, sourceHash, syncedAt, runId, snapshotBinding,changeConfig,changeGuard,standardExecution,mysqlMirror }) {
+  sync({ targetTable, mode, rows, mapping, keyFields, sourceHash, syncedAt, runId, snapshotBinding,changeConfig,changeGuard,standardExecution,mysqlMirror,expectedTarget }) {
     const target = identifier(targetTable, "目标表"),
       normalizedMapping = normalizeMapping(mapping),
       keys = normalizeKeys(keyFields, normalizedMapping),
@@ -272,6 +280,11 @@ export class LandingStore {
       finalRows, targetHash, snapshotReceipt;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (expectedTarget) {
+        const current = this.#targetState(target);
+        if ((current.runId ?? null) !== expectedTarget.runId || current.targetHash !== expectedTarget.targetHash)
+          throw recoveryTargetChanged();
+      }
       if (!mirror && this.hasMysqlMirrorReceipt(target))
         throw fail(409, '镜像专用目标不能被其他同步任务覆盖', 'MYSQL_MIRROR_TARGET_MANAGED');
       const previousMirrorRows = mirror
@@ -426,12 +439,16 @@ export class LandingStore {
   inspectTarget(targetTable, { includeRows = false, includeRecordedRun = false } = {}) {
     this.db.exec("BEGIN");
     try {
-      const rows = this.readTable(targetTable), targetHash = landingHash(rows);
-      const commit = this.db.prepare("SELECT run_id,target_hash FROM landing_commits WHERE target_table=?").get(targetTable);
-      return { rowCount: rows.length, targetHash, runId: commit?.target_hash === targetHash ? commit.run_id : undefined,
-        ...(includeRecordedRun && commit ? {recordedRunId:commit.run_id} : {}),
-        ...(includeRows ? { rows } : {}) };
+      const { rows, recordedRunId, ...state } = this.#targetState(targetTable);
+      return { ...state, ...(includeRecordedRun && recordedRunId ? { recordedRunId } : {}), ...(includeRows ? { rows } : {}) };
     } finally { this.db.exec("ROLLBACK"); }
+  }
+
+  #targetState(targetTable) {
+    const rows = this.readTable(targetTable), targetHash = landingHash(rows);
+    const commit = this.db.prepare("SELECT run_id,target_hash FROM landing_commits WHERE target_table=?").get(targetTable);
+    return { rows, rowCount: rows.length, targetHash, runId: commit?.target_hash === targetHash ? commit.run_id : undefined,
+      recordedRunId: commit?.run_id };
   }
 
   readTable(targetTable) {
@@ -929,16 +946,23 @@ export class IngestionManager {
   syncRecoveryPreview(taskId) {
     const task = this.#task(taskId);
     const run = this.store.get("offline_sync_run", task.lastRunId ?? "", this.project);
-    const recoverable = run?.errorCode ? Object.hasOwn(staleSyncErrors, run.errorCode) : Object.values(staleSyncErrors).includes(run?.error);
-    if (task.sourceType !== "LOCAL_CSV" || task.status !== "FAILED" || run?.status !== "FAILED" ||
+    const mysql = task.sourceType === "SERVER_MYSQL";
+    const recoverable = run?.errorCode
+      ? Object.hasOwn(staleSyncErrors, run.errorCode) || (mysql && run.errorCode === "SOURCE_CHANGED")
+      : Object.values(staleSyncErrors).includes(run?.error);
+    if (!syncRecoveryModes.has(task.mode) || (task.sourceType !== "LOCAL_CSV" && !mysql) ||
+        task.status !== "FAILED" || run?.status !== "FAILED" ||
         run.taskId !== task.id || run.configHash !== task.configHash || run.sourceRevisionId !== task.sourceRevisionId ||
         run.metadataVersionId !== task.metadataVersionId || !recoverable)
       throw fail(409, "当前任务没有因源或元数据版本变化而失败的原运行", "SYNC_RECOVERY_NOT_APPLICABLE");
 
     const source = this.#source(task.sourceId);
+    if (mysql && (source.sourceType !== "SERVER_MYSQL" || source.currentRevisionId !== task.sourceRevisionId))
+      throw fail(409, "MySQL 恢复须使用原库表配置采集的新元数据", "SYNC_RECOVERY_MYSQL_SOURCE_CHANGED");
+    const classification = mysql ? "SERVER_MYSQL_SCHEMA_SCAN" : "ACTUAL_FILE_SCAN";
     const metadata = (id, revisionId) => {
       const item = this.store.get("source_metadata", id ?? "", this.project);
-      if (item?.sourceId !== source.id || item.revisionId !== revisionId || item.classification !== "ACTUAL_FILE_SCAN" ||
+      if (item?.sourceId !== source.id || item.revisionId !== revisionId || item.classification !== classification ||
           item.status !== "COLLECTED" || !Array.isArray(item.columns) ||
           item.schemaHash !== ingestionSchemaHash(item.columns)) return undefined;
       return { sourceRevisionId: revisionId, metadataVersionId: item.id, schemaHash: item.schemaHash,
@@ -952,7 +976,9 @@ export class IngestionManager {
       .filter(([name]) => current.columns.some(column => column.name === name)));
     const evidence = { protocol: "shuduo-sync-recovery/v1", previousTaskId: task.id, failedRunId: run.id,
       previousConfigHash: task.configHash, targetTable: task.targetTable, mode: task.mode, keyFields: task.keyFields,
-      watermarkField: task.watermarkField, previous, current, previousMapping: task.mapping, suggestedMapping };
+      watermarkField: task.watermarkField, previous, current, previousMapping: task.mapping, suggestedMapping,
+      ...(mysql ? { mysqlRecovery: { changedMappedFields: changedMysqlMappingFields(task.mapping, previous, current),
+        targetBasis: this.#mysqlRecoveryTarget(task) } } : {}) };
     return { ...evidence, basisDigest: stableHash(evidence) };
   }
 
@@ -967,6 +993,8 @@ export class IngestionManager {
       if (preview.basisDigest !== input.basisDigest)
         throw fail(409, "源版本或原运行已有变化，请重新核对恢复映射", "SYNC_RECOVERY_CHANGED");
       const task = this.#task(taskId);
+      if (preview.mysqlRecovery && (preview.mysqlRecovery.changedMappedFields.length || stableHash(mapping) !== stableHash(task.mapping)))
+        throw fail(409, "MySQL 恢复须保留原映射字段、类型与可空性", "SYNC_RECOVERY_MYSQL_MAPPING_CHANGED");
       const config = this.#normalizeTask({ ...task, name: "恢复 · " + task.name.slice(0,75), mapping,
         sourceRevisionId:preview.current.sourceRevisionId,metadataVersionId:preview.current.metadataVersionId });
       if (task.mode === "INCREMENTAL_UPSERT") {
@@ -977,8 +1005,23 @@ export class IngestionManager {
       }
       return this.store.create("offline_sync_task", this.project, { ...config, recovery: {
         previousTaskId: task.id, failedRunId: preview.failedRunId, basisDigest: preview.basisDigest,
+        ...(preview.mysqlRecovery ? { mysqlTargetBasis: preview.mysqlRecovery.targetBasis } : {}),
       } });
     });
+  }
+
+  #mysqlRecoveryTarget(task, initial) {
+    const inspected = this.landingStore.inspectTarget(task.targetTable, { includeRecordedRun: true });
+    const current = { runId: inspected.runId ?? null, targetHash: inspected.targetHash };
+    if (inspected.recordedRunId !== inspected.runId || (!inspected.runId && inspected.rowCount))
+      throw recoveryTargetChanged();
+    if (initial && current.runId === initial.runId && current.targetHash === initial.targetHash) return current;
+    if (current.runId) {
+      const proof = this.landingStore.readStandardRunReceipt(current.runId, this.project);
+      if (proof?.targetTable === task.targetTable && proof.targetHash === current.targetHash &&
+          proof.binding.taskId === task.id && proof.binding.configHash === task.configHash) return current;
+    } else if (!initial) return current;
+    throw recoveryTargetChanged();
   }
 
   validateAgentPlan(value) {
@@ -1231,6 +1274,9 @@ export class IngestionManager {
     const originalTarget = mirror
       ? this.landingStore.inspectTarget(task.targetTable, {includeRecordedRun:true})
       : undefined;
+    const expectedTarget = task.recovery?.mysqlTargetBasis
+      ? this.#mysqlRecoveryTarget(task, task.recovery.mysqlTargetBasis)
+      : undefined;
     const pending = interrupted ? this.store.update('offline_sync_run', interrupted.id, this.project,
       {status:'RUNNING',error:undefined,errorCode:undefined}, {expectedVersion:interrupted.version}) :
       this.store.create("offline_sync_run", this.project, {
@@ -1262,10 +1308,12 @@ export class IngestionManager {
       if (ingestionSchemaHash(metadata.columns) !== metadata.schemaHash ||
           ingestionSchemaHash(mirror ? currentColumns : mysqlColumnsForComparison(currentColumns, metadata.columns)) !== metadata.schemaHash)
         throw fail(409, "MySQL表结构在元数据采集后发生变化", "SOURCE_CHANGED");
-      if (mirror) {
+      if (mirror || expectedTarget) {
         const current = this.#source(task.sourceId);
         if (current.currentRevisionId !== revision.id || current.currentMetadataId !== metadata.id)
-          throw fail(409, '读取期间原 MySQL 配置已有变化，目标保留原状', 'MYSQL_MIRROR_SOURCE_CHANGED');
+          throw fail(409, '读取期间原 MySQL 配置已有变化，目标保留原状', mirror ? 'MYSQL_MIRROR_SOURCE_CHANGED' : 'METADATA_STALE');
+      }
+      if (mirror) {
         if (snapshot.mirrorEvidence?.complete !== true || snapshot.rowCount !== snapshot.rows.length)
           throw fail(409, '尚未取得 MySQL 完整快照，目标保留原状', 'MYSQL_MIRROR_SNAPSHOT_REQUIRED');
       }
@@ -1287,6 +1335,7 @@ export class IngestionManager {
         watermark=ingestionWatermark(rows,task.watermarkField?Object.entries(task.mapping).find(([,target])=>target===task.watermarkField)?.[0]:undefined,metadata.columns);
       landingAttempted = true;
       this.landingStore.sync({
+          expectedTarget,
           ...(mirror ? { mysqlMirror: {
             expectedRunId: originalTarget.recordedRunId ?? null,
             sourceIdentity: snapshot.mirrorEvidence.sourceIdentity,

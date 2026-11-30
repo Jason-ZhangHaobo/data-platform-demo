@@ -6,6 +6,7 @@ type RecoveryPreview = {
   protocol:"shuduo-sync-recovery/v1"; previousTaskId:string; failedRunId:string; basisDigest:string;
   previous:Schema; current:Schema; targetTable:string; mode:string; keyFields:string[]; watermarkField?:string;
   previousMapping:Mapping; suggestedMapping:Mapping;
+  mysqlRecovery?:{changedMappedFields:string[];targetBasis:{runId:string|null;targetHash:string}};
 };
 type Api = <T>(path:string, body?:unknown) => Promise<T>;
 
@@ -33,7 +34,9 @@ export function SyncRecoveryPanel({api,taskId,failedRunId,canWrite,disabled,onSa
   const destinations = Object.values(mapping);
   const missingKeys = preview ? [...preview.keyFields, ...(preview.watermarkField?[preview.watermarkField]:[])]
     .filter(field=>!destinations.includes(field)) : [];
-  const invalid = missingKeys.length ? "还需映射主键或水位 "+missingKeys.join("、") :
+  const changed=preview?.mysqlRecovery?.changedMappedFields??[];
+  const invalid = changed.length ? "原映射字段已变化："+changed.join("、")+"。请重新设计同步任务。" :
+    missingKeys.length ? "还需映射主键或水位 "+missingKeys.join("、") :
     new Set(destinations).size!==destinations.length ? "每个目标字段只能出现一次。" : "";
   const save = async () => {
     if (!preview || invalid || !canWrite || disabled || working) return;
@@ -58,14 +61,15 @@ export function SyncRecoveryPanel({api,taskId,failedRunId,canWrite,disabled,onSa
     {preview && <>
       <p>元数据 {preview.previous.metadataVersionId.slice(0,8)} → {preview.current.metadataVersionId.slice(0,8)} · 目标 <code>{preview.targetTable}</code></p>
       <p>{preview.mode==="FULL"?"全量执行会替换目标表数据。":"增量恢复须保留原目标字段和类型。"} 主键 {preview.keyFields.join("、")}{preview.watermarkField&&" · 水位 "+preview.watermarkField}</p>
-      {removed.length>0&&<p>当前源已移除 {removed.map(column=>column.name).join("、")}。请为需要保留的目标字段另选当前源字段。</p>}
+      {preview.mysqlRecovery&&<p>MySQL 恢复沿用原映射。执行前会再次检查目标批次及字段结构。</p>}
+      {removed.length>0&&<p>当前源已移除 {removed.map(column=>column.name).join("、")}。{!preview.mysqlRecovery&&"请为需要保留的目标字段另选当前源字段。"}</p>}
       <div className="sync-recovery-columns">
         {preview.current.columns.map(column=>{
           const old = preview.previous.columns.find(item=>item.name===column.name);
           return <label key={column.name}>
             <span><code>{column.name}</code><small>{old ? (old.type===column.type?column.type:`${old.type} → ${column.type}`):`新增 · ${column.type}`}</small></span>
             <input aria-label={column.name+" 的目标字段"} value={Object.hasOwn(mappings,column.name)?mappings[column.name]:""}
-              disabled={!canWrite||disabled||Boolean(working)} placeholder="留空跳过"
+              disabled={!canWrite||disabled||Boolean(working)||Boolean(preview.mysqlRecovery)} placeholder="留空跳过"
               onChange={event=>setMappings({...mappings,[column.name]:event.target.value})}/>
           </label>;
         })}

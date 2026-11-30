@@ -33,6 +33,23 @@ const incremental =
   "POS-002,CLIENT-001,SEC-DEMO-002,债券,公共事业,550.00,2026-09-10\n" +
   "POS-005,CLIENT-002,SEC-DEMO-004,基金,多元金融,300.00,2026-09-10\n";
 
+test("a recovered sync cannot replace a target batch that advances during the source read", t => {
+  const store = new LandingStore(":memory:");
+  t.after(() => store.close());
+  const write = (runId, marketValue, expectedTarget) => store.sync({
+    targetTable: "fixture_target", runId, mode: "FULL",
+    rows: [{ position_id: "POS-001", market_value: marketValue }],
+    mapping: { position_id: "position_id", market_value: "market_value" },
+    keyFields: ["position_id"], sourceHash: "fictional", syncedAt: "2026-09-10T00:00:00Z", expectedTarget,
+  });
+  write("previous-run", "1100.00");
+  const original = store.inspectTarget("fixture_target");
+  write("competing-run", "2200.00");
+  assert.throws(() => write("stale-recovery", "3300.00", original), { code: "SYNC_RECOVERY_TARGET_CHANGED" });
+  assert.equal(store.inspectTarget("fixture_target").runId, "competing-run");
+  assert.equal(store.readTable("fixture_target")[0].market_value, "2200.00");
+});
+
 function setup({ serverMysqlAdapter } = {}) {
   const root = mkdtempSync(join(tmpdir(), "shuduo-ingestion-")),
     fixtureRoot = join(root, "fixtures"),

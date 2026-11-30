@@ -367,6 +367,8 @@ FC 公网入口启用时，`GET /contexts` 通过入口、来源和项目检查�
 | POST /sources/:id/revisions | fileName + 幂等键 | 创建不可变源版本；旧测试/元数据不自动复用 |
 | GET/POST /sync/tasks | 列表或映射/主键/水位/模式 | 创建绑定源及元数据版本的离线同步任务 |
 | GET /sync/tasks/:id | 任务详情 | 配置摘要、状态、水位和全部成功/失败运行 |
+| GET /sync/tasks/:id/recovery | 本机工程师，原失败的普通全量或按键增量任务 | 原批次、前后采集字段、建议映射与 `basisDigest`。MySQL 同时返回受影响的映射字段及原目标指针 |
+| POST /sync/tasks/:id/recovery | `{confirm:true,basisDigest,mapping}` | 保存新草稿并保留原失败关系；MySQL 须沿用原映射并在实际落地时再次核对目标 |
 | POST /sync/tasks/:id/run | 空对象 + 幂等键 | 执行FULL或INCREMENTAL_UPSERT，返回实际读写与目标摘要 |
 | GET /sync/targets/:table/rows | 目标表 | 读取本机落地区实际行；仅用于当前合成验收 |
 | GET/POST /sync/agent/plans | 列表或自然语言需求 | 后台真实模型同步方案，范围为OFFLINE_SYNC_DESIGN |
