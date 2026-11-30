@@ -6,6 +6,12 @@ export function securitiesReportTemplate(fields = []) {
     if (available.has(widget.field) && (!widget.dimension || available.has(widget.dimension)))
       widgets.push(widget);
   };
+  if (["window_start_utc", "event_count", "total_volume"].every(field=>available.has(field))) {
+    add({id:"window_volume",type:"KPI",title:"已提交窗口成交量",aggregation:"SUM",field:"total_volume"});
+    add({id:"window_events",type:"KPI",title:"已提交窗口事件数",aggregation:"SUM",field:"event_count"});
+    add({id:"window_security_volume",type:"BAR",title:"各证券窗口成交量",aggregation:"SUM",field:"total_volume",dimension:"security_code"});
+    return {widgets,notes:["只汇总该次归档的已提交窗口。成交量沿用来源字段单位。"]};
+  }
   add({ id: "total_assets", type: "KPI", title: "客户总资产合计（元）", aggregation: "SUM", field: "total_assets" });
   const value = available.has("holding_market_value") ? "holding_market_value" : "market_value";
   add({ id: "holding_value", type: "KPI", title: "持仓市值合计（元）", aggregation: "SUM", field: value });

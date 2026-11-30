@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { assertSyncReportWidgets, isSyncReportEvidence } from "./sync-sql-report.mjs";
+import { windowCitation } from "./assets.mjs";
 
 const fail = (status, message, code) =>
   Object.assign(new Error(message), { status, code });
@@ -124,6 +125,11 @@ export const hasPublishedBinding = item => Boolean(item && (
   publishedAssetId(item.assetId) || item.publishedSource !== undefined || item.sourceActorId !== undefined || item.sourceEvidence !== undefined || item.outputContractId !== undefined
 ));
 const publishedEvidenceDenied = () => fail(403, "受邀报表不能读取本机发布快照，请使用已授权的数据接口", "REPORT_PUBLISHED_EVIDENCE_LOCAL_ONLY");
+const streamWindowAssetId = id => typeof id === "string" && id.trim().startsWith("stream-window:");
+const windowSourceChanged = () => fail(409, "原实时窗口归档缺失或与冻结来源不一致，历史报表仍可查看。", "REPORT_WINDOW_SOURCE_CHANGED");
+const matchesWindowSnapshot = (citation, snapshot, dataset) => Boolean(citation && snapshot &&
+  snapshot.datasetId === dataset.id && snapshot.assetId === dataset.assetId && citation.assetId === snapshot.assetId &&
+  citation.runId === snapshot.assetVersionId && citation.evidenceHash === snapshot.assetEvidenceHash && citation.rowCount === snapshot.rowCount);
 
 export class ReportManager {
   constructor({ store, reportStore, assets, project, resolvePublishedSource, allowLocalPublishedEvidence = true, now = () => Date.now() }) {
@@ -143,7 +149,7 @@ export class ReportManager {
   #canReadDataset(dataset) {
     if (!dataset) return false;
     if (this.allowLocalPublishedEvidence) return true;
-    if (hasPublishedBinding(dataset)) return false;
+    if (hasPublishedBinding(dataset) || streamWindowAssetId(dataset.assetId)) return false;
     const snapshots = this.#snapshots(dataset.id);
     if (dataset.currentSnapshotId !== undefined && !snapshots.some(item => item.id === dataset.currentSnapshotId)) return false;
     return snapshots.every(item => {
@@ -196,6 +202,8 @@ export class ReportManager {
   }
 
   createDataset(input, { publishedSource, actorId } = {}) {
+    if (!this.allowLocalPublishedEvidence && streamWindowAssetId(input.assetId))
+      throw fail(403, "实时窗口报表仅在本机开发模式开放", "REPORT_WINDOW_LOCAL_ONLY");
     if (!this.allowLocalPublishedEvidence && (publishedSource !== undefined || publishedAssetId(input.assetId)))
       throw publishedEvidenceDenied();
     const resolved=publishedSource?this.resolvePublishedSource(publishedSource,actorId):undefined;
@@ -211,6 +219,7 @@ export class ReportManager {
     if(asset.outputContractId&&JSON.stringify(fields)!==JSON.stringify(asset.fields.map(f=>f.name)))throw fail(422,"分布数据集须保留完整复合键和已登记字段","DISTRIBUTION_REPORT_FIELDS");
     if (isSyncReportEvidence(resolved?.sourceEvidence) && fields.length !== asset.fields.length)
       throw fail(422, "冻结持仓数据集须保留原快照的五个核验字段", "SYNC_REPORT_FIELDS");
+    const citation = windowCitation(asset);
     return this.store.create("report_dataset", this.project, {
       name: text(input.name, "数据集名称", 2, 80),
       code,
@@ -220,16 +229,32 @@ export class ReportManager {
       actualSnapshot: false,
       ...(asset.outputContractId?{outputContractId:asset.outputContractId,contextId:resolved.context.id,sourceEvidence:resolved.sourceEvidence}:{}),
       ...(isSyncReportEvidence(resolved?.sourceEvidence)?{contextId:resolved.context.id,sourceEvidence:resolved.sourceEvidence}:{}),
+      ...(citation ? {windowCitation:citation} : {}),
       ...(publishedSource ? { publishedSource, sourceActorId: actorId } : {}),
     });
   }
 
   refreshDataset(id, { fixedSnapshotId } = {}) {
-    const dataset = this.#dataset(id),
-      { asset, rows, sourceEvidence } = dataset.publishedSource ? this.resolvePublishedSource(dataset.publishedSource, dataset.sourceActorId) : this.assets.reportRows(dataset.assetId),
+    const dataset = this.#dataset(id);
+    let source;
+    try {
+      source = dataset.publishedSource ? this.resolvePublishedSource(dataset.publishedSource,dataset.sourceActorId) : this.assets.reportRows(dataset.assetId);
+    } catch (error) {
+      if (streamWindowAssetId(dataset.assetId) && ["ASSET_NOT_FOUND","STREAM_WINDOW_EVIDENCE_CHANGED"].includes(error.code))
+        throw windowSourceChanged();
+      throw error;
+    }
+    const {asset, rows, sourceEvidence} = source,
       projected = rows.map((row) =>
         Object.fromEntries(dataset.fields.map((field) => [field, row[field]])),
       );
+    const citation = windowCitation(asset);
+    if (citation) {
+      const previous = dataset.currentSnapshotId && this.store.get("report_snapshot",dataset.currentSnapshotId,this.project);
+      if ((dataset.windowCitation !== undefined && stableHash(dataset.windowCitation) !== stableHash(citation)) ||
+          (dataset.currentSnapshotId && !matchesWindowSnapshot(citation,previous,dataset)) || rows.length !== citation.rowCount)
+        throw windowSourceChanged();
+    }
     if (isSyncReportEvidence(dataset.sourceEvidence) && (!isSyncReportEvidence(sourceEvidence) ||
         stableHash(sourceEvidence)!==stableHash(dataset.sourceEvidence) || stableHash(projected)!==asset.evidenceHash))
       throw fail(409, "冻结持仓数据集与原发布快照不一致", "SYNC_REPORT_SOURCE_CHANGED");
@@ -252,24 +277,28 @@ export class ReportManager {
         actualMaterialization: true,
         ...(asset.outputContractId?{outputContractId:asset.outputContractId,contextId:dataset.contextId,sourceEvidence:dataset.sourceEvidence}:{}),
         ...(isSyncReportEvidence(sourceEvidence)?{contextId:dataset.contextId,sourceEvidence}:{}),
+        ...(citation ? {windowCitation:citation} : {}),
       });
     this.store.update("report_dataset", dataset.id, this.project, {
       currentSnapshotId: snapshot.id,
       status: "READY",
       actualSnapshot: true,
+      ...(citation ? {windowCitation:citation} : {}),
     });
     return this.datasetDetail(dataset.id);
   }
 
   listReports() {
+    const windowChecks = new Map();
     return this.store
       .list("report", this.project)
       .filter(report => this.#canReadReport(report))
-      .map((report) => this.reportDetail(report.id));
+      .map((report) => this.reportDetail(report.id,windowChecks));
   }
 
-  reportDetail(id) {
+  reportDetail(id, windowChecks = new Map()) {
     const report = this.#report(id),
+      dataset = typeof report.datasetId === "string" ? this.store.get("report_dataset",report.datasetId,this.project) : undefined,
       versions = this.store
         .list("report_version", this.project)
         .filter((version) => version.reportId === report.id)
@@ -277,7 +306,12 @@ export class ReportManager {
       runs = this.store
         .list("report_run", this.project)
         .filter((run) => run.reportId === report.id)
-        .map(publicReportRun);
+        .map((run) => {
+          const visible = publicReportRun(run);
+          if (!streamWindowAssetId(dataset?.assetId)) return visible;
+          const version = versions.find(item=>item.id===run.reportVersionId);
+          return {...visible,windowSource:this.#readReportWindowSource(run,version,dataset,windowChecks)};
+        });
     return {
       ...report,
       currentVersion: versions.find(
@@ -286,6 +320,18 @@ export class ReportManager {
       versions,
       runs,
     };
+  }
+
+  #readReportWindowSource(run,version,dataset,windowChecks) {
+    const snapshot = this.store.get("report_snapshot",run.datasetSnapshotId,this.project), citation = snapshot?.windowCitation;
+    if (!snapshot || snapshot.datasetId !== dataset.id || snapshot.assetId !== dataset.assetId || run.datasetId !== dataset.id ||
+        run.datasetContentHash !== snapshot.contentHash || version?.datasetSnapshotId !== snapshot.id || version.datasetId !== dataset.id)
+      return {status:"UNCONFIRMED"};
+    if (!citation) return {status:"HISTORICAL_UNBOUND"};
+    if (!matchesWindowSnapshot(citation,snapshot,dataset) || stableHash(citation) !== stableHash(dataset.windowCitation ?? null))
+      return {status:"UNCONFIRMED"};
+    if (!windowChecks.has(citation.assetId)) windowChecks.set(citation.assetId,this.assets.readWindowCitation(citation.assetId));
+    return {status:stableHash(windowChecks.get(citation.assetId) ?? null) === stableHash(citation) ? "VERIFIED" : "UNCONFIRMED",citation};
   }
 
   createReport(input) {
@@ -380,10 +426,16 @@ export class ReportManager {
         throw fail(409, "基金报表快照与原发布来源不一致", "FUND_REPORT_SOURCE_CHANGED");
     }
     const snapshot = this.reportStore.read(snapshotMeta.dataSnapshotId),
-      started = this.now(),
-      distribution=version.outputContractId?executeDistributionReport({version,snapshot,metadata:snapshotMeta,hash:stableHash}):undefined,
+      dataset = this.#dataset(version.datasetId), started = this.now();
+    if (streamWindowAssetId(dataset.assetId) && (report.datasetId !== dataset.id || version.reportId !== report.id ||
+        snapshotMeta.datasetId !== dataset.id || snapshotMeta.assetId !== dataset.assetId ||
+        snapshot.assetId !== snapshotMeta.assetId || snapshot.contentHash !== snapshotMeta.contentHash ||
+        stableHash(snapshot.rows) !== snapshotMeta.contentHash || snapshot.rows.length !== snapshotMeta.rowCount ||
+        (snapshotMeta.windowCitation && (!matchesWindowSnapshot(snapshotMeta.windowCitation,snapshotMeta,dataset) ||
+          stableHash(snapshotMeta.windowCitation) !== stableHash(dataset.windowCitation ?? null)))))
+      throw fail(409, "原报表的固定快照不一致，未重新计算。", "REPORT_WINDOW_SNAPSHOT_CHANGED");
+    const distribution=version.outputContractId?executeDistributionReport({version,snapshot,metadata:snapshotMeta,hash:stableHash}):undefined,
       widgets = distribution?.widgets??version.widgets.map((widget) =>executeWidget(widget, snapshot.rows));
-    const dataset = this.#dataset(version.datasetId);
     const syncEvidence = dataset.sourceEvidence;
     if (isSyncReportEvidence(syncEvidence)) {
       const resolved = this.resolvePublishedSource(dataset.publishedSource, dataset.sourceActorId);

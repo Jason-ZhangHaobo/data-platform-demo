@@ -1,4 +1,5 @@
 import type {ReportSourceEvidence} from "./published-report-read";
+import {streamCitationValid, type StreamAssetCitation} from "./asset-read";
 import {distributionReportTemplate} from '../../src/v2/distribution-report-contract.mjs';
 const ReportProvenancePanel=lazy(async()=>({default:(await import('./ReportProvenancePanel')).ReportProvenancePanel}));
 const DistributionReportResults=lazy(async()=>({default:(await import('./DistributionReportResults')).DistributionReportResults}));
@@ -76,6 +77,7 @@ type ReportRun = {
   customerAnalysisRequestId?: string;
   datasetSnapshotId?:string;
   datasetContentHash: string;
+  windowSource?: {status:"VERIFIED"|"UNCONFIRMED"|"HISTORICAL_UNBOUND";citation?:StreamAssetCitation};
   durationMs: number;
   publicDeployed: boolean;
 };
@@ -369,6 +371,7 @@ function ReportCatalog({ api, canWrite, handoffMessage }: WorkbenchProps) {
           {selectedReport ? <>
             <header><div><span className="eyebrow">{selectedReport.code} · SNAPSHOT PINNED</span><h3>{selectedReport.name}</h3><p>{selectedReport.currentVersion.description}</p></div><div><button className="button primary" onClick={runReport} disabled={!canWrite || !!busy}>{busy === "run" ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}实际运行</button><button className="button" onClick={download} disabled={!latestRun || !!busy}><Download size={14} />导出聚合CSV</button></div></header>
             <div className="reports-proof-v2"><div><span>状态</span><strong>{labels[selectedReport.status] ?? selectedReport.status}</strong></div><div><span>快照</span><code>{selectedReport.currentVersion.datasetSnapshotId.slice(0, 8)}</code></div><div><span>报表版本</span><strong>V{selectedReport.currentVersion.versionNumber}</strong></div><div><span>运行</span><strong>{selectedReport.runs.length}</strong></div><div><span>公网</span><strong>未部署</strong></div></div>
+            {latestRun?.windowSource&&<WindowReportSource key={latestRun.id} api={api} reportId={selectedReport.id} run={latestRun}/>}
             {latestRun?.customerAnalysisRequestId&&<Suspense fallback={<p role="status">正在加载客户资产分析…</p>}><CustomerAssetAnalysis key={latestRun.id} api={api}
               selection={{requestId:latestRun.customerAnalysisRequestId,reportId:selectedReport.id,reportRunId:latestRun.id,versionId:latestRun.reportVersionId,
                 resultHash:latestRun.resultHash,reportSnapshotId:latestRun.datasetSnapshotId}}/></Suspense>}
@@ -394,6 +397,30 @@ function ReportCatalog({ api, canWrite, handoffMessage }: WorkbenchProps) {
       <footer className="reports-boundary-v2"><TableProperties size={14} />报表基于本机不可变快照实际聚合；导出不含明细行，尚未接入公网分享、受邀认证或生产BI引擎。</footer>
     </div>
   );
+}
+
+function WindowReportSource({api,reportId,run}:{api:Api;reportId:string;run:ReportRun}) {
+  const [checked,setChecked]=useState<ReportRun["windowSource"]>();
+  const [pending,setPending]=useState(false), [error,setError]=useState("");
+  const source=checked??run.windowSource;
+  const citation=streamCitationValid(source?.citation)?source.citation:undefined;
+  async function recheck() {
+    setPending(true);setError("");
+    try {
+      const report=await api<Report>(`/reports/${reportId}`);
+      const reread=report.runs.find(item=>item.id===run.id);
+      if(report.id!==reportId||reread?.reportVersionId!==run.reportVersionId||reread?.datasetSnapshotId!==run.datasetSnapshotId||
+          reread?.resultHash!==run.resultHash||!reread?.windowSource) throw Error("原报表运行回执待核对，请重试。");
+      setChecked(reread.windowSource);
+    } catch {
+      setError("原归档暂未重新核对，已保留本次报表结果。");
+    } finally {setPending(false);}
+  }
+  return <section className="report-provenance-v2" aria-label="实时窗口来源"><div className="report-provenance-body-v2">
+    <div className="report-provenance-tools-v2"><strong>实时窗口来源</strong><button type="button" className="button" disabled={pending} onClick={()=>void recheck()}><RefreshCw size={14}/>重新核对来源</button></div>
+    <p role="status">{pending?"正在核对原窗口…":error|| (source?.status==="VERIFIED"&&citation?"原归档已核对":source?.status==="HISTORICAL_UNBOUND"?"历史快照未留存保存点凭据。":"原归档待核对，图表保留冻结快照值。")}</p>
+    {citation&&<div className="report-provenance-proof-v2"><div><span>原窗口 · {citation.rowCount} 条</span><code title={citation.runId}>{citation.runId.slice(0,8)}</code></div><div><span>Flink 保存点</span><code title={citation.savepointDigest}>{citation.savepointDigest.slice(0,12)}</code></div><div><span>归档摘要</span><code title={citation.evidenceHash}>{citation.evidenceHash.slice(0,12)}</code></div></div>}
+  </div></section>;
 }
 
 export function ReportWidget({ widget }: { widget: WidgetResult }) {

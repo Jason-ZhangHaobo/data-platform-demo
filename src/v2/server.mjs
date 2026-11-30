@@ -3828,7 +3828,7 @@ export function createV2Server(options = {}) {
         if (method === "POST" && action === "refresh") {
           await readBody(req);
           const boundSource=dataset.publishedSource?resolveLocalReportSource(dataset.publishedSource,workspaceReadActor(req)):undefined;
-          const asset = boundSource?.asset??assets.detail(dataset.assetId),
+          const asset = boundSource?.asset ?? dataset.windowCitation ?? assets.detail(dataset.assetId),
             key = text(req.headers["idempotency-key"], 1, 100),
             dedup = store.deduplicate(
               `${PROJECT}:report-dataset-refresh:${dataset.id}:${key}`,
