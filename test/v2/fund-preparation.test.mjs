@@ -7,7 +7,7 @@ import { fundContextIds } from "../../src/v2/fund-contexts.mjs";
 import { fundRequirementScope } from "../../src/v2/fund-requirement-contract.mjs";
 import { createFundPreparations } from "../../src/v2/fund-preparation.mjs";
 import { checkedFundPreparation, fundExecutionBody } from "../../src/v2/fund-preparation-client.mjs";
-import { validSqlRequirementInterpretation } from "../../src/v2/sql-requirement-contract.mjs";
+import { sqlRequirementProtocol, validSqlRequirementInterpretation } from "../../src/v2/sql-requirement-contract.mjs";
 import { createV2Server, PROJECT } from "../../src/v2/server.mjs";
 import { fundContext, fundReferenceSql } from "../../src/v2/fund-lookthrough.mjs";
 import { generateSql } from "../../src/v2/model.mjs";
@@ -81,6 +81,12 @@ test("the real model adapter uses the exact saved fund scope and never sends row
     assert.deepEqual(packet.context.tables, basis.tables);
     assert.equal(packet.requirementBasis.digest, basis.digest);
     assert.deepEqual(packet.executionContract.fields, receipt.input.metrics);
+    const review = packet.executionContract.grainReview.join("\n");
+    assert.match(review, /manager_id 只在 portfolios 表/);
+    assert.match(review, /fund_positions 和 fund_allocations 均没有 manager_id/);
+    assert.match(review, /portfolio_id 与 fund_positions 关联/);
+    assert.match(review, /1 减去该基金的权重和/);
+    assert.match(packet.executionContract.repairReview, /核对字段所属的已登记表和连接键/);
     assert.doesNotMatch(options.body, /"rows"|"expected"|PORT-DEMO-A1/);
     const requirement = { kind: "DEVELOPMENT", basisDigest: basis.digest, summary: "按登记组合计算同日敞口",
       grain: basis.grain, metrics: basis.metrics.map(({ field, label, sourceFields }) => ({ field, meaning: label, sourceFields })),
@@ -94,6 +100,59 @@ test("the real model adapter uses the exact saved fund scope and never sends row
   await assert.rejects(generateSql({ ...request, message: "替换已保存的原始需求" }, env, fetcher), error =>
     safeModelDiagnostic(error).code === "MODEL_FUND_BASIS_MISMATCH" && !safeModelDiagnostic(error).requestMayHaveBeenSent);
   assert.equal(requests, 1);
+});
+
+test("fund auto repair saves an unchanged SQL attempt without resubmitting Spark", async t => {
+  const store = new MetadataStore(":memory:");
+  const { receipt } = createFundPreparations({ store, project: PROJECT }).submit(input(), "local-engineer", randomUUID());
+  const basis = receipt.basis;
+  const requirement = { kind: "DEVELOPMENT", basisDigest: basis.digest, summary: "按已登记口径计算敞口",
+    grain: basis.grain, metrics: basis.metrics.map(({field, label, sourceFields}) => ({field, meaning: label, sourceFields})),
+    constraints: basis.constraints };
+  let generated = 0, executed = 0;
+  const app = createV2Server({ store, env: { V2_LOCAL_DEVELOPMENT: "true" },
+    generator: async ({error}) => {
+      generated++;
+      if (generated === 2) {
+        assert.match(error, /portfolios\.manager_id/);
+        assert.doesNotMatch(error, /SYNTHETIC_ALIAS|SYNTHETIC_ROW/);
+      }
+      return {model: "TEST_DOUBLE", sql: generated === 1 ? fundReferenceSql : "\n"+fundReferenceSql,
+        usage: {total_tokens: 100}, requirement, requirementProtocol: sqlRequirementProtocol};
+    },
+    runner: async () => {
+      executed++;
+      return {status: "FAILED", engine: "Apache Spark",
+        error: "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `SYNTHETIC_ALIAS`.`manager_id` cannot be resolved. SYNTHETIC_ROW"};
+    },
+  });
+  await new Promise(resolve => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    app.server.closeAllConnections();
+    await new Promise(resolve => app.server.close(resolve));
+    store.close();
+  });
+  const origin = "http://127.0.0.1:" + app.server.address().port + "/api/v2";
+  const response = await fetch(origin + "/agent/tasks", {method: "POST",
+    headers: {"content-type": "application/json", "x-shuduo-client": "workbench", "idempotency-key": receipt.requestId},
+    body: JSON.stringify(fundExecutionBody(receipt))});
+  assert.equal(response.status, 202);
+  const created = await response.json();
+  let task;
+  for (let count = 0; count < 40; count++) {
+    task = store.get("agent", created.id, PROJECT);
+    if (task.status === "FAILED") break;
+    await delay(10);
+  }
+  assert.equal(task.code, "FUND_REPAIR_SQL_UNCHANGED");
+  assert.equal(task.usedTokens, 200);
+  assert.equal(generated, 2);
+  assert.equal(executed, 1);
+  assert.equal(store.list("revision", PROJECT).length, 1);
+  assert.equal(store.list("run", PROJECT).length, 1);
+  assert.equal(task.attempts[0].runId, store.list("run", PROJECT)[0].id);
+  assert.equal(task.attempts[1].computationSkipped, true);
+  assert.equal(task.attempts[1].runId, undefined);
 });
 
 test("fund execution rejects unbound requests and stops before Spark if the preparation changes while generating", async t => {
