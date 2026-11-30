@@ -2,7 +2,8 @@ import {distributionMetadataById} from "../../src/v2/output-contract-metadata.mj
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 const ServiceContractGatesPanel=lazy(async()=>({default:(await import('./ServiceContractGatesPanel')).ServiceContractGatesPanel}));
 import { EvidenceDownload, requestTextDownload } from "./EvidenceDownload";
-import { customerGrantBatch, loadPendingRevocation, loadReviewedGrant, matchesReviewedGrant, readReviewedGrant,
+import { customerGrantBatch, loadPendingRevocation, loadPendingServiceDraft, loadReviewedGrant, matchesReviewedGrant, readReviewedGrant,
+  readServiceDraftRequest, savePendingServiceDraft, type PendingServiceDraft, type ServiceDraftReceipt,
   readServiceApplicationStatus, reviewedGrantVersions, revokeServiceApplication, savePendingRevocation,
   saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
 import {agentConsumptionTarget} from "./agent-consumption-view";
@@ -284,12 +285,18 @@ export function DataServicesWorkbench({
   const [pendingGrant,setPendingGrant]=useState(()=>loadReviewedGrant(grantStorageKey));
   const revokeStorageKey = grantStorageKey + ":revocation";
   const [pendingRevocation,setPendingRevocation]=useState(()=>loadPendingRevocation(revokeStorageKey));
+  const draftStorageKey = grantStorageKey + ":draft";
+  const [pendingDraft,setPendingDraft]=useState(()=>loadPendingServiceDraft(draftStorageKey));
+  const [draftAbsent,setDraftAbsent]=useState(false);
   const [grantNotFound,setGrantNotFound]=useState(false);
   function rememberGrant(value?:ReviewedGrantRequest) {
     saveReviewedGrant(grantStorageKey,value);setPendingGrant(value);setGrantNotFound(false);
   }
   function rememberRevocation(id?:string) {
     savePendingRevocation(revokeStorageKey,id);setPendingRevocation(id);
+  }
+  function rememberDraft(value?:PendingServiceDraft) {
+    savePendingServiceDraft(draftStorageKey,value);setPendingDraft(value);setDraftAbsent(false);
   }
   const [plannedDapiIndex,setPlannedDapiIndex]=useState(0);
   const [dapiName, setDapiName] = useState(scopePlan?.dapis[0]?.name??"客户持仓查询"),
@@ -642,36 +649,66 @@ export function DataServicesWorkbench({
     }
   };
 
-  const createDapi = async () => {
-    if(!canWrite||!eligibleRuns.some(run=>run.id===sourceRunId)||dapiAlreadyExists)return;
-    setBusy("create-dapi");
-    setError("");
+  async function acceptDraft(attempt:PendingServiceDraft, receipt:ServiceDraftReceipt) {
+    if(receipt.state==="NOT_FOUND"){setDraftAbsent(true);return;}
+    const {draft}=receipt,input=attempt.input,steps=input.steps as {alias:string;dapiId:string;dapiVersionId:string}[]|undefined;
+    if(draft.slug!==String(input.slug).trim().toLowerCase()||
+      (attempt.type==="dapi" ? draft.sourceReleaseRunId!==input.sourceReleaseRunId :
+        draft.steps?.length!==steps?.length || steps?.some((step,index)=>{
+          const saved=draft.steps?.[index];
+          return saved?.alias!==step.alias||saved.dapiId!==step.dapiId||saved.dapiVersionId!==step.dapiVersionId;
+        })))throw Error("原草稿版本或发布来源与所选请求不一致");
+    rememberDraft();
+    await reload().catch(()=>{});
+    setSelectedId(draft.serviceId);
+    setNotice("已找到原 "+attempt.type.toUpperCase()+" 草稿，版本 "+draft.versionId.slice(0,8));
+  }
+  async function recoverDraft() {
+    if(!pendingDraft||busy)return;
+    setBusy("draft-receipt");setError("");setNotice("");setDraftAbsent(false);
     try {
-      const body=consumptionScope?consumptionDapiInput(consumptionScope,plannedDapiIndex):{
+      await acceptDraft(pendingDraft,await readServiceDraftRequest({request:path=>api(path)},pendingDraft));
+    }catch(cause){setError((cause as Error).message);}
+    finally{setBusy("");}
+  }
+  async function submitDraft(attempt:PendingServiceDraft, retry=false) {
+    if(!canWrite||busy||(!retry&&pendingDraft))return;
+    setBusy("create-"+attempt.type);setError("");setNotice("");
+    try {
+      if(retry){
+        const result=await readServiceDraftRequest({request:path=>api(path)},attempt);
+        if(result.state==="SAVED"){await acceptDraft(attempt,result);return;}
+      }
+      rememberDraft(attempt);
+      await api("/data-services/"+attempt.type+"s",attempt.input,{idempotencyKey:attempt.requestId});
+      const result=await readServiceDraftRequest({request:path=>api(path)},attempt);
+      if(result.state!=="SAVED")throw Error("已收到创建响应，原草稿仍待核对");
+      await acceptDraft(attempt,result);
+    }catch(cause){setError((cause as Error).message);}
+    finally{setBusy("");}
+  }
+  const createDapi = async () => {
+    if(!canWrite||!eligibleRuns.some(run=>run.id===sourceRunId)||dapiAlreadyExists||pendingDraft)return;
+    try {
+      const input=consumptionScope?consumptionDapiInput(consumptionScope,plannedDapiIndex):{
         name: dapiName,
         slug: dapiSlug,
         sourceReleaseRunId: sourceRunId,
         fields: fieldsFor(profile, isFundSource ? fundContractId : sourceContract?.id),
         timeoutMs: 1500,
         rateLimitPerMinute: 60,
-      };const created = await api<DataService>("/data-services/dapis",body,{idempotencyKey:keyFor("dapi",body)});
-      await reload();
-      setSelectedId(created.id);
-      setNotice("DAPI草稿已绑定真实发布批次，请先执行查询测试");
+      };
+      await submitDraft({type:"dapi",requestId:crypto.randomUUID(),input});
     } catch (cause) {
       setError((cause as Error).message);
-    } finally {
-      setBusy("");
     }
   };
   const createXapi = async () => {
-    if(!canWrite||xapiAlreadyExists)return;
-    setBusy("create-xapi");
-    setError("");
+    if(!canWrite||xapiAlreadyExists||pendingDraft)return;
     try {
       const {holdings,cash}=composition;
       if(!consumptionScope&&(!holdings||!cash))throw new Error(isFundSource ? "请先发布同一基金批次的敞口金额与占比 DAPI" : sourceContract?"请先发布同一分布批次的数值和占比DAPI":"请先发布同一批次的持仓DAPI与现金DAPI");
-      const body=consumptionScope?consumptionXapiInput(consumptionScope,services):{
+      const input=consumptionScope?consumptionXapiInput(consumptionScope,services):{
         name: xapiName.trim(),
         slug: xapiSlug.trim(),
         steps: [
@@ -680,14 +717,10 @@ export function DataServicesWorkbench({
         ],
         timeoutMs: 2500,
         rateLimitPerMinute: 30,
-      };const created=await api<DataService>("/data-services/xapis",body,{idempotencyKey:keyFor("xapi",body)});
-      await reload();
-      setSelectedId(created.id);
-      setNotice("XAPI已锁定两个DAPI的已发布版本");
+      };
+      await submitDraft({type:"xapi",requestId:crypto.randomUUID(),input});
     } catch (cause) {
       setError((cause as Error).message);
-    } finally {
-      setBusy("");
     }
   };
   const testService = async () => {
@@ -934,6 +967,20 @@ export function DataServicesWorkbench({
       {pendingRevocation&&<section className="service-feedback error" role="status" aria-label="原凭证撤销">
         <div><strong>撤销结果待核对</strong><p>应用 {pendingRevocation.slice(0,8)}</p>
           <button className="button" disabled={!!busy} onClick={recoverRevocation}>核对撤销结果</button>
+        </div>
+      </section>}
+      {pendingDraft&&<section className="service-feedback service-source-feedback" role="status" aria-label="原草稿请求">
+        <div>
+          <strong>{draftAbsent?"尚无已保存的草稿":"草稿请求待核对"}</strong>
+          <p>{pendingDraft.type.toUpperCase()} · {String(pendingDraft.input.slug)}</p>
+          <p className="service-source-ids"><code>{pendingDraft.requestId}</code></p>
+          <div className="service-actions">
+            <button className="button" disabled={!!busy} onClick={recoverDraft}>核对原草稿</button>
+            {draftAbsent&&<>
+              <button className="button" disabled={!canWrite||!!busy} onClick={()=>void submitDraft(pendingDraft,true)}>提交原请求</button>
+              <button className="button" disabled={!!busy} onClick={()=>rememberDraft()}>放弃待提交草稿</button>
+            </>}
+          </div>
         </div>
       </section>}
       {bindingDeclared&&<section className={"service-feedback service-source-feedback"+(bindingError||readFailed?" error":"")} role="status" aria-label="确切发布来源">
@@ -1192,7 +1239,7 @@ export function DataServicesWorkbench({
               </div>
               <button
                 className="button primary"
-                disabled={!canWrite || !eligibleRuns.length || dapiAlreadyExists || !!busy}
+                disabled={!canWrite || !eligibleRuns.length || dapiAlreadyExists || !!busy || !!pendingDraft}
                 onClick={createDapi}
               >
                 {busy === "create-dapi" ? (
@@ -1472,7 +1519,7 @@ LIMIT :limit OFFSET :offset`}</pre>
           <button
             className="button"
             onClick={createXapi}
-            disabled={!canWrite || (consumptionScope ? !plannedXapiBody || xapiAlreadyExists : !composition.holdings || !composition.cash || !xapiName.trim() || !/^[a-z][a-z0-9-]{2,47}$/.test(xapiSlug.trim())) || !!busy}
+            disabled={!canWrite || (consumptionScope ? !plannedXapiBody || xapiAlreadyExists : !composition.holdings || !composition.cash || !xapiName.trim() || !/^[a-z][a-z0-9-]{2,47}$/.test(xapiSlug.trim())) || !!busy || !!pendingDraft}
           >
             <Network size={15} />
             {isFundSource ? "创建基金组合 XAPI" : sourceContract?"创建客户分布XAPI":"创建持仓+现金XAPI"}

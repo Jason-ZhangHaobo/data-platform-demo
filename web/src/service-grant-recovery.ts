@@ -1,4 +1,6 @@
 import { isServiceGrantRequestId, serviceGrantRequestPath } from "../../src/v2/service-grant-request.mjs";
+import type { ServiceDraftType } from "../../src/v2/service-draft-request.mjs";
+export { readServiceDraftRequest, serviceDraftRequestPath, type ServiceDraftReceipt } from "../../src/v2/service-draft-request.mjs";
 export { readServiceApplicationStatus, revokeServiceApplication } from "../../src/v2/service-revocation-client.mjs";
 
 type VersionMap = Record<string, string>;
@@ -52,6 +54,31 @@ export function savePendingRevocation(storageKey: string, id?: string) {
     if (id) sessionStorage.setItem(storageKey,id);
     else sessionStorage.removeItem(storageKey);
   } catch { /* This marker contains only the application ID. */ }
+}
+
+export type PendingServiceDraft = {type:ServiceDraftType;requestId:string;input:Record<string,unknown>};
+export function loadPendingServiceDraft(storageKey:string):PendingServiceDraft|undefined {
+  try {
+    const value=JSON.parse(sessionStorage.getItem(storageKey)??"null"),type=value?.type,input=value?.input;
+    if((type!=="dapi"&&type!=="xapi")||!isServiceGrantRequestId(value.requestId)||!input||typeof input!=="object"||Array.isArray(input)||
+      typeof input.name!=="string"||input.name.length>80||typeof input.slug!=="string"||input.slug.length>48)return;
+    const allowed=["name","slug","timeoutMs","rateLimitPerMinute",...(type==="dapi"?["sourceReleaseRunId","fields"]:["steps"])];
+    if(Object.keys(input).some(key=>!allowed.includes(key))||
+      ["timeoutMs","rateLimitPerMinute"].some(key=>Object.hasOwn(input,key)&&!Number.isSafeInteger(input[key])))return;
+    if(type==="dapi" && (!isServiceGrantRequestId(input.sourceReleaseRunId) || !Array.isArray(input.fields) ||
+      input.fields.length>32 || input.fields.some((field:unknown)=>typeof field!=="string"||field.length>100)))return;
+    if(type==="xapi" && (!Array.isArray(input.steps)||input.steps.length<2||input.steps.length>5||
+      input.steps.some((step:Record<string,unknown>)=>!step||Object.keys(step).length!==3||typeof step.alias!=="string"||step.alias.length>30||
+        !isServiceGrantRequestId(step.dapiId)||!isServiceGrantRequestId(step.dapiVersionId))))return;
+    return {type,requestId:value.requestId,input};
+  } catch { /* Avoid using stale or unreadable request data. */ }
+}
+
+export function savePendingServiceDraft(storageKey:string,value?:PendingServiceDraft) {
+  try {
+    if(value)sessionStorage.setItem(storageKey,JSON.stringify(value));
+    else sessionStorage.removeItem(storageKey);
+  } catch { /* The current page still retains its pending request. */ }
 }
 
 export async function readReviewedGrant(api:<T>(path:string)=>Promise<T>, request:ReviewedGrantRequest) {

@@ -46,6 +46,7 @@ import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {isServiceGrantRequestId,serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
+import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 import {agentConsumptionPath,agentConsumptionReceiptPath,readAgentConsumption} from '../src/v2/agent-consumption-request.mjs';
 import {createContextDerivedTask,readChatScopeChanges,submitChatScopeChange} from "../src/v2/agent-derivation-client.mjs";
@@ -230,8 +231,9 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo services plan-request --request-id ORIGINAL_UUID
   shuduo services advance-plan --id PLAN_UUID --expected-version N [--confirm-model-retry true]
     规划可能调用付费模型；应用仅创建原方案草稿，不测试、发布或发凭证。未知结果先查询原编号。
-  shuduo services create-dapi --name 名称 --slug path --source-run-id ID [--fields a,b]
-  shuduo services create-xapi --name 名称 --slug path --steps alias:DAPI_ID,alias:DAPI_ID
+  shuduo services create-dapi --name 名称 --slug path --source-run-id ID [--fields a,b] [--request-id UUID]
+  shuduo services draft-request --type dapi|xapi --request-id UUID
+  shuduo services create-xapi --name 名称 --slug path --steps alias:DAPI_ID,alias:DAPI_ID [--request-id UUID]
   shuduo services test --type dapi|xapi --id ID [--client-id CLIENT-001 | --portfolio-id ID --trade-date YYYY-MM-DD --asset-class 类别] [--page N --page-size N]
   shuduo services publish --type dapi|xapi --id ID [--config-hash SHA256]
   shuduo services sources [--agent-task-id ID | --manual-delivery-task-id ID] [--package-digest SHA256 --release-id RELEASE_ID]
@@ -1226,9 +1228,14 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         ]);
         result = { dapis, xapis };
       }
+    } else if (resource === "services" && action === "draft-request") {
+      result=await readServiceDraftRequest(client,{type:required(parsed.options,"type"),requestId:required(parsed.options,"request_id")});
     } else if (resource === "services" && action === "create-dapi") {
+      const requestId=parsed.options.request_id;
+      if(requestId!==undefined)serviceDraftRequestPath("dapi",requestId);
       result = await client.request("/data-services/dapis", {
         method: "POST",
+        ...(requestId===undefined?{}:{idempotencyKey:requestId}),
         body: {
           name: required(parsed.options, "name"),
           slug: required(parsed.options, "slug"),
@@ -1245,8 +1252,11 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         },
       });
     } else if (resource === "services" && action === "create-xapi") {
+      const requestId=parsed.options.request_id;
+      if(requestId!==undefined)serviceDraftRequestPath("xapi",requestId);
       result = await client.request("/data-services/xapis", {
         method: "POST",
+        ...(requestId===undefined?{}:{idempotencyKey:requestId}),
         body: {
           name: required(parsed.options, "name"),
           slug: required(parsed.options, "slug"),

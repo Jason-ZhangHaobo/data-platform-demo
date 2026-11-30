@@ -57,6 +57,7 @@ import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
+import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 
 const publicationIdSchema={type:"string",pattern:"^[A-Za-z0-9_-]{1,100}$"};
@@ -246,9 +247,10 @@ const tools = [
   { name: "release_rollback", description: "回滚到已有健康本机版本并安排恢复批次；调用前必须取得用户明确确认。", inputSchema: { type: "object", properties: { releaseId: { type: "string" }, targetReleaseId: { type: "string" }, triggerAfterSeconds: { type: "integer", minimum: 1, maximum: 30 }, intervalSeconds: { type: "integer", minimum: 1, maximum: 60 }, reason: { type: "string" },distributionRollback:distributionRollbackSchema,requestId:{type:"string",format:"uuid"} }, required: ["releaseId", "targetReleaseId", "reason"] } },
   { name: "release_monitor", description: "读取本机发布批次、告警、恢复和健康度；明确不是公网监控。", inputSchema: { type: "object", properties: {} } },
   { name: "dapi_list", description: "列出版本化DAPI。", inputSchema: { type: "object", properties: {} } },
-  { name: "dapi_create", description: "从已验证发布批次创建DAPI草稿，不自动发布。", inputSchema: { type: "object", properties: { name: { type: "string" }, slug: { type: "string" }, sourceReleaseRunId: { type: "string" }, fields: { type: "array", items: { type: "string" } } }, required: ["name", "slug", "sourceReleaseRunId"] } },
+  { name: "dapi_create", description: "从已验证发布批次创建DAPI草稿，不自动发布。", inputSchema: { type: "object", properties: { requestId:{type:"string",format:"uuid"}, name: { type: "string" }, slug: { type: "string" }, sourceReleaseRunId: { type: "string" }, fields: { type: "array", items: { type: "string" } } }, required: ["name", "slug", "sourceReleaseRunId"] } },
   { name: "xapi_list", description: "列出版本化XAPI。", inputSchema: { type: "object", properties: {} } },
-  { name: "xapi_create", description: "声明式编排2—5个已发布DAPI版本，不自动发布。", inputSchema: { type: "object", properties: { name: { type: "string" }, slug: { type: "string" }, steps: { type: "array", items: { type: "object", properties: { alias: { type: "string" }, dapiId: { type: "string" } }, required: ["alias", "dapiId"], additionalProperties: false } } }, required: ["name", "slug", "steps"] } },
+  { name: "xapi_create", description: "声明式编排2—5个已发布DAPI版本，不自动发布。", inputSchema: { type: "object", properties: { requestId:{type:"string",format:"uuid"}, name: { type: "string" }, slug: { type: "string" }, steps: { type: "array", items: { type: "object", properties: { alias: { type: "string" }, dapiId: { type: "string" }, dapiVersionId:{type:"string",format:"uuid"} }, required: ["alias", "dapiId"], additionalProperties: false } } }, required: ["name", "slug", "steps"] } },
+  { name: "data_service_draft_request", description: "按原创建者和请求号只读查询 DAPI 或 XAPI 的初始草稿版本。", inputSchema:{type:"object",additionalProperties:false,properties:{type:{enum:["dapi","xapi"]},requestId:{type:"string",format:"uuid"}},required:["type","requestId"]},annotations:{readOnlyHint:true} },
   { name: "data_service_test", description: "实际执行当前DAPI/XAPI版本并保存测试证据。", inputSchema: { type: "object", properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string" }, clientId: { type: "string" } }, required: ["type", "serviceId"] } },
   { name: "data_service_publish", description: "发布已有成功测试证据的当前版本。调用前应向用户展示服务、版本摘要和端点；必须提交审阅过的configHash。", inputSchema: { type: "object", properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string" },configHash:{type:"string",pattern:"^[a-f0-9]{64}$"} }, required: ["type", "serviceId", "configHash"] } },
   { name: "data_service_detail", description: "读取指定服务当前草稿、线上版本与不可变版本列表。", inputSchema: { type:"object",additionalProperties:false,properties:{type:{type:"string",enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"}},required:["type","serviceId"]}},
@@ -768,8 +770,13 @@ async function callTool(name, args = {}, client=defaultClient) {
     return client.request("/monitoring/overview");
   if (name === "dapi_list") return client.request("/data-services/dapis");
   if (name === "xapi_list") return client.request("/data-services/xapis");
-  if (name === "dapi_create")
-    return client.request("/data-services/dapis", { method: "POST", body: args });
+  if (name === "data_service_draft_request")
+    return readServiceDraftRequest(client,args);
+  if (name === "dapi_create" || name === "xapi_create") {
+    const type=name==="dapi_create"?"dapi":"xapi",{requestId,...body}=args;
+    if(requestId!==undefined)serviceDraftRequestPath(type,requestId);
+    return client.request("/data-services/"+type+"s",{method:"POST",body,...(requestId===undefined?{}:{idempotencyKey:requestId})});
+  }
   if(name==="data_service_sources"||name==="data_service_task_evidence")
     return client.request(serviceSourceReadPath(name==="data_service_sources"?'sources':'task-evidence',args));
   if(["data_service_detail","data_service_history"].includes(name))return client.request(`/data-services/${typePath(args.type)}/${encodeURIComponent(args.serviceId)}${name==="data_service_history"?"/history":""}`);
@@ -779,8 +786,6 @@ async function callTool(name, args = {}, client=defaultClient) {
     if(typeof args.requestId!=="string"||!args.requestId||args.requestId.length>100)throw new Error("必须提供原版本切换requestId");
     return client.request(`/data-services/${typePath(args.type)}/${encodeURIComponent(args.serviceId)}/activate`,{method:"POST",idempotencyKey:args.requestId,body:{versionId:args.versionId,expectedPublishedVersionId:args.expectedPublishedVersionId,configHash:args.configHash}});
   }
-  if (name === "xapi_create")
-    return client.request("/data-services/xapis", { method: "POST", body: args });
   if (["data_service_test", "data_service_publish", "data_service_openapi", "data_service_recovery"].includes(name)) {
     if(name==="data_service_publish"&&!/^[a-f0-9]{64}$/.test(args.configHash??""))throw new Error("发布必须携带审阅过的configHash");
     const action = { data_service_test: "test", data_service_publish: "publish", data_service_openapi: "openapi", data_service_recovery: "recovery" }[name],

@@ -16,6 +16,7 @@ import { ReplicatedMetadataStore } from "../src/v2/metadata-replica.mjs";
 import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
 import { OssDataStateBackend } from "../src/v2/oss-data-state-backend.mjs";
 import { PROJECT } from "../src/v2/request-scope.mjs";
+import { readServiceDraftRequest, serviceDraftRequestPath } from "../src/v2/service-draft-request.mjs";
 
 const fixtureFile = fileURLToPath(import.meta.url);
 const ownerEmail = "metadata-owner@example.invalid";
@@ -225,10 +226,11 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     const cash = await publish("dapi", "metadata-cash", {
       sourceReleaseRunId: source.batchId, fields: ["client_id", "available_cash", "total_assets"],
     });
-    const combined = await publish("xapi", "metadata-combined", { steps: [
+    const steps = [
       { alias: "holdings", dapiId: holdings.id, dapiVersionId: holdings.versionId },
       { alias: "cash", dapiId: cash.id, dapiVersionId: cash.versionId },
-    ] });
+    ];
+    const combined = await publish("xapi", "metadata-combined", { steps });
     const versionGrants = { [holdings.id]: holdings.versionId, [combined.id]: combined.versionId };
     const [allowed, denied] = expectedRows;
     const requestId = randomUUID(), input = { name: "虚构同批应用", serviceIds: [holdings.id, combined.id],
@@ -251,6 +253,7 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     const callIds = [];
     for (const item of endpoints) callIds.push(await query(item));
     const drafts = "/data-services/dapis";
+    const readDraft = (type, requestId) => readServiceDraftRequest({ request: read }, { type, requestId });
     const failedDraft = (slug, sourceReleaseRunId) => ({ name: slug, slug, sourceReleaseRunId, fields: ["client_id", "total_assets"] });
     const dataFailureInput = failedDraft(dataFailureSlug, source.failedObjectBatchId);
     const metadataFailureInput = failedDraft(metadataFailureSlug, source.orphanObjectBatchId);
@@ -303,6 +306,8 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     };
     const lostRequestId = randomUUID(), lostInput = { ...input, name: "虚构签发响应中断" };
     await postWithLostResponse(instance.port, applications, owner, lostInput, lostRequestId, 201);
+    const lostXapiKey = randomUUID(), lostXapiInput = { name: "虚构草稿响应中断", slug: "metadata-xapi-response-lost", steps };
+    await postWithLostResponse(instance.port, "/data-services/xapis", owner, lostXapiInput, lostXapiKey, 201);
     const originalCalls = await history("ACTIVE"), activeState = await inspector.load(PROJECT);
     const lostClaim = activeState.payload.idempotency.filter(item => item.key.endsWith(":" + lostRequestId));
     assert.equal(lostClaim.length, 1);
@@ -320,6 +325,15 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     await boot();
     await checkUnavailable(metadataFailureSlug);
     await checkUnavailable(dataFailureSlug);
+    assert.equal((await readDraft("dapi", metadataFailureKey)).state, "NOT_FOUND");
+    assert.equal((await readDraft("dapi", dataFailureKey)).state, "NOT_FOUND");
+    const originalXapi = await readDraft("xapi", lostXapiKey);
+    assert.equal(originalXapi.state, "SAVED");
+    assert.equal(originalXapi.draft.slug, lostXapiInput.slug);
+    assert.deepEqual(originalXapi.draft.steps, steps);
+    const xapiPath = serviceDraftRequestPath("xapi", lostXapiKey);
+    assert.equal((await read(xapiPath, 200, other)).state, "NOT_FOUND");
+    await read(xapiPath, 401, consumer);
     assert.deepEqual(await read(receiptPath), initial);
     assert.deepEqual(await history("ACTIVE"), originalCalls);
     await read(receiptPath, 404, other);
@@ -344,6 +358,10 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     assert.equal(recoveredDraft.currentVersion.snapshotId, orphanSnapshotId);
     assert.equal(recoveredDraft.currentVersion.snapshotHash, orphan.content_hash);
     assert.equal((await write(drafts, metadataFailureInput, 200, metadataFailureKey)).id, recoveredDraft.id);
+    const savedDapi = await readDraft("dapi", metadataFailureKey);
+    assert.equal(savedDapi.state, "SAVED");
+    assert.equal(savedDapi.draft.versionId, recoveredDraft.currentVersion.id);
+    assert.equal(savedDapi.draft.sourceReleaseRunId, source.orphanObjectBatchId);
     assert.deepEqual(await fileObjects(objects).load(PROJECT), orphanObjects);
     const freshDraft = await write(drafts, dataFailureInput, 201, dataFailureKey);
     assert.equal(freshDraft.status, "DRAFT");
@@ -368,6 +386,8 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     checkDatabaseGrant(saved, lostApplicationId, "REVOKED");
     assert.ok(saved.revision > activeRevision);
     await boot();
+    assert.deepEqual(await readDraft("xapi", lostXapiKey), originalXapi);
+    assert.deepEqual(await readDraft("dapi", metadataFailureKey), savedDapi);
     const revoked = await read(receiptPath);
     assert.deepEqual(revoked, { ...initial, application: { ...initial.application, status: "REVOKED" } });
     assert.equal((await read(lostReceiptPath)).application.status, "REVOKED");
@@ -382,6 +402,7 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
       lostIssueResponseRecovered: true, lostRevocationResponseRecovered: true,
       partialDraftCommitRecovery: true, objectFailureHidden: true, metadataFailureHidden: true,
       immutableOrphanReused: true, originalDraftRequestsRecovered: 2,
+      originalDraftReceiptVerified: true, lostXapiDraftResponseRecovered: true,
       realSparkRowsReused: true, dataTransport: "FILE_BACKED_OSS_PROTOCOL_FIXTURE" };
   } finally {
     try { await instance?.stop(); }

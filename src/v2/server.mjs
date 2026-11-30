@@ -76,6 +76,7 @@ import { createPrivateDataServices } from "./private-data-services.mjs";
 import {privateServiceAgentProfile,assertServiceAgentMutation,assertServiceAgentIngress,serviceAgentSession} from './private-service-agent-policy.mjs';
 import { privateServiceSourceSelection } from "./private-service-routes.mjs";
 import { isServiceGrantRequestId, serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
+import { matchServiceDraftRequest, serviceDraftReceipt } from "./service-draft-request.mjs";
 import { publishServiceReviewed, activateServiceReviewed } from "./service-version-governance.mjs";
 import { privateReleaseConfig, validatePrivateReleaseTimer } from "./private-release-timer.mjs";
 import { createAgentDispatcher } from "./agent-dispatcher.mjs";
@@ -2500,6 +2501,9 @@ export function createV2Server(options = {}) {
         return json(res, 200, await cloudReadiness());
       }
       if (privateSmokeEnabled && (path.startsWith("/api/v2/data-services/") || path.startsWith("/api/v2/open/"))) {
+        const draftRequest = method === "GET" && !url.search && matchServiceDraftRequest(path);
+        if (!privateServices && publicReadOnly && savedServiceEvidenceEnabled && draftRequest)
+          return json(res,200,privateServiceRoutes.readDraftRequest(req,draftRequest));
         if(!privateServices&&publicReadOnly&&method==='GET'&&path.startsWith('/api/v2'+agentConsumptionPath+'/')) {
           const requestId=path.slice(('/api/v2'+agentConsumptionPath+'/').length);
           if(url.searchParams.size||path!=='/api/v2'+agentConsumptionReceiptPath(requestId))throw fail(422,'委托回执只接受原请求编号');
@@ -5685,6 +5689,18 @@ export function createV2Server(options = {}) {
           dataServices.revokeApplication(applicationRecord[1]),
         );
       }
+      const draftRequest = method === "GET" && !url.search && matchServiceDraftRequest(path);
+      if (local && draftRequest) {
+        const actor=workspaceReadActor(req);
+        if(!actor)throw Object.assign(fail(401,"请使用原草稿账号"),{code:"AUTHENTICATION_REQUIRED"});
+        const type=draftRequest.type.toUpperCase();
+        const id=store.deduplicatedId(`${PROJECT}:data-service:${type}:${draftRequest.requestId}`);
+        const item=id&&store.get("data_service",id,PROJECT);
+        if(!item || item.createdBy!==actor)return json(res,200,serviceDraftReceipt(draftRequest));
+        const detail=dataServices.detail(id);
+        assertFundServiceAccess(detail);
+        return json(res,200,serviceDraftReceipt(draftRequest,detail));
+      }
       if (
         ["/api/v2/data-services/dapis", "/api/v2/data-services/xapis"].includes(
           path,
@@ -5695,18 +5711,21 @@ export function createV2Server(options = {}) {
           type = path.endsWith("dapis") ? "DAPI" : "XAPI";
         assertFundServiceInputAccess(type, body);
         const key = text(req.headers["idempotency-key"], 1, 100),
+          actor = local && isServiceGrantRequestId(key) ? workspaceReadActor(req) : undefined,
           dedup = store.deduplicate(
             `${PROJECT}:data-service:${type}:${key}`,
             hash(JSON.stringify(body)),
-            () =>
-              type === "DAPI"
-                ? dataServices.createDapi(body)
-                : dataServices.createXapi(body),
+            () => {
+              const created=type === "DAPI" ? dataServices.createDapi(body) : dataServices.createXapi(body);
+              return actor ? store.update("data_service",created.id,PROJECT,{createdBy:actor}) : created;
+            },
           );
+        const detail=dataServices.detail(dedup.id);
+        if(dedup.replayed&&detail.createdBy&&detail.createdBy!==actor)throw fail(404,"未找到原草稿请求");
         return json(
           res,
           dedup.replayed ? 200 : 201,
-          dataServices.detail(dedup.id),
+          detail,
         );
       }
       const dataServiceRecord = path.match(

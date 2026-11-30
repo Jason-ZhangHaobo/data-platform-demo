@@ -33,6 +33,32 @@ async function setup(t,{offlineCompute=false}={}) {
   return{app,s,agent,bundle,release,run,a,b,base,call,create,flushes:()=>flushes};
 }
 
+test("private draft receipt belongs to its creator and pins the original version", async t => {
+  const f=await setup(t,{offlineCompute:true});
+  const requestId=randomUUID(), path="/data-services/dapis", receiptPath=path+"/requests/"+requestId;
+  const none=await f.call(receiptPath,undefined,f.a);
+  assert.equal(none.status,200);
+  assert.equal(none.body.state,"NOT_FOUND");
+  assert.equal((await f.call(receiptPath)).status,401);
+  const input={name:"确切草稿",slug:"exact-draft",sourceReleaseRunId:f.run.id,fields:["client_id","total_assets"]};
+  const created=await f.call(path,input,f.a,requestId);
+  assert.equal(created.status,201);
+  const first=created.body.currentVersion;
+  const before=f.flushes(), saved=await f.call(receiptPath,undefined,f.a);
+  assert.deepEqual(saved.body,{protocol:"shuduo-service-draft-request/v1",type:"dapi",requestId,state:"SAVED",
+    draft:{serviceId:created.body.id,slug:input.slug,versionId:first.id,configHash:first.configHash,sourceReleaseRunId:f.run.id}});
+  assert.equal((await f.call(receiptPath,undefined,f.b)).body.state,"NOT_FOUND");
+  assert.equal((await f.call(receiptPath,undefined,{...f.a,authorization:"Bearer synthetic"})).status,401);
+  assert.equal((await f.call(receiptPath.replace("dapis","xapis"),undefined,f.a)).body.state,"NOT_FOUND");
+  assert.equal((await f.call(receiptPath+"?foreign=true",undefined,f.a)).status,404);
+  assert.equal(f.flushes(),before);
+  const newer=await f.call(path+"/"+created.body.id+"/versions",{fields:["client_id","available_cash"],sourceReleaseRunId:f.run.id},
+    f.a,randomUUID());
+  assert.equal(newer.status,201);
+  assert.notEqual(newer.body.id,first.id);
+  assert.deepEqual((await f.call(receiptPath,undefined,f.a)).body,saved.body);
+});
+
 test('a reviewed private grant returns the original minimal receipt only to its applicant',async t=>{
   const f=await setup(t,{offlineCompute:true});
   const service=await f.create('reviewed-holdings',['client_id','total_assets']);
