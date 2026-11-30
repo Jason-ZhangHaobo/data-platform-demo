@@ -13,6 +13,7 @@ import { readPublishedReportEvidence, readPublishedReportResult, submitPublished
 import { V2Client } from "../src/v2/client.mjs";
 import { customerAnalysisCsv } from "../web/src/customer-analysis-csv.ts";
 import { verifyMysqlReleaseServices } from "./accept-mysql-release-services.mjs";
+import { openMysqlColdControlPlane } from "./accept-mysql-lifecycle-restart.mjs";
 
 const fixtureFile = fileURLToPath(import.meta.url);
 
@@ -62,13 +63,26 @@ export async function verifyMysqlIncrementalPublication({ root, taskId, delivery
     V2_PYTHON:process.env.V2_PYTHON ?? join(process.cwd(), ".runtime", "python", "bin", "python"),
   }, stdio:["ignore","ignore","inherit","ipc"] });
   const exited = once(child,"exit");
+  let cold, originalStopped = false, controlPlaneRestarts = 0;
+  const stopOriginal = async () => {
+    if (!originalStopped) {
+      child.kill();
+      await exited;
+      originalStopped = true;
+    }
+  };
+  const verifyColdActivity = async runtime => {
+    const {sparkStarts, modelStarts} = await runtime.activity();
+    assert.equal(sparkStarts, 0);
+    assert.equal(modelStarts, 0);
+  };
   try {
     const [{ port, pid }] = await once(child, "message", { signal: AbortSignal.timeout(15000) });
     assert.ok(Number.isInteger(port) && port > 0 && pid === child.pid && pid !== process.pid);
     const base = "http://127.0.0.1:" + port + "/api/v2", client = new V2Client({baseUrl:base});
     const api = async (path,status,body,key) => {
       const response = await fetch(base+path, { method: body === undefined ? "GET" : "POST",
-        headers:{"Content-Type":"application/json","X-Shuduo-Client":"cli", ...(key && {"Idempotency-Key":key})},
+        headers:{"Content-Type":"application/json","X-Shuduo-Client":"cli","Connection":"close", ...(key && {"Idempotency-Key":key})},
         body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000) });
       const value = await response.json();
       assert.equal(response.status,status,String(value.code ?? path));
@@ -118,8 +132,19 @@ export async function verifyMysqlIncrementalPublication({ root, taskId, delivery
       assert.deepEqual(batch.rows,expectedRows);
     }
 
+    const restartCustomerScope = async () => {
+      const previousPid = cold?.pid ?? pid;
+      if (cold) {
+        await verifyColdActivity(cold);
+        await cold.stop();
+      } else await stopOriginal();
+      cold = await openMysqlColdControlPlane(root,port);
+      assert.notEqual(cold.pid,previousPid);
+      controlPlaneRestarts++;
+    };
     const consumed = await verifyMysqlReleaseServices({base,api,taskId,releaseId,packageId,packageDigest,batchIds,expectedRows,
-      slugPrefix:"mysql-upsert",checkCustomerScope:true});
+      slugPrefix:"mysql-upsert",restartCustomerScope});
+    assert.equal(controlPlaneRestarts,2);
     const packageItem = await api("/delivery/packages/"+packageId,200);
     const source = {kind:"AGENT", taskId, releaseId, batchId:batchIds[1], packageDigest,
       revisionId:packageItem.manifest.source.revisionId,runId:packageItem.manifest.source.runId};
@@ -146,11 +171,13 @@ export async function verifyMysqlIncrementalPublication({ root, taskId, delivery
         [row.total_assets,row.holding_market_value,row.available_cash,row.security_count]);
     }
     const stopped = await verifyStoppedSyncReport({client,api,base,args,analysis});
+    await verifyColdActivity(cold);
     return {mysqlIncrementalPublication:true,coldPublishProcess:true,scheduledBatches:batchIds.length,monitorEventCount:monitor.monitorEventCount,
-      reportAssets:expectedTotal,customerAssets:expectedRows.map(row=>row.total_assets),originalIncrementalReport:true,...consumed,...stopped};
+      reportAssets:expectedTotal,customerAssets:expectedRows.map(row=>row.total_assets),originalIncrementalReport:true,
+      controlPlaneRestarts, newRestartSparkExecutions:0, newRestartModelExecutions:0, ...consumed,...stopped};
   } finally {
-    child.kill();
-    await exited;
+    if (cold) await cold.stop();
+    await stopOriginal();
   }
 }
 

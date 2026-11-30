@@ -8,7 +8,7 @@ import { runConsumerAcceptance } from "./verify-service-consumer.mjs";
 const holdingsFields = ["client_id", "holding_market_value", "security_count"];
 const cashFields = ["client_id", "available_cash", "total_assets"];
 
-export async function verifyMysqlCustomerScope({base, api, selector, holdings, cash, combined, expectedRows}) {
+export async function verifyMysqlCustomerScope({base, api, selector, holdings, cash, combined, expectedRows, restart}) {
   assert.match(base, /^http:\/\/127\.0\.0\.1:\d+\/api\/v2$/);
   assert.equal(expectedRows.length, 2);
   const [allowed, forbidden] = expectedRows;
@@ -17,16 +17,18 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
   const evidencePath = "/data-services/task-evidence?" + selector;
   const requestId = randomUUID();
   const expectedVersionGrants = {[holdings.id]: holdings.versionId, [combined.id]: combined.versionId};
-  const {application, token} = await api("/data-services/applications", 201, {
+  const grantPath = "/data-services/applications", receiptPath = grantPath + "/requests/" + requestId;
+  const grant = {
     name: "虚构单客户授权验收",
     serviceIds: [holdings.id, combined.id],
     expectedVersionGrants,
     customerAccess: {clientId: allowed.client_id, maskedFields: ["client_id", "security_count", "total_assets"]},
     ttlSeconds: 300,
-  }, requestId);
+  };
+  const {application, token} = await api(grantPath, 201, grant, requestId);
   const invoke = async (path, status) => {
     const response = await fetch(base + "/open/" + path, {
-      headers: {Authorization: "Bearer " + token}, signal: AbortSignal.timeout(5000),
+      headers: {Authorization: "Bearer " + token, Connection: "close"}, signal: AbortSignal.timeout(5000),
     });
     assert.equal(response.status, status, path);
     return response.json();
@@ -41,6 +43,40 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
       cash: {available_cash: allowed.available_cash, total_assets: "******"},
     }},
   ];
+  const checkCalls = async status => {
+    const originals = [];
+    for (const {callId, versionId} of receiptIds) {
+      const digest = createHash("sha256").update(callId).digest("hex");
+      const evidence = await api(evidencePath + "&call_id_digest=" + digest, 200);
+      assert.equal(evidence.status, "PENDING");
+      assert.deepEqual(evidence.verifiedBatchIds, []);
+      assert.equal(evidence.services.length, 1);
+      const [entry] = evidence.services;
+      assert.equal(entry.status, "VERIFIED");
+      assert.equal(entry.paginationCoverage, undefined);
+      assert.equal(entry.call.callId, callId);
+      assert.equal(entry.call.versionId, versionId);
+      assert.equal(entry.call.coverage, "SINGLE_CUSTOMER");
+      assert.equal(entry.call.independentResultVerified, true);
+      assert.equal(entry.call.rowCount, 1);
+      assert.equal(entry.call.applicationStatus, status);
+      assert.equal(entry.call.data, undefined);
+      assert.equal(entry.call.parameters, undefined);
+      assert.equal(JSON.stringify(evidence).includes(allowed.client_id), false);
+      originals.push(entry.call);
+    }
+    return originals;
+  };
+  const originalReceipt = async status => {
+    const receipt = await api(receiptPath, 200);
+    assert.equal(receipt.application.id, application.id);
+    assert.equal(receipt.application.status, status);
+    assert.deepEqual(receipt.application.versionGrants, expectedVersionGrants);
+    assert.equal(receipt.application.expiresAt, application.expiresAt);
+    assert.equal(receipt.token, null);
+    assert.equal(receipt.tokenShownOnce, false);
+    return receipt;
+  };
   try {
     assert.deepEqual(application.versionGrants, expectedVersionGrants);
     const lifetime = Date.parse(application.expiresAt) - Date.parse(application.createdAt);
@@ -60,41 +96,47 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
       receiptIds.push({callId: first.callId, versionId});
     }
     assert.equal((await invoke("dapis/" + cash.slug, 403)).code, "SERVICE_FORBIDDEN");
+    if (restart) {
+      const before = await originalReceipt("ACTIVE"), calls = await checkCalls("ACTIVE");
+      const applicationIds = (await api(grantPath, 200)).map(app => app.id);
+      await restart();
+      assert.deepEqual(await originalReceipt("ACTIVE"), before);
+      assert.deepEqual(await checkCalls("ACTIVE"), calls);
+      const replay = await api(grantPath, 200, grant, requestId);
+      assert.equal(replay.application.id, application.id);
+      assert.equal(replay.application.expiresAt, application.expiresAt);
+      assert.deepEqual(replay.application.versionGrants, expectedVersionGrants);
+      assert.equal(replay.token, null);
+      assert.equal(replay.tokenShownOnce, false);
+      assert.deepEqual((await api(grantPath, 200)).map(app => app.id), applicationIds);
+      for (const {path, versionId, expected} of services) {
+        const restored = await invoke(path + "?page=1&page_size=1", 200);
+        assert.equal(restored.service.versionId, versionId);
+        assert.equal(restored.pagination.total, 1);
+        assert.deepEqual(restored.data, [expected]);
+        assert.equal((await invoke(path + "?client_id=" + encodeURIComponent(forbidden.client_id), 403)).code, "CUSTOMER_SCOPE_FORBIDDEN");
+      }
+    }
   } finally {
-    const revoked = await api("/data-services/applications/" + application.id + "/revoke", 200, {}, randomUUID());
+    const revoked = await api(grantPath + "/" + application.id + "/revoke", 200, {}, randomUUID());
     assert.equal(revoked.status, "REVOKED");
   }
   for (const {path} of services) assert.equal((await invoke(path, 401)).code, "TOKEN_INVALID");
-  const receipt = await api("/data-services/applications/requests/" + requestId, 200);
-  assert.equal(receipt.application.id, application.id);
-  assert.equal(receipt.application.status, "REVOKED");
-  assert.deepEqual(receipt.application.versionGrants, expectedVersionGrants);
-  assert.equal(receipt.token, null);
-  for (const {callId, versionId} of receiptIds) {
-    const digest = createHash("sha256").update(callId).digest("hex");
-    const evidence = await api(evidencePath + "&call_id_digest=" + digest, 200);
-    assert.equal(evidence.status, "PENDING");
-    assert.deepEqual(evidence.verifiedBatchIds, []);
-    assert.equal(evidence.services.length, 1);
-    const [entry] = evidence.services;
-    assert.equal(entry.status, "VERIFIED");
-    assert.equal(entry.paginationCoverage, undefined);
-    assert.equal(entry.call.callId, callId);
-    assert.equal(entry.call.versionId, versionId);
-    assert.equal(entry.call.coverage, "SINGLE_CUSTOMER");
-    assert.equal(entry.call.independentResultVerified, true);
-    assert.equal(entry.call.rowCount, 1);
-    assert.equal(entry.call.applicationStatus, "REVOKED");
-    assert.equal(entry.call.data, undefined);
-    assert.equal(entry.call.parameters, undefined);
-    assert.equal(JSON.stringify(evidence).includes(allowed.client_id), false);
+  const revokedReceipt = await originalReceipt("REVOKED"), revokedCalls = await checkCalls("REVOKED");
+  if (restart) {
+    await restart();
+    assert.deepEqual(await originalReceipt("REVOKED"), revokedReceipt);
+    assert.deepEqual(await checkCalls("REVOKED"), revokedCalls);
+    for (const {path} of services) assert.equal((await invoke(path, 401)).code, "TOKEN_INVALID");
   }
-  return {customerScopedServicesVerified: receiptIds.length, scopedApplicationRevoked: true, reviewedMultiServiceReceipt: true};
+  return {customerScopedServicesVerified: receiptIds.length, scopedApplicationRevoked: true, reviewedMultiServiceReceipt: true,
+    ...(restart && {activeGrantRecovered: true, originalGrantReplayDeduplicated: true, revokedGrantRecovered: true})};
 }
 
 // The caller owns the disposable local project. Use its public product routes
 // for setup, and a separate bearer-only HTTP client for the actual queries.
-export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, packageId, packageDigest, batchIds, expectedRows, slugPrefix = "mysql", checkCustomerScope = false}) {
+export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, packageId, packageDigest, batchIds, expectedRows, slugPrefix = "mysql",
+  restartCustomerScope, checkCustomerScope = Boolean(restartCustomerScope)}) {
   const {origin} = new URL(base);
   assert.match(base, /^http:\/\/127\.0\.0\.1:\d+\/api\/v2$/);
   assert.equal(batchIds.length, 2);
@@ -145,7 +187,7 @@ export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, 
       const selected = new URLSearchParams(selector);
       selected.set("release_batch_id",batchId);
       if (checkCustomerScope && batchId === batchIds[0]) {
-        customerScope = await verifyMysqlCustomerScope({base, api, selector: selected, holdings, cash, combined, expectedRows});
+        customerScope = await verifyMysqlCustomerScope({base, api, selector: selected, holdings, cash, combined, expectedRows, restart:restartCustomerScope});
         const unverified = await api("/data-services/task-evidence?"+selected, 200);
         assert.equal(unverified.status, "PENDING");
         assert.deepEqual(unverified.verifiedBatchIds, []);
