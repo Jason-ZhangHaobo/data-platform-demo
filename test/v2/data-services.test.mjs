@@ -203,7 +203,17 @@ test("DAPI can snapshot a governed scheduled CPython release result", async () =
 });
 
 test("application authorization never stores the raw token and DAPI logs real calls", async () => {
-  const app = setup();
+  let observeCall = false, admittedId;
+  const app = setup({ executeDapi: (version, query) => {
+    if (observeCall) {
+      const pending = app.manager.listCalls(version.serviceId).find(call => call.outcome === "PENDING");
+      assert.ok(pending);
+      assert.equal(pending.finishedAt, undefined);
+      assert.deepEqual(pending.parameters, {});
+      admittedId = pending.id;
+    }
+    return app.businessStore.queryAssets(version.snapshotId, query, version.fields);
+  } });
   try {
     const service = await publishedDapi(app.manager, app.releaseRun, {
         name: "客户持仓市值",
@@ -229,12 +239,16 @@ test("application authorization never stores the raw token and DAPI logs real ca
       app.manager.invoke("DAPI", service.slug, "", {}),
       { status: 401 },
     );
+    observeCall = true;
     const first = await app.manager.invoke(
       "DAPI",
       service.slug,
       `Bearer ${issued.token}`,
       { clientId: "CLIENT-001" },
     );
+    assert.equal(first.callId, admittedId);
+    assert.equal(app.store.get("service_call", admittedId, PROJECT).outcome, "SUCCEEDED");
+    observeCall = false;
     assert.deepEqual(first.data, [
       {
         client_id: "CLIENT-001",
@@ -264,6 +278,79 @@ test("application authorization never stores the raw token and DAPI logs real ca
   } finally {
     app.close();
   }
+});
+
+test("unconfirmed application admission survives reopening and expires from the rate window", async t => {
+  let now = Date.parse("2026-09-14T00:00:00Z"), actualQueries = 0;
+  const fixture = setup({ now: () => now, persistAdmission: async () => { throw Error("synthetic state acknowledgement lost"); },
+    executeDapi: (version, query) => {
+      actualQueries++;
+      return fixture.businessStore.queryAssets(version.snapshotId, query, version.fields);
+    },
+  });
+  let originalOpen = true;
+  t.after(() => {
+    if (originalOpen) fixture.close();
+    rmSync(fixture.root, { recursive: true, force: true });
+  });
+  const service = await publishedDapi(fixture.manager, fixture.releaseRun, {
+    name: "虚构持仓确认", slug: "holding-admission", fields: ["client_id", "holding_market_value"], rateLimitPerMinute: 1,
+  });
+  const { token } = fixture.manager.createApplication({ name: "虚构调用端", serviceIds: [service.id] });
+  const bearer = "Bearer " + token;
+  const before = actualQueries;
+  await assert.rejects(fixture.manager.invoke("DAPI", service.slug, bearer, {}),
+    { status: 503, code: "SERVICE_CALL_ADMISSION_UNCONFIRMED" });
+  assert.equal(actualQueries, before);
+  const [unknown] = fixture.manager.listCalls(service.id);
+  assert.equal(unknown.outcome, "PENDING");
+  assert.equal(unknown.resultHash, undefined);
+  assert.equal(unknown.parameters.clientId, undefined);
+  fixture.close();
+  originalOpen = false;
+
+  const store = new MetadataStore(join(fixture.root, "platform.sqlite"));
+  const businessStore = new BusinessQueryStore(join(fixture.root, "business.sqlite"));
+  try {
+    const manager = new DataServiceManager({ store, businessStore, project: PROJECT, now: () => now });
+    await assert.rejects(manager.recheckCall(service.id, unknown.id), { code: "CONSUMPTION_RECEIPT_UNAVAILABLE" });
+    await assert.rejects(manager.invoke("DAPI", service.slug, bearer, {}), { status: 429, code: "RATE_LIMITED" });
+    now += 60_001;
+    const result = await manager.invoke("DAPI", service.slug, bearer, { clientId: "CLIENT-001" });
+    assert.deepEqual(result.data, [{ client_id: "CLIENT-001", holding_market_value: "1500.00" }]);
+    assert.equal(result.service.versionId, service.publishedVersionId);
+    assert.equal(manager.listCalls(service.id).length, 3);
+    assert.equal(store.get("service_call", unknown.id, PROJECT).outcome, "PENDING");
+    assert.equal(store.get("service_call", result.callId, PROJECT).outcome, "SUCCEEDED");
+  } finally {
+    businessStore.close();
+    store.close();
+  }
+});
+
+test("revocation during durable admission stops the scheduled lookup before it reads data", async t => {
+  let applicationId;
+  let actualReads = 0;
+  const fixture = setup({
+    persistAdmission: async () => { fixture.manager.revokeApplication(applicationId); },
+    executeDapi: (version, query) => {
+      actualReads++;
+      return fixture.businessStore.queryAssets(version.snapshotId, query, version.fields);
+    },
+  });
+  t.after(() => { fixture.close(); rmSync(fixture.root, { recursive: true, force: true }); });
+  const service = await publishedDapi(fixture.manager, fixture.releaseRun, {
+    name: "虚构授权查询", slug: "holding-revoked-admission", fields: ["client_id", "holding_market_value"],
+  });
+  const { application, token } = fixture.manager.createApplication({ name: "虚构调用端", serviceIds: [service.id] });
+  applicationId = application.id;
+  const before = actualReads;
+  await assert.rejects(fixture.manager.invoke("DAPI", service.slug, "Bearer " + token, {}), { code: "TOKEN_INVALID" });
+  assert.equal(actualReads, before);
+  const [saved] = fixture.manager.listCalls(service.id);
+  assert.equal(saved.outcome, "FAILED");
+  assert.equal(saved.statusCode, 401);
+  assert.equal(fixture.manager.listCalls(service.id).length, 1);
 });
 
 test("XAPI pins published DAPI versions and composes holdings with cash", async () => {

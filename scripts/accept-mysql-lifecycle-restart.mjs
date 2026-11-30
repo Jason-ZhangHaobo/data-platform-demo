@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -8,7 +9,7 @@ import { readNativeSyncPublication } from "../src/v2/native-sync-publication-cli
 
 const fixtureFile = fileURLToPath(import.meta.url);
 
-async function readLifecycle(client, publishRequest, expected) {
+async function readLifecycle(client, publishRequest, expected, probeId) {
   const read = path => client.request(path);
   const [publication, batches, monitoring, calls, applications, overview] = await Promise.all([
     readNativeSyncPublication({ request: read }, publishRequest),
@@ -52,8 +53,9 @@ async function readLifecycle(client, publishRequest, expected) {
     assert.ok(Number.isFinite(Date.parse(checkedAt)));
     consumption.push(receipt);
   }
-  assert.equal(applications.length, 2);
-  assert.ok(applications.every(app => app.status === "REVOKED"));
+  const historicalApps = applications.filter(app => app.id !== probeId);
+  assert.equal(historicalApps.length, 2);
+  assert.ok(historicalApps.every(app => app.status === "REVOKED"));
   assert.ok(calls.some(call => call.statusCode === 200));
 
   const requestIds = overview.reports.flatMap(report =>
@@ -67,11 +69,15 @@ async function readLifecycle(client, publishRequest, expected) {
     assert.equal(report.source.sourceType, "SERVER_MYSQL");
     assert.deepEqual(report.customers.map(customer => customer.totalAssets).sort(), ["1300.00", "700.00"]);
   }
-  return { publication, batches, events, consumption, applications, calls, reports };
+  return { publication, batches, events, consumption, applications: historicalApps, calls, reports };
 }
 
 export async function verifyMysqlLifecycleRestart({ root, client, stop, publishRequest, expected }) {
   const before = await readLifecycle(client, publishRequest, expected);
+  const probeServices = before.consumption[0].services.filter(item => item.status === "VERIFIED");
+  const { application: probe, token } = await client.request("/data-services/applications", { method: "POST",
+    body: { name: "虚构重启后查询验收", serviceIds: probeServices.map(item => item.serviceId) }, idempotencyKey: randomUUID() });
+  assert.deepEqual(probe.versionGrants, Object.fromEntries(probeServices.map(item => [item.serviceId, item.versionId])));
   await stop();
   // A new process gets the same fixture stores and no upstream credentials.
   const child = fork(fixtureFile, [root], { env: {}, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
@@ -81,21 +87,49 @@ export async function verifyMysqlLifecycleRestart({ root, client, stop, publishR
     assert.ok(Number.isInteger(port) && port > 0);
     assert.equal(pid, child.pid);
     assert.notEqual(pid, process.pid);
-    const recovered = new V2Client({ baseUrl: "http://127.0.0.1:" + port + "/api/v2" });
+    const base = "http://127.0.0.1:" + port + "/api/v2";
+    const recovered = new V2Client({ baseUrl: base });
     const request = (path, options) => {
       assert.equal(options?.method ?? "GET", "GET");
       return recovered.request(path, options);
     };
-    const after = await readLifecycle({ request }, publishRequest, expected);
+    const after = await readLifecycle({ request }, publishRequest, expected, probe.id);
     assert.ok(isDeepStrictEqual(after, before), "Original lifecycle evidence changed after restarting the control plane");
+    const { client_id, holding_market_value, security_count, available_cash, total_assets } = expected.rows[0];
+    const byType = {
+      DAPI: { client_id, holding_market_value, security_count },
+      XAPI: { client_id, holdings: { holding_market_value, security_count }, cash: { available_cash, total_assets } },
+    };
+    const endPoints = [];
+    for (const source of probeServices) {
+      const type = source.serviceType.toLowerCase() + "s";
+      const service = await request("/data-services/" + type + "/" + source.serviceId);
+      const url = base + "/open/" + type + "/" + service.slug + "?page=1&page_size=1";
+      const response = await fetch(url, { headers: { authorization: "Bearer " + token }, signal: AbortSignal.timeout(5000) });
+      assert.equal(response.status, 200);
+      const result = await response.json();
+      assert.equal(result.service.versionId, source.versionId);
+      assert.equal(result.pagination.total, expected.rows.length);
+      assert.deepEqual(result.data, [byType[source.serviceType]]);
+      endPoints.push({ url, callId: result.callId });
+    }
+    const saved = (await request("/data-services/calls")).filter(call => call.applicationId === probe.id);
+    assert.deepEqual(saved.map(call => call.id).sort(), endPoints.map(item => item.callId).sort());
+    assert.ok(saved.every(call => call.outcome === "SUCCEEDED"));
     const [activity] = await Promise.all([
       once(child, "message", { signal: AbortSignal.timeout(10000) }).then(([value]) => value),
       new Promise((ok, reject) => child.send("activity", error => error ? reject(error) : ok())),
     ]);
     assert.deepEqual(activity, { sparkStarts: 0, modelStarts: 0, writes: 0 });
+    const revoked = await recovered.request("/data-services/applications/" + probe.id + "/revoke", { method: "POST",
+      body: {}, idempotencyKey: randomUUID() });
+    assert.equal(revoked.status, "REVOKED");
+    const refused = await fetch(endPoints[0].url, { headers: { authorization: "Bearer " + token }, signal: AbortSignal.timeout(5000) });
+    assert.equal(refused.status, 401);
     return { coldProcessRestart: true, recoveredSparkBatches: after.batches.length,
       recoveredConsumptionBatches: after.consumption.length, recoveredReports: after.reports.length,
       revokedApplicationsRetained: after.applications.length, originalCallReceipts: after.calls.length,
+      postRestartAuthorizedQueries: saved.length, postRestartProbeRevoked: true,
       newSparkStarts: 0, newModelStarts: 0, newBusinessWrites: 0 };
   } finally {
     child.kill();
