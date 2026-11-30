@@ -30,6 +30,10 @@ const canonical = (value) =>
       : value,
   );
 const stableHash = (value) => hash(canonical(value));
+const windowCitation = asset => asset?.streamWindow && ({
+  assetId: asset.id, runId: asset.streamWindow.runId, savepointDigest: asset.streamWindow.savepointDigest,
+  evidenceHash: asset.evidenceHash, rowCount: asset.rowCount,
+});
 const text = (value, name, min = 1, max = 120) => {
   if (
     typeof value !== "string" ||
@@ -411,6 +415,7 @@ export class AssetCatalogManager {
         fields: asset.fields.map((field) => ({ name: field.name, type: field.type })),
         tags: asset.tags,
         ...(asset.syncSource ? {syncSource:asset.syncSource} : {}),
+        ...(asset.streamWindow ? {streamCitation:windowCitation(asset)} : {}),
       })),
       lineage = this.#lineageEdges(inventory).map((edge) => ({
         from: edge.from,
@@ -427,26 +432,28 @@ export class AssetCatalogManager {
       assetIds = Array.isArray(value.assetIds)
         ? [...new Set(value.assetIds.map((id) => assetId(id)))]
         : [];
-    if (!assetIds.length || assetIds.length > 8 || assetIds.some((id) => !known.has(id)))
+    if (!assetIds.length || assetIds.length > 8)
       throw fail(422, "Agent引用了未知或过多资产", "UNKNOWN_AGENT_ASSET");
     const lineageFocusAssetId = value.lineageFocusAssetId
       ? assetId(value.lineageFocusAssetId)
       : assetIds[0];
-    if (!known.has(lineageFocusAssetId))
-      throw fail(422, "Agent血缘焦点资产不存在", "UNKNOWN_AGENT_ASSET");
-    const citations = [];
-    if (context) {
-      const supplied = new Map(context.assets.map(asset => [asset.id, asset]));
-      for (const id of new Set([...assetIds, lineageFocusAssetId])) {
-        const captured = supplied.get(id), current = known.get(id);
-        if (!captured) throw fail(422, "Agent引用了本次未读取的资产", "UNKNOWN_AGENT_ASSET");
-        if (!captured.syncSource) continue;
-        if (stableHash(current.syncSource ?? null) !== stableHash(captured.syncSource))
-          throw fail(409, "引用的同步批次已变化，请重新读取资产元数据", "ASSET_SYNC_CITATION_CHANGED");
-        if (captured.syncSource.status === "VERIFIED") {
-          const {runId, metadataVersionId, targetHash} = captured.syncSource;
-          citations.push({assetId:id, runId, metadataVersionId, targetHash});
-        }
+    const citations = [], streamCitations = [];
+    const supplied = context && new Map(context.assets.map(asset => [asset.id, asset]));
+    for (const id of new Set([...assetIds, lineageFocusAssetId])) {
+      const captured = supplied?.get(id), current = known.get(id), currentWindow = windowCitation(current);
+      if (captured?.streamCitation || currentWindow) {
+        if (!captured?.streamCitation || !currentWindow || stableHash(currentWindow) !== stableHash(captured.streamCitation))
+          throw fail(409, "本次引用的原窗口归档尚未核对一致，请重新读取原资产。", "ASSET_STREAM_CITATION_CHANGED");
+        streamCitations.push(currentWindow);
+      }
+      if (!current) throw fail(422, "Agent引用了未知或过多资产", "UNKNOWN_AGENT_ASSET");
+      if (supplied && !captured) throw fail(422, "Agent引用了本次未读取的资产", "UNKNOWN_AGENT_ASSET");
+      if (!captured?.syncSource) continue;
+      if (stableHash(current.syncSource ?? null) !== stableHash(captured.syncSource))
+        throw fail(409, "引用的同步批次已变化，请重新读取资产元数据", "ASSET_SYNC_CITATION_CHANGED");
+      if (captured.syncSource.status === "VERIFIED") {
+        const {runId, metadataVersionId, targetHash} = captured.syncSource;
+        citations.push({assetId:id, runId, metadataVersionId, targetHash});
       }
     }
     return {
@@ -454,6 +461,7 @@ export class AssetCatalogManager {
       assetIds,
       lineageFocusAssetId,
       ...(citations.length ? {syncCitations:citations} : {}),
+      ...(streamCitations.length ? {streamCitations} : {}),
       caveats: Array.isArray(value.caveats)
         ? value.caveats.slice(0, 6).map((item) => text(item, "边界说明", 2, 240))
         : [],

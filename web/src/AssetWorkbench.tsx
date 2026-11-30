@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createAssetReader, assetSummaryValid, assetDetailValid, assetResourcePath, columnSourceAssetId, annotationKey, annotationValues, annotationDirty, annotationTags, annotationReceiptMatches, reconcileAnnotation, rebaseAnnotation } from "./asset-read";
+import { createAssetReader, assetSummaryValid, assetDetailValid, assetResourcePath, columnSourceAssetId, annotationKey, annotationValues, annotationDirty, annotationTags, annotationReceiptMatches, reconcileAnnotation, rebaseAnnotation, streamCitationValid, streamAssetMatchesCitation, type StreamAssetCitation } from "./asset-read";
 import type { AssetCatalogRead, AssetDetailRead, AnnotationDraft, AnnotationValues } from "./asset-read";
 import {createAnnotationSubmission,annotationRecoveryMarker,annotationRecoveryLocation,assetLocationTarget} from './asset-annotation-submission';
 import {normalizeAnnotationValues} from '../../src/v2/asset-annotation-client.mjs';
@@ -131,6 +131,7 @@ type AgentTask = {
     lineageFocusAssetId: string;
     caveats: string[];
     syncCitations?: {assetId:string;runId:string;metadataVersionId:string;targetHash:string}[];
+    streamCitations?: StreamAssetCitation[];
   };
   error?: string;
   model?: string;
@@ -245,7 +246,10 @@ export function AssetWorkbench({
     executableAssets = assets.filter((asset) => asset.executableMetrics),
     assetKinds = [...new Set([...knownKinds, kind].filter(Boolean))];
   const loadLists = (search?: string, filter?: string) => reader.current?.search(search === undefined ? undefined : { query: search, kind: filter ?? "" }) ?? Promise.resolve(false);
-  const selectAsset = (id: string) => { if (!busy) void reader.current?.select(id); };
+  const selectAsset = (id: string, proof?: (asset:AssetDetail)=>boolean) => {
+    if (!busy) void reader.current?.select(id,proof);
+  };
+  const streamCitations = Array.isArray(agentTask?.insight?.streamCitations) ? agentTask.insight.streamCitations.filter(streamCitationValid) : [];
   function editAnnotation(field: keyof AnnotationValues, value: string) {
     if (!detail || !originalCanWrite || busy === "annotation") return;
     const current = reconcileAnnotation(drafts.current.get(detail.id), detail, detailReady), next = { ...current, values: { ...current.values, [field]: value } };
@@ -449,7 +453,10 @@ export function AssetWorkbench({
       <section className="asset-agent-v2">
         <header><div className="asset-agent-icon-v2"><Bot size={20} /></div><div><span className="eyebrow">DATA AGENT · GROUNDED DISCOVERY</span><h3>找数据、解释口径、看下游影响</h3><p>模型只接收资产摘要、版本绑定关系和已检查的契约摘要；引用未知资产即失败，不读取业务行。</p></div></header>
         <div className="asset-agent-compose-v2"><textarea aria-label="向Data Agent询问数据资产" rows={2} readOnly={!originalCanWrite} value={agentMessage} onChange={(event) => setAgentMessage(event.target.value)} /><button className="button primary" onClick={askAgent} type="button" disabled={!originalCanWrite || !catalogReady || !!busy || pending(agentTask?.status)}>{busy === "agent" || pending(agentTask?.status) ? <LoaderCircle className="spin" size={15} /> : <Send size={15} />}询问资产 Agent</button></div>
-        {agentTask && <div className="asset-agent-answer-v2"><span className={`status-pill ${agentTask.status.toLowerCase()}`}>{statusLabels[agentTask.status] ?? agentTask.status}</span><div><small>原问题：{agentTask.message} · 不随本次检索重新生成</small><strong>{agentTask.insight?.answer ?? agentTask.error ?? "正在分析资产关系…"}</strong>{agentTask.insight?.caveats.map((item) => <p key={item}>边界：{item}</p>)}{agentTask.usage?.total_tokens && <small>{agentTask.model} · {agentTask.usage.total_tokens} Token</small>}</div><div className="asset-citations-v2">{agentTask.insight?.syncCitations?.map(citation => <small key={citation.assetId}>回答引用 {citation.assetId} · 同步批次 {citation.runId.slice(0,8)}</small>)}{agentTask.insight?.assetIds.map((id) => <button type="button" disabled={!!busy} key={id} onClick={() => { selectAsset(id); setTab("lineage"); }}>查看当前资产 {id}<ChevronRight size={12} /></button>)}</div></div>}
+        {agentTask && <div className="asset-agent-answer-v2"><span className={`status-pill ${agentTask.status.toLowerCase()}`}>{statusLabels[agentTask.status] ?? agentTask.status}</span><div><small>原问题：{agentTask.message} · 不随本次检索重新生成</small><strong>{agentTask.insight?.answer ?? agentTask.error ?? "正在分析资产关系…"}</strong>{agentTask.insight?.caveats.map((item) => <p key={item}>边界：{item}</p>)}{agentTask.usage?.total_tokens && <small>{agentTask.model} · {agentTask.usage.total_tokens} Token</small>}</div><div className="asset-citations-v2">{agentTask.insight?.syncCitations?.map(citation => <small key={citation.assetId}>回答引用 {citation.assetId} · 同步批次 {citation.runId.slice(0,8)}</small>)}{streamCitations.map(citation => <button type="button" key={citation.assetId} disabled={!!busy}
+          onClick={() => { selectAsset(citation.assetId,value=>streamAssetMatchesCitation(value,citation)); setTab("lineage"); }}>
+          核对原窗口 · {citation.rowCount} 条 · {citation.runId.slice(0,8)}<ChevronRight size={12}/>
+        </button>)}{agentTask.insight?.assetIds.filter(id=>!streamCitations.some(citation=>citation.assetId===id)).map((id) => <button type="button" disabled={!!busy} key={id} onClick={() => { selectAsset(id); setTab("lineage"); }}>查看当前资产 {id}<ChevronRight size={12} /></button>)}</div></div>}
         <small>{catalogReady?`${agentTasks.length}次受治理问答`:"问答目录尚未确认"} · 不自动修改资产</small>
       </section>
 

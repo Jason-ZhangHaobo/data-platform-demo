@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createAssetReader, assetSummaryValid, assetDetailValid, columnSourceAssetId, annotationKey, annotationDirty, annotationTags, annotationReceiptMatches, reconcileAnnotation, rebaseAnnotation } from "../../web/src/asset-read.ts";
+import { createAssetReader, assetSummaryValid, assetDetailValid, streamCitationValid, streamAssetMatchesCitation, columnSourceAssetId, annotationKey, annotationDirty, annotationTags, annotationReceiptMatches, reconcileAnnotation, rebaseAnnotation } from "../../web/src/asset-read.ts";
 
 const asset = (id="fixture:positions", patch={}) => ({id,kind:"FIXTURE_TABLE",name:id,businessName:"虚构持仓",system:"证券实验室",domain:"财富管理",description:"虚构证券持仓说明",status:"READY",fields:[],tags:["持仓"],evidenceHash:"a".repeat(64),executableMetrics:false,...patch});
 const detail = (id="fixture:positions", patch={}) => ({...asset(id),lineage:{focusAssetId:id,nodes:[asset(id)],edges:[]},metrics:[],standards:[],...patch});
@@ -67,6 +67,34 @@ test("real-time window details bind their snapshot identifiers and savepoint",()
  assert.equal(assetDetailValid(current,id),true);
  assert.equal(assetDetailValid({...current,streamWindow:{...streamWindow,savepointDigest:"unknown"}},id),false);
  assert.equal(assetDetailValid({...current,versionId:"unrelated"},id),false);
+});
+test("opening an Agent citation only accepts the cited snapshot through filters and refreshes",async()=>{
+ const runId="11111111-1111-4111-8111-111111111111",id="stream-window:"+runId;
+ const citation={assetId:id,runId,evidenceHash:"a".repeat(64),savepointDigest:"b".repeat(64),rowCount:32};
+ const original=detail(id,{kind:"STREAM_WINDOW_SNAPSHOT",status:"VERIFIED",rowCount:32,versionId:runId,
+   streamWindow:{runId,savepointDigest:citation.savepointDigest}});
+ const changed={...original,evidenceHash:"c".repeat(64)};
+ let returned=changed;
+ const f=fixture(path=>path===`/assets/${id}`?Promise.resolve(returned):normal(path));
+ assert.equal(streamCitationValid(citation),true);
+ assert.equal(streamCitationValid({...citation,evidenceHash:{toString:null}}),false);
+ assert.equal(await f.reader.select(id),true);
+ assert.equal(await f.reader.select(id,value=>streamAssetMatchesCitation(value,citation)),false);
+ assert.equal(f.details.at(-2).value,undefined);
+ assert.equal(f.details.at(-1).value,undefined);
+ assert.equal(f.reader.confirmDetail(id,changed),false);
+ await f.reader.search({query:"别的资产",kind:""});
+ await Promise.resolve();
+ assert.equal(f.details.at(-1).id,id);
+ assert.equal(f.details.at(-1).state,"ERROR");
+ returned=original;
+ assert.equal(await f.reader.refreshDetail(),true);
+ assert.equal(f.details.at(-1).value.evidenceHash,citation.evidenceHash);
+ returned=changed;
+ assert.equal(await f.reader.refreshDetail(),false);
+ assert.equal(f.details.at(-1).value.evidenceHash,citation.evidenceHash);
+ assert.equal(await f.reader.select(id),true);
+ assert.equal(f.details.at(-1).value.evidenceHash,changed.evidenceHash);
 });
 test("a frozen position field opens the exact input snapshot referenced by the publication",()=>{
  const batch="00000000-0000-4000-8000-000000000001",current="dataset:sync-holdings:"+batch,input="snapshot:sync-holdings:"+batch;
