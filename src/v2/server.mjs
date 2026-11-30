@@ -8,6 +8,8 @@ import { validSyncRunRequestKey } from "./sync-run-request.mjs";
 import {buildInputEvidence} from './input-evidence.mjs';
 import {changeHash} from './csv-changelog.mjs';
 import {mysqlMirrorMode} from './sync-standard-receipt.mjs';
+import {isMemberSecurityPath,memberSecurityScopes,memberSecurityScopePath,memberSecurityQueryPath,
+  requireMemberSecurityScope,restrictMemberSecurityReader} from './member-security.mjs';
 import {createQualityArchiveSource,qualityArchiveSelection} from './quality-source.mjs';
 import {frozenSchedulePreview} from './frozen-schedule-preview.mjs';
 import {runBudgetedPlanning} from './budgeted-planning.mjs';
@@ -290,6 +292,10 @@ const terminal = new Set([
 export function createV2Server(options = {}) {
   const env = options.env ?? process.env,
     root = options.root ?? process.cwd();
+  const memberScopes=memberSecurityScopes(env);
+  if (memberScopes && (options.ingress?.status.publicReadOnly !== true ||
+      options.ingress.status.publicHttpEnabled !== true || options.ingress.status.memberSecurityEnabled !== true))
+    throw Error("受邀数据范围只支持已启用的公开只读入口");
   if (env.V2_FC_PUBLIC_WRITE_SCOPE === "SERVICE_CONSUMPTION_ONLY" &&
       (env.V2_LOCAL_DEVELOPMENT !== "false" || env.V2_PROVISIONING_ONLY !== "true" ||
        env.V2_PRIVATE_SMOKE_ENABLED !== "true" || env.V2_PRIVATE_DATA_SERVICES_ENABLED !== "true"))
@@ -1964,6 +1970,8 @@ export function createV2Server(options = {}) {
       // This admitted HTTP read serves built-in fixtures independent of project state.
       if (isPublicContextRead(req, ingressChannel)) return json(res, 200, fixtureContexts());
       if (typeof persistence.refresh === "function") await persistence.refresh();
+      if (memberScopes)
+        restrictMemberSecurityReader(memberScopes,auth.sessionFromHeaders(req.headers),path);
       if (reportRoute && !workspaceReadActor(req))
         throw Object.assign(fail(401,"请使用原报表账号登录"),{code:"AUTHENTICATION_REQUIRED"});
       const includeSession = method === "GET" && path === "/api/v2/status" &&
@@ -3453,6 +3461,25 @@ export function createV2Server(options = {}) {
             security.policyDetail(policy.id),
           );
         }
+      }
+      if (isMemberSecurityPath(path)) {
+        if (!publicReadOnly || !memberScopes || req.headers["x-actor-id"] !== undefined || req.headers.authorization !== undefined)
+          throw Object.assign(fail(403,"受邀数据页需要有效的网站会话"),{code:"MEMBER_SECURITY_SESSION_REQUIRED"});
+        if (url.searchParams.size || (path===memberSecurityScopePath ? method!=="GET" : method!=="POST"))
+          throw fail(422,"受邀数据页只接受分配的查询和导出参数");
+        const body=method==="POST"?await readBody(req):undefined;
+        const session=method==="GET"?auth.sessionFromHeaders(req.headers):auth.requireMutation(req.headers,path);
+        const scope=requireMemberSecurityScope(memberScopes,session,PROJECT,options.now?.()??Date.now());
+        res.setHeader("Cache-Control","no-store");
+        if (path===memberSecurityScopePath)
+          return json(res,200,{actorId:session.user.id,assetId:scope.assetId,expiresAt:scope.expiresAt});
+        if (!body || typeof body!=="object" || Array.isArray(body) ||
+            (path===memberSecurityQueryPath ? Object.keys(body).length!==0 :
+              Object.keys(body).length!==1 || !Object.hasOwn(body,"previewAuditId")))
+          throw fail(422,"受邀查询使用原分配范围，导出只接受预览编号");
+        return json(res,200,path===memberSecurityQueryPath
+          ? security.memberQuery(session.user,scope)
+          : security.memberExport(session.user,scope,body.previewAuditId));
       }
       const securityQuery = path.match(
         /^\/api\/v2\/security\/query\/([^/]+)(\/export)?$/,

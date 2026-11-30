@@ -33,3 +33,11 @@ M4e只证明本机策略语义。邀请登录、密码/OIDC、会话完整性、
 CSV 从已过滤和脱敏的行生成。禁止字段不进入文件，文本按可安全打开的 CSV 字面值编码。导出单独写审计，关联原查询编号，记录行数、脱敏字段、文件大小和摘要。审计只含元数据，导出正文透过本机回环返回并禁止缓存。
 
 CLI 用 `shuduo security export --asset-id ASSET --actor-id PERSONA --preview-audit-id ID --out-file PATH` 保存本机文件。MCP 的 `security_export_csv` 使用同一预览约束。浏览器、CLI 和 MCP 都核对回执及文件字节摘要。当前使用本机合成身份及证券数据；受邀公网导出另行验收。
+
+## 受邀账号的持仓查询与导出
+
+受邀数据页使用 `/v2/?module=member-data`。已有受邀账号登录后，可查询分配给自己的虚构客户持仓，在原预览上导出同一可见范围。客户号、持仓号按服务器规则脱敏，未获准字段不进入查询和文件。会话退出、过期或数据范围过期时，页面必须重新确认权限。
+
+能力明确配置后才启用，仅支持已有邀请账号的只读入口。服务器由已核验的项目会话及账号分配决定一张样例落地表、一个客户和到期时间。配置为 `V2_INVITED_SECURITY_SCOPES`，由部署方提供 `userId`、`assetId`、`clientId`、`expiresAt` 的数组。启用时，VIEWER 会话的业务入口限定为受邀数据页，管理、原始目标行和其他业务接口拒绝。
+
+CLI 的 `security member-scope`、`security member-query` 和 `security member-export --preview-audit-id ID --out-file PATH` 使用项目已有会话文件。MCP 对应 `member_security_scope`、`member_security_query` 和 `member_security_export`。查询范围不能由请求提交。独立日志记录访问决定和导出摘要，只包含审计元数据。

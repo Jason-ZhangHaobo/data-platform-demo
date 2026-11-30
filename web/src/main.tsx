@@ -71,6 +71,7 @@ const DeliveryWorkbench = lazy(async () => ({ default: (await import("./Delivery
 const AssetWorkbench = lazy(async () => ({ default: (await import("./AssetWorkbench")).AssetWorkbench }));
 const QualityWorkbench = lazy(async () => ({ default: (await import("./QualityWorkbench")).QualityWorkbench }));
 const SecurityWorkbench = lazy(async () => ({ default: (await import("./SecurityWorkbench")).SecurityWorkbench }));
+const MemberSecurity = lazy(() => import("./MemberSecurityWorkbench").then(m=>({default:m.MemberSecurityWorkbench})));
 const ReportsWorkbench = lazy(async () => ({ default: (await import("./ReportsWorkbench")).ReportsWorkbench }));
 const OperationsWorkbench = lazy(async () => ({ default: (await import("./OperationsWorkbench")).OperationsWorkbench }));
 const AgentReportHistory = lazy(() => import("./AgentReportHistory").then(module => ({ default: module.AgentReportHistory })));
@@ -2222,7 +2223,11 @@ function App() {
     </div>
   );
 }
-const mount = () => createRoot(document.getElementById("root")!).render(<WorkbenchBoundary><App /></WorkbenchBoundary>);
+const mount = () => createRoot(document.getElementById("root")!).render(<WorkbenchBoundary>{
+  new URLSearchParams(location.search).get("module")==="member-data"
+    ? <Suspense fallback={<p role="status">正在加载受邀数据…</p>}><MemberSecurity api={requestApi}/></Suspense>
+    : <App />
+}</WorkbenchBoundary>);
 if (document.querySelector("#root .agent-startup-preview")) {
   void import("./AgentStartupPreview").then(module => { opening = module; }).then(mount, mount);
 } else mount();

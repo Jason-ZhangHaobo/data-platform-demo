@@ -8,6 +8,7 @@ import { serveV2Static } from "./static-response.mjs";
 const cloudIngress = env => createFcIngress({
   publicHttpEnabled: env.V2_FC_PUBLIC_HTTP_ENABLED === "true",
   publicReadOnly: env.V2_FC_PUBLIC_READ_ONLY !== "false",
+  memberSecurityEnabled: env.V2_INVITED_SECURITY_SCOPES !== undefined,
 });
 const loadApplicationModule = () => import("./cloud-application.mjs");
 
