@@ -176,6 +176,30 @@ test('archived MySQL full holdings use the original receipt, mapped rows and col
   assert.deepEqual(readSyncSqlInput({...f.resources,actorId,binding}),first.context);
 });
 
+test('a MySQL incremental archive proves rows retained from an earlier committed source read', async t => {
+  const f = await setup(t), {ingestion} = f.resources;
+  const delta = ingestion.createTask({name:'原批次按键增量',sourceId:f.source.id,targetTable:'raw_positions',
+    mode:'INCREMENTAL_UPSERT',mapping:f.mapping,keyFields:['position_id']});
+  const [preserved] = f.rows.splice(0,1);
+  f.rows[0].amount_rmb = '625.25';
+  const receipt = await ingestion.runServerMysqlTask(delta.id);
+  assert.equal(receipt.finalCount, receipt.readCount+1);
+  const original = () => archivedSyncSqlInput(f.resources,delta.id,receipt.id);
+  const archive = original();
+  assert.equal(archive.syncMode,'INCREMENTAL_UPSERT');
+  assert.equal(archive.retainedRows,1);
+  assert.ok(archive.context.tables.find(table=>table.name==='positions').rows.some(row=>row[0]===preserved.position_id));
+  f.rows[0].amount_rmb = '7000.00';
+  await ingestion.runServerMysqlTask(f.task.id);
+  const reads = f.reads();
+  assert.deepEqual(original(),archive);
+  const binding = freezeSyncSqlInput({...f.resources,actorId:'local-engineer',selection:archive.selection,current:archive});
+  f.app.landingStore.db.prepare('DELETE FROM landing_run_receipts WHERE run_id=?').run(f.run.id);
+  assert.throws(original,{code:'SYNC_SQL_MYSQL_RETAINED_ROWS_UNVERIFIED'});
+  assert.deepEqual(readSyncSqlInput({...f.resources,actorId:'local-engineer',binding}),archive.context);
+  assert.equal(f.reads(),reads);
+});
+
 test('MySQL archives require a real retained receipt and matching source, task configuration and revision', async t=>{
   const f=await setup(t), {store,landingStore}=f.resources;
   const rejected={code:'SYNC_SQL_ARCHIVE_UNAVAILABLE'};

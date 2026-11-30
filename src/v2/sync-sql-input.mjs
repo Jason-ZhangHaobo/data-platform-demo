@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { getContext } from "./context.mjs";
 import { ingestionSchemaHash } from "./ingestion.mjs";
-import { mysqlArchiveMetadataMatches, mysqlArchiveRunMatches } from "./mysql-holdings-archive.mjs";
+import { mysqlArchiveMetadataMatches, mysqlArchiveRunMatches, mysqlRetainedRowsVerified } from "./mysql-holdings-archive.mjs";
 import { checkedSyncSqlInputMetadata } from "./sync-sql-output-schema-client.mjs";
 import { equalValidationNumber } from "./validation-number.mjs";
 import {syncSqlSelectionFromBinding,archivedSyncInputKind,materializedSyncInputKind} from './sync-sql-selection.mjs';
@@ -222,7 +222,8 @@ function readInputMetadata(resources, binding, actorId) {
     if (binding.kind !== archivedSyncInputKind || sync.landingSnapshotHash !== binding.landingSnapshotHash ||
         !mysqlArchiveRunMatches(resources, task, sync, frozen)) return null;
     try {
-      if (ingestion?.retainedRunSnapshot(task.id, sync.id).status !== "VERIFIED") return null;
+      const retained = ingestion?.retainedRunSnapshot(task.id, sync.id, {includeMysqlOrigins:true});
+      if (retained?.status !== "VERIFIED" || !mysqlRetainedRowsVerified(resources, task, sync, retained)) return null;
     } catch { return null; }
   } else if (task.sourceType !== "LOCAL_CSV" || sync.sourceHash !== frozen.contentHash) return null;
   const source = read("ingestion_source", task.sourceId);

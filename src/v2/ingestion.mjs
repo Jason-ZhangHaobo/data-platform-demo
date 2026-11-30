@@ -1,6 +1,6 @@
 import {changelogMode,normalizeChangeConfig,changeSpecHash,initializeChangeTables,inspectChangeState,prepareChangeEvents,assertChangeStart,applyChangeEvents,changeStateHash,changeHash} from './csv-changelog.mjs';
 import {ingestionWatermark} from './ingestion-watermark.mjs';
-import { buildSyncSnapshot, checkedSyncSnapshot, syncSnapshotLimits } from './sync-run-snapshot.mjs';
+import { buildSyncSnapshot, checkedSyncSnapshot, syncLandingRows, syncSnapshotDigest, syncSnapshotLimits } from './sync-run-snapshot.mjs';
 import {
   checkedStandardSyncReceipt, mysqlMirrorMode, standardLandingOutput, standardRunRequestHash,
   standardSyncReceiptProtocol, syncLandingBinding, verifyStandardRunReceipt,
@@ -355,12 +355,18 @@ export class LandingStore {
       if (standardExecution) {
         if (mirror && snapshotReceipt?.snapshotStatus !== 'RETAINED')
           throw fail(409, '镜像历史快照已达留存上限，本次目标未改变', 'MYSQL_MIRROR_ARCHIVE_REQUIRED');
+        const trackOrigins = standardExecution.sourceType === 'SERVER_MYSQL' && mode === 'INCREMENTAL_UPSERT' &&
+          target === 'raw_positions' && finalRows.length <= 500 && snapshotReceipt?.snapshotStatus === 'RETAINED';
+        const retainedRows = trackOrigins ? finalRows.filter(row => row.sourceHash !== sourceHash) : [];
+        const retainedRowOrigins = trackOrigins ? syncLandingRows(retainedRows).map((row,index) =>
+          ({ rowHash:syncSnapshotDigest(row), sourceHash:retainedRows[index].sourceHash })) : undefined;
         const receipt = { protocol: standardSyncReceiptProtocol, runId, targetTable: target, binding: snapshotBinding,
           mode, sourceType: standardExecution.sourceType, requestHash: standardExecution.requestHash,
           landedAt: new Date(standardExecution.now()).toISOString(), readCount: rows.length,
           inserted, updated, unchanged, deleted, finalCount: finalRows.length, targetHash, ...snapshotReceipt,
           ...(mirror ? { sourceIdentity: mysqlMirror.sourceIdentity } : {}),
           ...(contractCheckId ? { contractCheckId } : {}),
+          ...(retainedRowOrigins ? { retainedRowOrigins } : {}),
           ...(standardExecution.watermark === undefined ? {} : { watermark: standardExecution.watermark }) };
         const row = { run_id: runId, target_table: target, payload: canonical(receipt), receipt_hash: stableHash(receipt) };
         checkedStandardSyncReceipt(row, snapshotBinding.projectId);
@@ -1439,18 +1445,19 @@ export class IngestionManager {
     return this.landingStore.readTable(targetTable);
   }
 
-  retainedRunSnapshot(taskId,runId) {
+  retainedRunSnapshot(taskId,runId,{includeMysqlOrigins=false}={}) {
     const task=this.#task(taskId),run=this.store.get('offline_sync_run',runId,this.project);
     if (!run || run.taskId!==task.id) throw fail(404,'同步运行不存在','SYNC_RUN_NOT_FOUND');
     if (run.status!=='SUCCEEDED'||run.actualExecution!==true) throw fail(409,'只有实际成功的批次可核对落地快照','SYNC_RUN_NOT_SUCCEEDED');
     if (run.configHash!==task.configHash||run.sourceRevisionId!==task.sourceRevisionId||run.metadataVersionId!==task.metadataVersionId||run.targetTable!==task.targetTable)
       throw fail(409,'运行与原任务版本不一致','SYNC_SNAPSHOT_MISMATCH');
-    this.#standardReceipt(task, run);
+    const proof=this.#standardReceipt(task, run);
     const summary={taskId:task.id,runId:run.id,targetTable:run.targetTable,rowCount:run.finalCount,targetHash:run.targetHash};
     if (run.snapshotStatus!=='RETAINED') return {...summary,status:'NOT_RETAINED',reason:run.snapshotStatus==='NOT_RETAINED_LIMIT'?'RETENTION_LIMIT':'LEGACY_RUN'};
     const value=this.landingStore.readRunSnapshot({runId,targetTable:task.targetTable,binding:syncLandingBinding(task, this.project, run.sourceHash),
       targetHash:run.targetHash,rowCount:run.finalCount,snapshotHash:run.landingSnapshotHash});
-    return {...summary,status:'VERIFIED',integrityVerified:true,snapshotHash:run.landingSnapshotHash,createdAt:value.createdAt,rows:value.rows};
+    return {...summary,status:'VERIFIED',integrityVerified:true,snapshotHash:run.landingSnapshotHash,createdAt:value.createdAt,rows:value.rows,
+      ...(includeMysqlOrigins&&proof?.retainedRowOrigins?{retainedRowOrigins:proof.retainedRowOrigins}:{})};
   }
 
   previewRunSnapshot(taskId,runId,{page=1,pageSize=50}={}) {

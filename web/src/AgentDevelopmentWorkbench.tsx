@@ -915,8 +915,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
             {derivationActive && <p>目标口径在上方变更草稿中选择；下方展示其已登记定义与数据结构。</p>}
             {context?.validationFamily&&<small>已登记口径 · {context.validationFamily.name} · V{context.validationFamily.definitionVersion}</small>}
             {maySelectSync && <div className="agent-dev-notice agent-dev-sync-input">
-              <strong>{selectedSync?.kind===archivedSyncInputKind ? `已选择 ${syncOffer?.sourceType==="SERVER_MYSQL"?"MySQL":"CSV"} 全量持仓快照` : selectedSync ? "已选择同步持仓" : syncRequested ? "同步持仓待确认" : "持仓输入 · 登记样例"}</strong>
+              <strong>{selectedSync?.kind===archivedSyncInputKind ? `已选择 ${syncOffer?.syncMode==="INCREMENTAL_UPSERT"?"MySQL 增量":syncOffer?.sourceType==="SERVER_MYSQL"?"MySQL 全量":"CSV 全量"}持仓快照` : selectedSync ? "已选择同步持仓" : syncRequested ? "同步持仓待确认" : "持仓输入 · 登记样例"}</strong>
               {selectedSync && <p>同步批次 {selectedSync.runId.slice(0,8)} · 元数据 {syncOffer?.metadataVersionId.slice(0,8)} · {syncOffer?.rowCount} 行。账户与现金使用登记样例。</p>}
+              {selectedSync && syncOffer?.syncMode==="INCREMENTAL_UPSERT" && <p>整表快照内有 {syncOffer.retainedRows} 行来自已核对的原同步批次。</p>}
               {selectedSync && syncOffer?.verifiedCurrency==="CNY" && <p>币种逐行核验为 CNY。SQL 使用七个已登记的持仓字段。</p>}
               {selectedSync?.kind===archivedSyncInputKind&&syncOffer&&<details className="agent-sync-origin"><summary>查看批次来源</summary><dl>
                 <div><dt>同步任务</dt><dd><code>{syncOffer.taskId}</code></dd></div>

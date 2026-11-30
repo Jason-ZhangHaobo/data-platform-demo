@@ -12,10 +12,12 @@ const validDate = value => typeof value === 'string' && Number.isFinite(Date.par
 function validProof(proof, rows) {
   if (proof === undefined) return true; // The original full CSV replay uses the v1 input fields alone.
   if (proof?.protocol === 'shuduo-mysql-archive-input-proof/v1') {
+    const incremental = proof.mode === 'INCREMENTAL_UPSERT';
     return exact(proof, ['protocol','scope','sourceType','mode','targetTable','syncTaskId','landingReceiptHash',
-      'landingSnapshotHash','targetRows','upstreamCoverageVerified']) &&
-      proof.scope === 'RETAINED_MYSQL_FULL_SNAPSHOT' && proof.sourceType === 'SERVER_MYSQL' &&
-      proof.mode === 'FULL' && proof.targetTable === 'raw_positions' &&
+      'landingSnapshotHash','targetRows','upstreamCoverageVerified',...(incremental?['retainedRows']:[])]) &&
+      proof.sourceType === 'SERVER_MYSQL' && proof.targetTable === 'raw_positions' &&
+      (incremental?proof.scope==='RETAINED_MYSQL_UPSERT_SNAPSHOT'&&Number.isInteger(proof.retainedRows)&&
+        proof.retainedRows>=0&&proof.retainedRows<=rows:proof.mode==='FULL'&&proof.scope==='RETAINED_MYSQL_FULL_SNAPSHOT') &&
       uuid(proof.syncTaskId) && sha(proof.landingReceiptHash) && sha(proof.landingSnapshotHash) &&
       rows > 0 && proof.targetRows === rows && proof.upstreamCoverageVerified === false;
   }

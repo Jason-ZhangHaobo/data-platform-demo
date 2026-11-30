@@ -119,6 +119,9 @@ function checkedSyncedPositions(value) {
   const selection = parseSyncSqlSelection(value?.selection);
   if (value?.contextId !== "holdings-t1" ||
       value.sourceType !== undefined && (selection.kind !== archivedSyncInputKind || value.sourceType !== "SERVER_MYSQL") ||
+      value.syncMode !== undefined && (value.sourceType !== "SERVER_MYSQL" || value.syncMode !== "INCREMENTAL_UPSERT" ||
+        !Number.isInteger(value.retainedRows) || value.retainedRows<0 || value.retainedRows>value.rowCount) ||
+      value.retainedRows !== undefined && value.syncMode === undefined ||
       ![selection.runId, value.taskId, value.sourceRevisionId, value.metadataVersionId].every(id => matches(identifier,id)) ||
       !matches(digest,selection.targetHash) || !Number.isInteger(value.rowCount) || value.rowCount < (selection.kind===materializedSyncInputKind?0:1) || value.rowCount > 500 ||
       value.verifiedCurrency !== undefined && value.verifiedCurrency !== "CNY")
@@ -126,7 +129,8 @@ function checkedSyncedPositions(value) {
   if(selection.kind&&selection.taskId!==value.taskId)throw Error('原持仓批次与任务未核对一致');
   return { contextId:value.contextId, selection,
     taskId:value.taskId,sourceRevisionId:value.sourceRevisionId,metadataVersionId:value.metadataVersionId,rowCount:value.rowCount,
-    ...(value.sourceType && {sourceType:value.sourceType}), ...(value.verifiedCurrency === "CNY" ? {verifiedCurrency:"CNY"} : {}) };
+    ...(value.sourceType && {sourceType:value.sourceType}), ...(value.syncMode ? {syncMode:value.syncMode,retainedRows:value.retainedRows} : {}),
+    ...(value.verifiedCurrency === "CNY" ? {verifiedCurrency:"CNY"} : {}) };
 }
 
 export async function readSyncSqlArchives(client) {
@@ -135,11 +139,12 @@ export async function readSyncSqlArchives(client) {
     throw Error('原同步批次目录未确认');
   const seen=new Set();
   return value.candidates.map(candidate=>{
-    const {taskId,runId,targetHash,landingSnapshotHash,taskName,rowCount,finishedAt,verification,sourceType}=candidate??{};
+    const {taskId,runId,targetHash,landingSnapshotHash,taskName,rowCount,finishedAt,verification,sourceType,syncMode}=candidate??{};
     parseSyncSqlSelection({kind:'SYNC_RUN_ARCHIVE_V1',targetTable:'raw_positions',taskId,runId,targetHash,landingSnapshotHash});
     if(seen.has(runId)||typeof taskName!=='string'||taskName.length>100||!taskName.trim()||!Number.isInteger(rowCount)||rowCount<1||rowCount>500||!Number.isFinite(Date.parse(finishedAt))||verification!=='REQUIRES_CHECK')throw Error('原同步批次目录不完整');
     if(sourceType!==undefined && sourceType!=='SERVER_MYSQL') throw Error('原同步批次来源未确认');
-    seen.add(runId);return {taskId,runId,targetHash,landingSnapshotHash,taskName,rowCount,finishedAt,verification,...(sourceType && {sourceType})};
+    if(syncMode!==undefined && (sourceType!=='SERVER_MYSQL'||syncMode!=='INCREMENTAL_UPSERT'))throw Error('原同步批次模式未确认');
+    seen.add(runId);return {taskId,runId,targetHash,landingSnapshotHash,taskName,rowCount,finishedAt,verification,...(sourceType && {sourceType}),...(syncMode?{syncMode}:{})};
   });
 }
 export async function readArchivedSyncedPositions(client,expected) {
@@ -149,6 +154,7 @@ export async function readArchivedSyncedPositions(client,expected) {
   const offer=checkedSyncedPositions(await client.request(`/development/synced-positions/archives/${expected.taskId}/${expected.runId}`));
   if(offer.selection.kind!=='SYNC_RUN_ARCHIVE_V1'||offer.taskId!==expected.taskId||offer.selection.runId!==expected.runId||
     expectedType!==undefined && expectedType!==(offer.sourceType??'LOCAL_CSV') ||
+    expected.syncMode!==undefined && expected.syncMode!==offer.syncMode ||
     expected.rowCount!==undefined && expected.rowCount!==offer.rowCount ||
     ['targetHash','landingSnapshotHash'].some(field=>expected[field]!==undefined&&expected[field]!==offer.selection[field]))throw Error('原持仓批次或快照摘要已变化，未自动替换');
   return offer;

@@ -52,6 +52,7 @@ export function checkedStandardSyncReceipt(row, projectId) {
   if (mirror) fields.push('sourceIdentity');
   if (Object.hasOwn(value, 'watermark')) fields.push('watermark');
   if (Object.hasOwn(value, 'contractCheckId')) fields.push('contractCheckId');
+  if (Object.hasOwn(value, 'retainedRowOrigins')) fields.push('retainedRowOrigins');
   if (
     !exact(value, fields) || value.protocol !== standardSyncReceiptProtocol ||
     !matches(value.runId, uuid) || value.runId !== row.run_id ||
@@ -75,6 +76,12 @@ export function checkedStandardSyncReceipt(row, projectId) {
     (Object.hasOwn(value, 'watermark') && typeof value.watermark !== 'string') ||
     (Object.hasOwn(value, 'contractCheckId') &&
       (!matches(value.contractCheckId, uuid) || mirror || value.sourceType !== 'SERVER_MYSQL')) ||
+    (Object.hasOwn(value, 'retainedRowOrigins') &&
+      (value.mode !== 'INCREMENTAL_UPSERT' || value.sourceType !== 'SERVER_MYSQL' || value.targetTable !== 'raw_positions' || !retained ||
+        value.finalCount > 500 || !Array.isArray(value.retainedRowOrigins) || value.retainedRowOrigins.length !== value.finalCount - value.readCount ||
+        value.retainedRowOrigins.some(row => !exact(row,['rowHash','sourceHash']) ||
+          !matches(row.rowHash,digest) || !matches(row.sourceHash,digest) || row.sourceHash === binding.sourceHash) ||
+        new Set(value.retainedRowOrigins.map(row => row.rowHash)).size !== value.retainedRowOrigins.length)) ||
     !matches(row.receipt_hash, digest) || syncSnapshotDigest(value) !== row.receipt_hash
   ) throw invalid();
   return { ...value, receiptHash: row.receipt_hash };

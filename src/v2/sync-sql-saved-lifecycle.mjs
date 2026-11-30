@@ -70,13 +70,15 @@ function verifyMysqlPackageInput({store, project, ingestion}, input, context) {
   // The standard landing receipt binds this hash of the bounded read. The
   // upstream table may have changed; this check uses only the retained batch.
   const run = store.get('offline_sync_run', input.runId, project);
+  const incremental = archive.syncMode === 'INCREMENTAL_UPSERT';
   return {syncRunId:run.id, metadataVersionId:input.metadataVersionId, sourceRevisionId:input.sourceRevisionId,
     snapshotHash:input.snapshotHash, contentHash:run.sourceHash, targetHash:run.targetHash,
     rows:input.rowCount, finishedAt:run.finishedAt,
-    proof:{protocol:'shuduo-mysql-archive-input-proof/v1', scope:'RETAINED_MYSQL_FULL_SNAPSHOT',
-      sourceType:'SERVER_MYSQL', mode:'FULL', targetTable:input.targetTable, syncTaskId:input.taskId,
+    proof:{protocol:'shuduo-mysql-archive-input-proof/v1', scope:incremental?'RETAINED_MYSQL_UPSERT_SNAPSHOT':'RETAINED_MYSQL_FULL_SNAPSHOT',
+      sourceType:'SERVER_MYSQL', mode:incremental?'INCREMENTAL_UPSERT':'FULL', targetTable:input.targetTable, syncTaskId:input.taskId,
       landingReceiptHash:run.landingReceiptHash, landingSnapshotHash:input.landingSnapshotHash,
-      targetRows:input.rowCount, upstreamCoverageVerified:false}};
+      targetRows:input.rowCount, upstreamCoverageVerified:false,
+      ...(incremental?{retainedRows:archive.retainedRows}:{})}};
 }
 
 // A package input check is usable before publication and never attests lifecycle completion.

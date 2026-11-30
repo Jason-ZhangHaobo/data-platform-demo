@@ -7663,8 +7663,8 @@ export function createV2Server(options = {}) {
         if(!actor||session&&!session.permissions.some(permission=>['*','DEVELOPMENT','INGESTION'].includes(permission)))throw fail(403,'请使用工程师身份核对原持仓批次');
         if(url.searchParams.size)throw fail(422,'原批次只接受确切任务与运行编号');
         if(!archivedPositions[1])return json(res,200,{protocol:'shuduo-sync-sql-archives/v1',readOnly:true,candidates:syncSqlArchiveCandidates(syncSqlResources)});
-        const {selection,source,sourceType,verifiedCurrency}=archivedSyncSqlInput(syncSqlResources,archivedPositions[1],archivedPositions[2]);
-        return json(res,200,{selection,...source,sourceType,contextId:syncSqlContextId,verifiedCurrency});
+        const {selection,source,sourceType,verifiedCurrency,syncMode,retainedRows}=archivedSyncSqlInput(syncSqlResources,archivedPositions[1],archivedPositions[2]);
+        return json(res,200,{selection,...source,sourceType,contextId:syncSqlContextId,verifiedCurrency,syncMode,retainedRows});
       }
       if (method === "GET" && path === "/api/v2/development/synced-positions") {
         requireSyncSqlLocal(req);
