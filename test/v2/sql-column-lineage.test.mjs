@@ -100,12 +100,42 @@ test('ranked holdings expose window partition and ordering sources alongside the
     assert.equal(summary.clauses.find(item => item.kind === 'WINDOW_ORDER').expression, undefined);
     assert.equal(summary.clauses.find(item => item.kind === 'WINDOW_ORDER').sources.length, 2);
 });
-test('ranking requires explicit inline partition and order, and aggregate named windows are not guessed', () => {
+test('named ranking windows recover the same keys and downstream filter as inline windows', () => {
+    const query = name => `
+        WITH ranked AS (
+          SELECT position_id, market_value, ROW_NUMBER() OVER ${name} AS rn
+          FROM positions WINDOW base_rank AS (
+            PARTITION BY client_id, position_id ORDER BY market_value DESC, security_code ASC
+          ), chosen AS base_rank
+        )
+        SELECT position_id, market_value FROM ranked WHERE rn=1`;
+    for (const named of ['base_rank', '(base_rank)', 'chosen']) {
+        const sql = query(named);
+        const result = analyze(sql, ['position_id', 'market_value']);
+        assert.equal(result.sourceSqlHash, createHash('sha256').update(sql).digest('hex'));
+        const conditions = result.conditionReferences;
+        assert.equal(conditions.status, 'COMPLETE');
+        assert.deepEqual(conditions.clauses.find(item => item.kind === 'WINDOW_PARTITION').sources.map(c => c.column),
+            ['client_id', 'position_id']);
+        assert.deepEqual(conditions.clauses.find(item => item.kind === 'WINDOW_ORDER').sources.map(c => c.column),
+            ['market_value', 'security_code']);
+        assert.deepEqual(conditions.clauses.find(item => item.kind === 'WHERE').sources.map(c => c.column),
+            ['client_id', 'market_value', 'position_id', 'security_code']);
+        assert.equal(conditions.clauses.some(item => item.kind === 'WINDOW'), false);
+    }
+});
+
+test('ranking requires an exact window in the same SELECT and explicit keys', () => {
     for (const sql of [
         'SELECT ROW_NUMBER() AS rn FROM positions',
         'SELECT ROW_NUMBER() OVER (PARTITION BY client_id) AS rn FROM positions',
         'SELECT ROW_NUMBER() OVER (ORDER BY position_id) AS rn FROM positions',
-        'SELECT ROW_NUMBER() OVER w AS rn FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id)',
+        'SELECT ROW_NUMBER() OVER missing AS rn FROM positions WINDOW ranking AS (PARTITION BY client_id ORDER BY position_id)',
+        'SELECT ROW_NUMBER() OVER RANKING AS rn FROM positions WINDOW ranking AS (PARTITION BY client_id ORDER BY position_id)',
+        'SELECT ROW_NUMBER() OVER w AS rn FROM positions WINDOW w AS (PARTITION BY client_id)',
+        'SELECT ROW_NUMBER() OVER one AS rn FROM positions WINDOW one AS two, two AS one',
+        'SELECT ROW_NUMBER() OVER w AS rn FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)',
+        'WITH other AS (SELECT position_id FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id)) SELECT ROW_NUMBER() OVER w AS rn FROM other',
     ]) {
         assert.equal(analyze(sql, ['rn']).status, 'UNAVAILABLE');
     }

@@ -8,6 +8,7 @@ os.environ["PYSPARK_PYTHON"]=sys.executable
 spec=importlib.util.spec_from_file_location("worker",ROOT/"src/v2/worker.py");worker=importlib.util.module_from_spec(spec);spec.loader.exec_module(worker)
 base=json.loads((ROOT/"fixtures/holdings/context.json").read_text())
 sql=(ROOT/"fixtures/holdings/reference.sql").read_text()
+named_ranking=(ROOT/"fixtures/holdings/named-ranking.sql").read_text()
 cases=[]
 def add(name,change=lambda c:None,query=sql,expect="PASS"):
  c=copy.deepcopy(base);change(c);cases.append((name,c,query,expect))
@@ -17,6 +18,14 @@ add("标准客户资产")
 add("组合 AND OR 条件",query=sql.replace("WHERE advisor_id = '{{advisor_id}}'","WHERE advisor_id = '{{advisor_id}}' AND (client_id = 'CLIENT-001' OR client_id = 'CLIENT-002')"))
 add("现金变化改变总资产",lambda c:(rows(c,"cash")[0].__setitem__(1,"800.00"),expected(c,"CLIENT-001",available_cash="800.00",total_assets="2300.00")))
 add("重复持仓不重复计金额",lambda c:rows(c,"positions").append(list(rows(c,"positions")[0])))
+def conflicting_position(c):
+    original = rows(c, "positions")[0]
+    for value in ("900.00", "1200.50"):
+        duplicate = original.copy()
+        duplicate[5] = value
+        rows(c, "positions").append(duplicate)
+    expected(c, "CLIENT-001", holding_market_value="1700.50", total_assets="2000.50")
+add("命名窗口按数值选择同一持仓", conflicting_position, query=named_ranking)
 add("同证券不同持仓只计一个证券",lambda c:(rows(c,"positions").append(["POS-005","CLIENT-001","SEC-DEMO-001","股票","金融","100.00","2026-09-10"]),expected(c,"CLIENT-001",holding_market_value="1600.00",total_assets="1900.00")))
 add("无持仓现金客户",lambda c:(rows(c,"accounts").append(["CLIENT-004","ADVISOR-DEMO-A"]),rows(c,"cash").append(["CLIENT-004","100.00","2026-09-10"]),c["expected"].append({"client_id":"CLIENT-004","holding_market_value":"0.00","available_cash":"100.00","total_assets":"100.00","security_count":0})))
 add("无现金持仓客户",lambda c:(rows(c,"cash").pop(0),expected(c,"CLIENT-001",available_cash="0.00",total_assets="1500.00")))
@@ -69,6 +78,7 @@ try:
  matrix=[base,cash_check,duplicate_check,equal_check,cash_only_check]
  for name,query,should_pass in [
    ("同一SQL五场景回归通过",sql,True),
+   ("命名窗口去重五场景回归通过",named_ranking,True),
    ("标准数据正确但漏去重不能假通过",sql.replace("SELECT DISTINCT position_id","SELECT position_id"),False),
    ("不能把同证券同金额的不同持仓合并",sql.replace("SELECT DISTINCT position_id, client_id","SELECT DISTINCT client_id"),False),
    ("只以持仓客户为起点会漏现金客户",sql.replace("FROM eligible_clients c","FROM position_totals c"),False),
