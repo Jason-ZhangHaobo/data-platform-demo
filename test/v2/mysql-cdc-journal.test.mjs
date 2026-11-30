@@ -55,6 +55,17 @@ test('missing commits, partial rows, out-of-scope sources and reordered position
   assert.throws(()=>prepareMysqlCdcCsv(jsonl([s1,{...s2,source:source(210,'last')}]),config,'SNAPSHOT'),{code:'MYSQL_CDC_SNAPSHOT_INVALID'});
 });
 
+test('complete empty transaction envelopes are recorded separately and never land rows',()=>{
+  const empty=[tx('empty'),end('empty',0)];
+  const restored=prepareMysqlCdcCsv(jsonl([...empty,...archive]),config,'CHANGES');
+  assert.equal(restored.receipt.emptyTransactions,1);
+  assert.equal(restored.receipt.transactions,1);
+  assert.equal(restored.csv,prepareMysqlCdcCsv(jsonl(archive),config,'CHANGES').csv);
+  assert.throws(()=>prepareMysqlCdcCsv(jsonl(empty),config,'CHANGES'),{code:'MYSQL_CDC_JOURNAL_INCOMPLETE'});
+  assert.throws(()=>prepareMysqlCdcCsv(jsonl([end('orphan',0),...archive]),config,'CHANGES'),
+    {code:'MYSQL_CDC_TRANSACTION_INVALID'});
+});
+
 test('the local archive command never writes incomplete results or replaces a prior file',async t=>{
   const root=mkdtempSync(join(tmpdir(),'shuduo-cdc-'));
   t.after(()=>rmSync(root,{force:true,recursive:true}));

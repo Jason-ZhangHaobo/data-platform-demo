@@ -93,7 +93,7 @@ shuduo sync apply-cdc --source-config journal-source.json --archive seed.jsonl -
 
 若应用后的响应丢失，使用同一归档重跑命令。命令先读取原请求，已落地时直接找回原批次，待核对时保留同一编号。另一归档到达时须先完成在途批次，已完成归档只读回当前检查点，不重新写入。检查点和源目录须留在同一本机项目，保留版本化源文件以供原快照核对。
 
-实际采集验收用相同的 Debezium 位点和模式历史文件重开采集器，读取关闭期间提交的 MySQL 事务。生产连接器的托管和自动唤醒仍待验收。[Debezium 位点与模式历史](https://debezium.io/documentation/reference/3.4/development/engine.html)
+实际采集验收用相同的 Debezium 位点和模式历史文件重开采集器，读取关闭期间提交的 MySQL 事务。完整的空事务边界单独计数，只有含业务行的事务可以组成待落地批次。生产连接器的托管和自动唤醒仍待验收。[Debezium 位点与模式历史](https://debezium.io/documentation/reference/3.4/development/engine.html)
 
 1. 实时源和事件日志版本保存行数与内容SHA-256；只允许合成目录普通JSONL，拒绝任意路径与符号链接。
 2. 行情事件严格校验event_id、sequence、security_code、UTC event_time、正价格和非负成交量，不接受额外字段。

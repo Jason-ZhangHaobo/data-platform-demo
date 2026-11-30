@@ -68,7 +68,7 @@ export function prepareMysqlCdcCsv(text, config, kind) {
   if (!lines.length || lines.length>3000)
     throw fail('MYSQL_CDC_JOURNAL_INVALID','日志批次行数超过上限');
   const events=[], keys=new Set(), transactionIds=new Set();
-  let transaction, commits=0;
+  let transaction, commits=0, emptyTransactions=0;
   for(const line of lines){
     let value;
     try {value=JSON.parse(line);} catch {throw fail('MYSQL_CDC_JOURNAL_INVALID','日志批次存在不完整的 JSON 行');}
@@ -82,10 +82,11 @@ export function prepareMysqlCdcCsv(text, config, kind) {
         transaction={id:value.id,seen:0};
         transactionIds.add(value.id);
       }else{
-        if(!transaction || transaction.id!==value.id || transaction.seen<1 || value.event_count!==transaction.seen)
+        if(!transaction || transaction.id!==value.id || value.event_count!==transaction.seen)
           throw fail('MYSQL_CDC_TRANSACTION_INVALID','原事务未完整提交或记录数不匹配');
+        if(transaction.seen>0)commits++;
+        else emptyTransactions++;
         transaction=undefined;
-        commits++;
       }
       continue;
     }
@@ -113,7 +114,7 @@ export function prepareMysqlCdcCsv(text, config, kind) {
     ...event.values,event.op,kind==='SNAPSHOT'?'0':event.position,
   ])]);
   return {csv,receipt:{scope:'DEBEZIUM_MYSQL_ARCHIVED_BATCH',kind,epochId:config.epochId,connectorName:config.connectorName,
-    database:config.database,table:config.table,transactions:commits,rowEvents:events.length,
+    database:config.database,table:config.table,transactions:commits,emptyTransactions,rowEvents:events.length,
     deleteEvents:events.filter(event=>event.op==='DELETE').length,firstPosition:events[0].position,
     lastPosition:events.at(-1).position,archiveSha256:digest(text),csvSha256:digest(csv)}};
 }

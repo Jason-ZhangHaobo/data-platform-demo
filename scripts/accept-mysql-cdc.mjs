@@ -180,7 +180,7 @@ test('real Debezium restarts at its saved offset and a lost target receipt recov
     committedTransactions:first.transactions+second.transactions,rowEvents:first.rowEvents+second.rowEvents,
     deleteEvents:recovered.deleted,finalRows:delta.finalRows,noNewSnapshotOnResume:true,
     committedWhileConnectorDown:second.rowEvents,recoveredOriginal:recovered.recoveredOriginal,
-    repeatedPreviousCommitMarker:Number(readFileSync(join(resumed.journal,'known-end-replays'),'utf8')),
+    emptyTransactionsOnResume:second.emptyTransactions,
     sameRunAfterResponseLoss:recovered.runId===lostRun.id,sourceRestarts:1,applicationRestarts:1,
     finishedBatches:tasks.length,historicalRows:prior.rows.length,rollbackExcluded:true};
   t.diagnostic(JSON.stringify(proof));

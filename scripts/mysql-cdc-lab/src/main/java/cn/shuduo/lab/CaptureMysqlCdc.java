@@ -58,9 +58,6 @@ public final class CaptureMysqlCdc {
 
         var commits = new AtomicInteger();
         var healthy = new AtomicBoolean(true);
-        var priorEndReplays = new AtomicInteger();
-        String knownEndId = resume ? priorEndId(root.resolve("initial/changes.jsonl")) : "";
-        var newTransactionSeen = new AtomicBoolean(false);
         var executor = Executors.newSingleThreadExecutor();
         DebeziumEngine<ChangeEvent<String, String>> engine = DebeziumEngine.create(Json.class)
                 .using(config).using((success, message, error) -> healthy.set(success))
@@ -72,16 +69,6 @@ public final class CaptureMysqlCdc {
                             if (DATA.equals(event.destination()) || TX.equals(event.destination())) {
                                 JsonNode decoded = JSON.readTree(event.value());
                                 JsonNode payload = decoded.has("payload") ? decoded.get("payload") : decoded;
-                                // A restored offset can land immediately before the preceding commit marker.
-                                // Suppress only that exact, already archived END before any new transaction.
-                                if (resume && !newTransactionSeen.get() && TX.equals(event.destination())
-                                        && "END".equals(payload.path("status").asText())
-                                        && knownEndId.equals(payload.path("id").asText())) {
-                                    priorEndReplays.incrementAndGet();
-                                    committer.markProcessed(event);
-                                    continue;
-                                }
-                                newTransactionSeen.set(true);
                                 boolean snapshot = "r".equals(payload.path("op").asText());
                                 if (snapshot && resume) {
                                     throw new IllegalStateException("Resumed connector unexpectedly emitted a new snapshot");
@@ -91,6 +78,7 @@ public final class CaptureMysqlCdc {
                                     seedReady = true;
                                 }
                                 if (TX.equals(event.destination()) && "END".equals(payload.path("status").asText())
+                                        && payload.path("event_count").asLong() > 0
                                         && commits.incrementAndGet() == 1) {
                                     changesReady = true;
                                 }
@@ -116,20 +104,9 @@ public final class CaptureMysqlCdc {
             engine.close();
             future.get(12, TimeUnit.SECONDS);
             if (!healthy.get()) throw new IllegalStateException("Debezium reported capture failure");
-            Files.writeString(journal.resolve("known-end-replays"), Integer.toString(priorEndReplays.get()));
         } finally {
             executor.shutdownNow();
         }
-    }
-
-    private static String priorEndId(Path path) throws java.io.IOException {
-        var lines = Files.readAllLines(path);
-        var last = JSON.readTree(lines.get(lines.size() - 1));
-        var identifier = last.path("id").asText();
-        if (!"END".equals(last.path("status").asText()) || identifier.isBlank()) {
-            throw new IllegalStateException("Original captured commit is missing");
-        }
-        return identifier;
     }
 
     private static void marker(Path path) {
