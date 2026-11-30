@@ -151,6 +151,25 @@ V2_MODEL=qwen3-coder-plus
 当前服务完成过真实 SQL 生成响应后，模型卡片显示“连接已验证”；更换密钥或重启服务后重新核验。此状态不等于业务结果正确或完整 E2E 成功。
 已有真实代码生成/报错/自动修正示例，见 [M1 试跑报告](m1-live-agent-report.md)。在开发页审阅最近产物，再查看“验证”与“运行记录”。
 
+### 使用本机模型验证 SQL 开发
+
+在隔离的本机开发环境中，可接入支持 `response_format` JSON Schema 的模型服务。模型服务只监听回环地址并启用 HTTPS，数舵进程用 `NODE_EXTRA_CA_CERTS` 载入这次测试用的证书。用本机服务的访问令牌设置 `DASHSCOPE_API_KEY`，模型名称与服务公布的名称保持一致。实测使用 Qwen3.5-4B 的 Q4_K_M 权重与 llama.cpp b12868。[模型权重](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [模型服务接口](https://github.com/ggml-org/llama.cpp/blob/b12868/tools/server/README.md)
+
+```dotenv
+V2_LOCAL_DEVELOPMENT=true
+V2_MODEL_BASE_URL=https://127.0.0.1:9931/v1
+V2_MODEL=qwen3.5-4b-local
+V2_SQL_MODEL_USE_JSON_SCHEMA=true
+V2_SQL_MODEL_TIMEOUT_MS=120000
+V2_MODEL_OUTPUT_LIMIT=1900
+```
+
+格式约束使用当前登记口径的粒度、字段和来源，保留澄清请求。输出仍由数舵校验并交给独立 Spark 断言。SQL 模型的可选等待时间只接受本机开发模式及回环 HTTPS，范围为 1 至 180 秒。未设置时沿用 60 秒。模型超时保留原记录，用户可从原任务查看失败阶段。
+
+在 Apple Silicon 本机使用「现金变更」冻结样例实测。未启用结构约束时，一次模型结果因需求结构校验失败而停止。原生适配器在 60 秒期限内收到首个 SQL，Spark 执行报错，第二次模型响应超时。新建隔离试验并采用本机 120 秒配置后，Agent 保存首个失败批次，按原错误自动修正，第二个版本通过五组独立回归。两次模型调用记录共 5,022 Token，从委托到开发核验约 137 秒。八份交付文件与成功 SQL 摘要一致，文件演练使用 Spark 3.5.9，约 10 秒后进入待工程师审阅。
+
+这是本机开发与文件演练证据。正式受邀案例的工程师审阅、发布、监控和 DAPI／XAPI 消费按原编号继续验收。[完整目标清单](goal-acceptance-audit.md)
+
 ## 4. 复跑检查
 
 ```bash
