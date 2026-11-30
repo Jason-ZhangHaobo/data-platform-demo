@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,8 @@ const fixturePassword = "FictionalPublicationRecovery!2026";
 const origin = "https://publication-recovery.example.invalid";
 const timerSecret = "local-agent-publication-recovery-timer-key";
 const triggerName = "shuduo-release-agent-publication-fixture";
+const eventBucket = "publication-recovery-fixture", eventAccount = "111122223333";
+const readinessJobId = "6675900a-30cf-402a-b9ad-dc4ab8b7b634";
 const queueConfig = {
   projectId: PROJECT, sharedSecret: "local-agent-publication-recovery-queue-key",
   jobPrefix: SPARK_QUEUE_PREFIXES.jobs, resultPrefix: SPARK_QUEUE_PREFIXES.results,
@@ -106,6 +108,13 @@ function timerEvent(releaseId, when, sequence) {
   return {triggerName,triggerTime:new Date(when).toISOString(),payload};
 }
 
+function resultEvent(batch, when) {
+  return {events:[{
+    eventName:"ObjectCreated:PutObject",eventSource:"acs:oss",eventVersion:"1.0",eventTime:new Date(when).toISOString(),
+    oss:{bucket:{name:eventBucket,ownerIdentity:eventAccount},object:{key:batch.remoteSubmission.prepared.resultKey}},
+  }]};
+}
+
 async function completeFixtureResult(directory, batch, when) {
   const prepared=batch.remoteSubmission.prepared, jobFile=queueFile(directory,prepared.jobKey);
   assert.equal(await readFile(jobFile,"utf8"),prepared.serialized);
@@ -143,13 +152,15 @@ export async function verifyMysqlAgentPublication() {
       V2_PUBLIC_PUBLICATION_EXPIRES_AT:new Date(initial+3600000).toISOString(),V2_PRIVATE_RELEASE_TRIGGER_NAMES:triggerName,
       // Only this disposable fixture: one saved development run, one saved rehearsal and two queued batches.
       V2_SCHEDULER_TICK_SECRET:timerSecret,V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT:"4"};
-    const boot=async (at,readOnly=false)=>{
+    const boot=async (at,{readOnly=false,expiredWorker=false}={})=>{
       if(instance){
-        await instance.stop(!readOnly);
+        const abrupt=!readOnly||expiredWorker;
+        await instance.stop(abrupt);
         instance=undefined;
-        if(!readOnly)abruptRestarts++;
+        if(abrupt)abruptRestarts++;
       }
-      instance=await startFixture(join(root,"agent-"+(pids.size+1)),objects,env,{at,readOnly,artifacts,queueDirectory},entryPoint);
+      instance=await startFixture(join(root,"agent-"+(pids.size+1)),objects,env,
+        {at,readOnly,expiredWorker,artifacts,queueDirectory},entryPoint);
       assert.ok(!pids.has(instance.pid));pids.add(instance.pid);
     };
     await boot(initial);
@@ -207,9 +218,10 @@ export async function verifyMysqlAgentPublication() {
     assert.deepEqual(released.runs.map(item=>item.id),batchIds);
     await read(original,403,other);
     await read(original,401,{});
-    const tick=(event)=>call("/invoke",200,{body:event,headers:{"Content-Type":"application/octet-stream","X-Fc-Control-Path":"/invoke"}});
+    const invoke=(event,status=200,controlPath="/invoke")=>call("/invoke",status,
+      {body:event,headers:{"Content-Type":"application/octet-stream","X-Fc-Control-Path":controlPath}});
     const firstEvent=timerEvent(release.id,initial+2000,1);
-    await tick(firstEvent);
+    await invoke(firstEvent);
     const claimed=await records("release_run");
     const first=claimed.release_run.find(item=>item.id===batchIds[0]);
     assert.equal(first.status,"RUNNING");
@@ -218,15 +230,40 @@ export async function verifyMysqlAgentPublication() {
     await boot(initial+62000);
     await completeFixtureResult(queueDirectory,first,initial+62000);
     assert.equal((await read(original)).runs[0].status,"RUNNING","Read-only receipt must not settle a Worker result");
-    await tick(firstEvent);
+    await invoke(firstEvent);
     assert.equal((await createdJobs()).length,1);
     assert.equal((await read(original)).runs[0].status,"SUCCEEDED");
     const secondEvent=timerEvent(release.id,initial+62000,2);
-    await tick(secondEvent);
+    await invoke(secondEvent);
     const second=(await records("release_run")).release_run.find(item=>item.id===batchIds[1]);
     assert.equal(second.status,"RUNNING");
-    await completeFixtureResult(queueDirectory,second,initial+62000);
-    await tick(secondEvent);
+    const lateAt=Date.parse(second.remoteSubmission.prepared.job.expiresAt)+1;
+    await boot(lateAt,{readOnly:true,expiredWorker:true});
+    const degraded=await read("/status");
+    assert.equal(degraded.spark.healthVerified,false);
+    assert.equal(degraded.spark.errorCode,"REMOTE_SPARK_NOT_READY");
+    assert.equal(degraded.agentDevelopment.publishAvailable,false);
+    assert.equal((await read("/auth/session")).readOnly,true);
+    assert.equal((await read(original)).runs[1].stage,"WORKER_RESULT_UNCONFIRMED");
+    const revisionBeforeResult=(await inspector.load(PROJECT)).revision;
+    assert.equal((await call(path,403,{body:{...body,approvalId:approved.approvalId},headers:owner,key:requestId})).value.code,"PUBLIC_READ_ONLY");
+    assert.equal((await invoke(timerEvent(release.id,lateAt,3),401)).value.code,"PRIVATE_RELEASE_TIMER_INVALID");
+    const originalResultEvent=resultEvent(second,lateAt);
+    assert.equal((await invoke(originalResultEvent,404,"/http-invoke")).value.code,"INGRESS_DENIED");
+    assert.equal((await invoke(resultEvent(first,lateAt))).value.state,"RELEASE_BATCH_ALREADY_SETTLED");
+    const firstResult=await readFile(queueFile(queueDirectory,first.remoteSubmission.prepared.resultKey));
+    const secondResultFile=queueFile(queueDirectory,second.remoteSubmission.prepared.resultKey);
+    await writeFile(secondResultFile,firstResult,{flag:"wx",mode:0o600});
+    assert.equal((await invoke(originalResultEvent,502)).value.code,"SPARK_QUEUE_RESULT_INVALID");
+    await unlink(secondResultFile);
+    assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeResult);
+    assert.equal((await read(original)).runs[1].status,"RUNNING");
+    await completeFixtureResult(queueDirectory,second,lateAt);
+    assert.equal((await invoke(originalResultEvent)).value.state,"RELEASE_BATCH_SETTLED");
+    const settledRevision=(await inspector.load(PROJECT)).revision;
+    assert.ok(settledRevision>revisionBeforeResult);
+    assert.equal((await invoke(originalResultEvent)).value.state,"RELEASE_BATCH_ALREADY_SETTLED");
+    assert.equal((await inspector.load(PROJECT)).revision,settledRevision);
     const final=await read(original);
     assert.equal(final.monitoring.health,"HEALTHY");
     assert.equal(final.monitoring.status,"VERIFIED");
@@ -245,7 +282,8 @@ export async function verifyMysqlAgentPublication() {
     assert.equal(committed.release_approval.length,1);assert.equal(committed.monitor_event.length,2);
     assert.deepEqual(committed.release_run.map(item=>item.rows),[context.expected,context.expected]);
     assert.equal((await createdJobs()).length,2);
-    await boot(initial+63000,true);
+    assert.equal((await readdir(queueDirectory)).length,4,"Expected only two jobs and their two results");
+    await boot(lateAt+1000,{readOnly:true});
     assert.deepEqual(await read(original),final);
     assert.deepEqual(await read(historyPath),savedHistory);
     await read(original,403,other);
@@ -263,7 +301,9 @@ export async function verifyMysqlAgentPublication() {
     return {mysqlAgentPublicationRecovery:true,mysqlVersion:version,cloudRuntimeProcesses:pids.size,abruptRestarts,
       lostApprovalResponseRecovered:true,lostReleaseResponseRecovered:true,readyBatches:batchIds.length,
       originalReviewCount:1,originalReleaseCount:1,monitorEvents:2,queueJobs:2,readOnlyOwnerReceipt:true,
-      cliMcpReceiptMatch:true,modelProvider:"NOT_INVOKED",workerExecution:"SIGNED_FICTIONAL_RESULTS"};
+      cliMcpReceiptMatch:true,lateWorkerResultSettled:true,expiredWorkerReadinessVerified:true,
+      wrongBatchResultRejected:true,duplicateResultNoWrite:true,schedulingClosedDuringSettlement:true,
+      modelProvider:"NOT_INVOKED",workerExecution:"SIGNED_FICTIONAL_RESULTS"};
   }finally{
     try{await instance?.stop();}
     finally{await inspector?.close();await rm(root,{force:true,recursive:true});}
@@ -272,7 +312,7 @@ export async function verifyMysqlAgentPublication() {
 
 if(process.argv[1]===entryPoint){
   const [instanceRoot,objects,raw]=process.argv.slice(2);
-  const {at,readOnly,artifacts,queueDirectory}=JSON.parse(raw);
+  const {at,readOnly,expiredWorker,artifacts,queueDirectory}=JSON.parse(raw);
   const now=()=>at,queue=fixtureQueue(queueDirectory,now);
   const runner=async()=>{throw Error("Fixture must not execute Spark");};
   runner.verify=async()=>{};
@@ -280,10 +320,29 @@ if(process.argv[1]===entryPoint){
     healthVerified:true,publicWriteEnabled:true};
   runner.durable={prepare:(input,id)=>queue.prepare(input,id),submit:(job,opts)=>queue.submitPrepared(job,opts),
     read:(job,opts)=>queue.readPreparedResult(job,opts),cancel:job=>queue.cancelPrepared(job)};
+  if(expiredWorker){
+    const readyJob=queue.prepare({sql:"SELECT 1",context,validationContexts:[]},readinessJobId);
+    const healthQueue=new RemoteSparkQueueClient({...queueConfig,readyJobId:readinessJobId,readyMaxAgeMs:60000},{
+      read:async key=>{
+        assert.equal(key,readyJob.resultKey);
+        return JSON.stringify(createQueuedSparkResult(readyJob.job,
+          {status:"SUCCEEDED",engine:"Apache Spark",engineVersion:"3.5.9",mainSqlExecuted:true,validation:{passed:true}},
+          queueConfig,at-60001));
+      },
+    },{now});
+    runner.prepareVerification=()=>healthQueue.prepareHealthCheck();
+    const rejectMutation=()=>assert.fail("Degraded Worker must only read an existing result");
+    runner.durable={prepare:rejectMutation,submit:rejectMutation,cancel:rejectMutation,read:(job,opts)=>{
+      assert.equal(opts?.cancelOnTimeout,false);
+      return queue.readPreparedResult(job,opts);
+    }};
+  }
   const listener=startCloudV2Listener({...process.env,V2_FC_PUBLIC_READ_ONLY:String(readOnly),
     V2_DURABLE_SQL_AGENT_ENABLED:String(!readOnly),V2_PRIVATE_RELEASE_ENABLED:String(!readOnly),
-    ...(readOnly?{}:{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"})},{
-    host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>readOnly?undefined:runner,
+    ...(!readOnly||expiredWorker?{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"}:{}),
+    ...(expiredWorker?{V2_AGENT_DRIVER_MODE:"OSS_EVENTS",OSS_BUCKET:eventBucket,V2_AGENT_EVENT_ACCOUNT_ID:eventAccount,
+      V2_SPARK_EXECUTOR_SECRET:queueConfig.sharedSecret}:{})},{
+    host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>!readOnly||expiredWorker?runner:undefined,
     createArtifactStore:()=>new LocalArtifactStore(artifacts),createDataBackend:()=>fileObjects(objects),
     openMetadataBackend:MySqlMetadataBackend.open,
   });
