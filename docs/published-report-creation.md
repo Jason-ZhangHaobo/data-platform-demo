@@ -36,6 +36,8 @@
 
 虚构案例中，第一位客户持有 1,000 元股票、现金 300 元，总资产 1,300 元，金融行业占持仓的 100%。第二位客户持有 500 元债券、现金 200 元，总资产 700 元，公共事业占持仓的 100%。后续同步已将当前落地市值改为 1,900 元，两份原批次报告仍应复现以上数字。零分母、多笔持仓、重复证券和多类别的舍入另有独立用例。
 
+真实 MySQL 与 Spark 联测在两个调度批次、接口调用和报告完成后关闭原控制面，再由新 Node 进程打开同一套持久化文件。通过原发布请求和各自批次复核监控、固定 DAPI／XAPI 版本、已撤销应用、原调用回执和两份报告。重开前后的结果及摘要必须一致。重开后只发送 GET，并核对没有再启动 Spark 或模型。
+
 分析读入口为 `GET /api/v2/reports/published/requests/:requestId/customer-analysis`。CLI 使用 `shuduo reports customer-analysis --request-id UUID`，可附 `--source-file published-source.json` 核对指定批次。MCP 的只读工具为 `report_customer_asset_analysis`。三者均按原创建者和原报表读取，返回金额与来源摘要。当前开放范围是本机项目内、已确认的 MySQL 原生 Agent 全量持仓发布；正式受邀云端的验收另计。
 
 ## 统一 API、CLI 与 MCP
