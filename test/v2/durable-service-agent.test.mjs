@@ -63,7 +63,8 @@ test('stale bills and revoked membership stop before model, and contradictory us
 });
 
 test('trusted bill refresh preserves the same window identity and all unknown usage rather than opening new quotas',async t=>{
- const f=await durableServiceFixture(t,{profilePatch:{expiresAt:new Date(Date.now()+3600000).toISOString()}});f.setNext(()=>{throw Error('synthetic unknown');});
+ const initialClock=Date.parse('2026-11-15T03:00:00Z');
+ const f=await durableServiceFixture(t,{initialClock,profilePatch:{expiresAt:new Date(initialClock+3600000).toISOString()}});f.setNext(()=>{throw Error('synthetic unknown');});
  const p=(await f.create()).body,unknown=(await advance(f,p)).body,oldFingerprint=privateServiceAgentProfile(f.env).fingerprint;
  f.moveClock(1800001);assert.equal((await advance(f,unknown,{confirmModelRetry:true})).body.code,'SERVICE_AGENT_BILL_STALE');
  f.env.V2_PRIVATE_SERVICE_AGENT_PROFILE=JSON.stringify({...f.profile,bill:{...f.profile.bill,observedAt:new Date(f.now()).toISOString(),spendCny:42}});

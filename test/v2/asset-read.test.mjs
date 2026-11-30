@@ -60,6 +60,14 @@ test("detail validation binds identity, lineage and snapshot structure",()=>{
  assert.equal(assetDetailValid(detail(),"fixture:positions"),true);
  for(const value of [detail("fixture:other"),detail(undefined,{lineage:{focusAssetId:"fixture:other",nodes:[],edges:[]}}),detail(undefined,{evidenceHash:"bad"}),detail(undefined,{tags:null}),detail(undefined,{annotation:{revision:-1}})])assert.equal(assetDetailValid(value,"fixture:positions"),false);
 });
+test("real-time window details bind their snapshot identifiers and savepoint",()=>{
+ const runId="11111111-1111-4111-8111-111111111111",id="stream-window:"+runId;
+ const streamWindow={runId,savepointDigest:"a".repeat(64)};
+ const current=detail(id,{kind:"STREAM_WINDOW_SNAPSHOT",versionId:runId,streamWindow});
+ assert.equal(assetDetailValid(current,id),true);
+ assert.equal(assetDetailValid({...current,streamWindow:{...streamWindow,savepointDigest:"unknown"}},id),false);
+ assert.equal(assetDetailValid({...current,versionId:"unrelated"},id),false);
+});
 test("a frozen position field opens the exact input snapshot referenced by the publication",()=>{
  const batch="00000000-0000-4000-8000-000000000001",current="dataset:sync-holdings:"+batch,input="snapshot:sync-holdings:"+batch;
  const available=[{id:input},{id:"fixture:cash"},{id:"fixture:positions"}];

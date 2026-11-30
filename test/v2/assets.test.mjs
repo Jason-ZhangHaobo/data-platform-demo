@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MetadataStore } from "../../src/v2/store.mjs";
@@ -12,6 +13,8 @@ import {
 import { RealtimeManager, StreamStateStore } from "../../src/v2/realtime.mjs";
 import { BusinessQueryStore, DataServiceManager } from "../../src/v2/data-services.mjs";
 import { AssetCatalogManager } from "../../src/v2/assets.mjs";
+import { QualityManager } from "../../src/v2/quality.mjs";
+import { kafkaFlinkAdapter } from "../../src/v2/realtime-kafka-flink.mjs";
 import { generateAssetInsight } from "../../src/v2/model.mjs";
 import { PROJECT } from "../../src/v2/server.mjs";
 
@@ -22,6 +25,62 @@ const csv =
 const events =
   '{"event_id":"EVT-Q-001","sequence":1,"security_code":"SEC-DEMO-001","event_time":"2026-09-14T09:30:00.000Z","price":"10.00","volume":100}\n' +
   '{"event_id":"EVT-Q-002","sequence":2,"security_code":"SEC-DEMO-002","event_time":"2026-09-14T09:30:01.000Z","price":"101.50","volume":200}\n';
+
+test("only complete stopped Kafka windows with matching artifacts are executable assets",t=>{
+  const root=mkdtempSync(join(tmpdir(),"shuduo-window-assets-")),store=new MetadataStore(":memory:");
+  t.after(()=>{store.close();rmSync(root,{force:true,recursive:true});});
+  const hash=value=>createHash("sha256").update(value).digest("hex");
+  const sqlDigest=hash(readFileSync(new URL("../../scripts/realtime-lab/live-windows.sql",import.meta.url)));
+  const job=store.create("stream_job",PROJECT,{adapter:kafkaFlinkAdapter,name:"虚构实时窗口"});
+  const make=(rows,count,previous)=>{
+    const run=store.create("stream_run",PROJECT,{jobId:job.id,adapter:kafkaFlinkAdapter,status:"STOPPED",
+      actualExecution:true,publicDeployed:false,liveSqlDigest:sqlDigest,...(previous && {liveSourceRunId:previous.run.id})});
+    const directory=join(root,"run-"+run.id,"session","run"),savepoint=join(directory,"savepoints","savepoint-test");
+    mkdirSync(savepoint,{recursive:true});
+    const plan=JSON.stringify({sqlDigest,offsets:[{partition:0,offset:5}]});
+    const state="fictional Flink savepoint "+run.id;
+    writeFileSync(join(directory,"live-plan.json"),plan);
+    writeFileSync(join(savepoint,"_metadata"),state);
+    const liveWindow={protocol:"shuduo-live-window-stream/v1",state:"STOPPED",sourcePartitions:1,
+      flinkJobId:"1".repeat(32),planDigest:hash(plan),savepointDigest:hash(state),committedWindowCount:count,windowRows:rows,
+      ...(previous && {restoredSavepointDigest:previous.run.liveWindow.savepointDigest})};
+    const receipt=join(directory,"evidence.json");
+    writeFileSync(receipt,JSON.stringify({...liveWindow,sqlDigest}));
+    return {run:store.update("stream_run",run.id,PROJECT,{liveWindow}),receipt};
+  };
+  const rows=Array.from({length:24},(_,i)=>({
+    security_code:"SEC-DEMO-001",window_start_utc:new Date(Date.UTC(2026,10,1,0,0,i*10)).toISOString().slice(0,19).replace("T"," "),
+    event_count:1,total_volume:i+2,
+  }));
+  const original=make(rows.slice(0,2),2),resumed=make(rows.slice(2,3),1,original),truncated=make(rows,25);
+  const options={store,project:PROJECT,allowLocalPublishedEvidence:false,landingStore:{},stateStore:{state:()=>assert.fail("JSONL state must not supply window rows")}};
+  const assets=new AssetCatalogManager({...options,liveWindowRoot:root});
+  const id="stream-window:"+resumed.run.id;
+  const list=()=>assets.listAssets({kind:"STREAM_WINDOW_SNAPSHOT"});
+  assert.deepEqual(list().map(asset=>asset.rowCount).sort(),[1,2]);
+  assert.equal(new AssetCatalogManager(options).listAssets({kind:"STREAM_WINDOW_SNAPSHOT"}).length,0);
+  const found=assets.executionRows(id);
+  assert.equal(found.asset.versionId,resumed.run.id);
+  assert.deepEqual(found.rows,rows.slice(2,3));
+  assert.deepEqual(assets.reportRows(id).rows,found.rows);
+  const edges=assets.lineage(id).edges;
+  assert.ok(edges.some(edge=>edge.type==="FLINK_WINDOW"&&edge.to===id));
+  assert.ok(edges.some(edge=>edge.type==="FLINK_SAVEPOINT_RESTORE"&&edge.from==="stream-window:"+original.run.id&&edge.to===id));
+  assert.throws(()=>assets.executionRows("stream-window:"+truncated.run.id),{code:"ASSET_NOT_FOUND"});
+  const quality=new QualityManager({store,assets,project:PROJECT});
+  const rule=quality.createRule({name:"窗口成交量范围",code:"window_volume_range",assetId:id,field:"total_volume",
+    type:"VALUE_RANGE",config:{min:"0.00",max:"100.00"},description:"核对原窗口的独立阈值"});
+  const checked=quality.runRule(rule.id).run;
+  assert.equal(checked.status,"PASSED");
+  assert.equal(checked.evaluatedCount,1);
+  assert.equal(checked.assetVersionId,resumed.run.id);
+  assert.equal(checked.assetEvidenceHash,found.asset.evidenceHash);
+  const changed={...resumed.run.liveWindow,sqlDigest,windowRows:[{...rows[2],total_volume:999}]};
+  writeFileSync(resumed.receipt,JSON.stringify(changed));
+  assert.throws(()=>assets.executionRows(id),{code:"ASSET_NOT_FOUND"});
+  assert.throws(()=>quality.runRule(rule.id),{code:"ASSET_NOT_FOUND"});
+  assert.equal(store.list("quality_run",PROJECT).length,1);
+});
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "shuduo-assets-")),

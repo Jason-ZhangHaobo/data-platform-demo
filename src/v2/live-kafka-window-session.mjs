@@ -1,13 +1,19 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 const displayLimit = 24;
 const failure = () => new Error("LIVE_WINDOW_EVIDENCE_MISMATCH");
 const digest = value => typeof value==="string" && /^[0-9a-f]{64}$/.test(value);
 const runId = value => typeof value==="string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
+
+function readLocalArtifact(location,limit) {
+  const stat=lstatSync(location);
+  if (!stat.isFile() || stat.size<1 || stat.size>limit || realpathSync(location)!==location) throw failure();
+  return readFileSync(location);
+}
 
 export function liveWindowWorkDirectory(root, id) {
   if (!runId(id)) throw failure();
@@ -28,11 +34,7 @@ export function liveWindowRestoreArtifacts(root, id, evidence) {
       throw invalid();
     const savepoint=join(savepoints,snapshots[0].name);
     const metadata=join(savepoint,"_metadata");
-    const fileDigest=location=>{
-      const stat=lstatSync(location);
-      if (!stat.isFile() || stat.size<1 || stat.size>16*1024*1024 || realpathSync(location)!==location) throw invalid();
-      return createHash("sha256").update(readFileSync(location)).digest("hex");
-    };
+    const fileDigest=location=>createHash("sha256").update(readLocalArtifact(location,16*1024*1024)).digest("hex");
     if (fileDigest(plan)!==evidence.planDigest || fileDigest(metadata)!==evidence.savepointDigest) throw invalid();
     return {plan,planDigest:evidence.planDigest,savepoint,savepointDigest:evidence.savepointDigest,
       originalFlinkJobId:evidence.flinkJobId};
@@ -51,7 +53,7 @@ export function loopbackKafkaBootstrap(value) {
   })) return value;
 }
 
-export function liveWindowObservation(value, sqlDigest, previous) {
+function checkedWindowObservation(value,sqlDigest) {
   const {protocol,state,flinkJobId,planDigest,restoredSavepointDigest,sourcePartitions,committedWindowCount,windowRows,savepointDigest}=value??{};
   if (protocol!=="shuduo-live-window-stream/v1" || value.sqlDigest!==sqlDigest ||
       (state!=="RUNNING" && state!=="STOPPED") || typeof flinkJobId!=="string" || !/^[0-9a-f]{32}$/.test(flinkJobId) ||
@@ -73,7 +75,16 @@ export function liveWindowObservation(value, sqlDigest, previous) {
       throw failure();
     keys.add(row.window_start_utc+row.security_code);
   }
-  if (keys.size!==windowRows.length || (!previous && state!=="RUNNING")) throw failure();
+  if (keys.size!==windowRows.length) throw failure();
+  return {protocol,state,flinkJobId,planDigest,sourcePartitions,committedWindowCount,windowRows,
+    ...(restoredSavepointDigest ? {restoredSavepointDigest} : {}),
+    ...(state==="STOPPED" ? {savepointDigest} : {})};
+}
+
+export function liveWindowObservation(value, sqlDigest, previous) {
+  const observation=checkedWindowObservation(value,sqlDigest);
+  const {state,flinkJobId,sourcePartitions,planDigest,restoredSavepointDigest,committedWindowCount,windowRows}=observation;
+  if (!previous && state!=="RUNNING") throw failure();
   if (previous) {
     if (previous.state!=="RUNNING" || previous.flinkJobId!==flinkJobId || previous.sourcePartitions!==sourcePartitions ||
         previous.planDigest!==planDigest || previous.restoredSavepointDigest!==restoredSavepointDigest ||
@@ -81,9 +92,23 @@ export function liveWindowObservation(value, sqlDigest, previous) {
     const overlap=Math.max(0,previous.committedWindowCount-(committedWindowCount-windowRows.length));
     if (overlap && !isDeepStrictEqual(previous.windowRows.slice(-overlap),windowRows.slice(0,overlap))) throw failure();
   }
-  return {protocol,state,flinkJobId,planDigest,sourcePartitions,committedWindowCount,windowRows,
-    ...(restoredSavepointDigest ? {restoredSavepointDigest} : {}),
-    ...(state==="STOPPED" ? {savepointDigest} : {})};
+  return observation;
+}
+
+export function readStoppedLiveWindow(root,run,sqlDigest) {
+  if (run?.status!=="STOPPED" || run.actualExecution!==true || run.publicDeployed!==false ||
+      !digest(sqlDigest) || run.liveSqlDigest!==sqlDigest) throw failure();
+  const paths=liveWindowRestoreArtifacts(root,run.id,run.liveWindow);
+  const planBytes=readLocalArtifact(paths.plan,65536);
+  const plan=JSON.parse(planBytes);
+  const evidence=JSON.parse(readLocalArtifact(join(dirname(paths.plan),"evidence.json"),65536));
+  const observed=checkedWindowObservation(evidence,sqlDigest);
+  if (createHash("sha256").update(planBytes).digest("hex")!==observed.planDigest || plan.sqlDigest!==sqlDigest ||
+      !Array.isArray(plan.offsets) || plan.offsets.length!==observed.sourcePartitions ||
+      !plan.offsets.every(({partition,offset},index)=>partition===index && Number.isSafeInteger(offset) && offset>=0) ||
+      observed.state!=="STOPPED" || !isDeepStrictEqual(observed,run.liveWindow) ||
+      observed.committedWindowCount===0 || observed.windowRows.length!==observed.committedWindowCount) throw failure();
+  return observed;
 }
 
 export function runLiveWindowProcess({script,work,repo,env,signal,sqlDigest,onProgress,restore}) {

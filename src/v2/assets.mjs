@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { getContext } from "./context.mjs";
 import {publishedSqlColumnLineage} from './sql-column-lineage.mjs';
 import { requiresStandardRunReceipt, verifyStandardRunReceipt } from "./sync-standard-receipt.mjs";
 import { kafkaFlinkAdapter } from "./realtime-kafka-flink.mjs";
+import { readStoppedLiveWindow } from "./live-kafka-window-session.mjs";
 
 const fail = (status, message, code) =>
   Object.assign(new Error(message), { status, code });
@@ -94,12 +96,16 @@ const formatCents = (value) => {
 };
 
 export class AssetCatalogManager {
-  constructor({ store, landingStore, stateStore, dataServices, project, allowLocalPublishedEvidence = true, now = () => Date.now() }) {
+  constructor({ store, landingStore, stateStore, dataServices, project, allowLocalPublishedEvidence = true,
+    liveWindowRoot, now = () => Date.now() }) {
     this.store = store;
     this.landingStore = landingStore;
     this.stateStore = stateStore;
     this.dataServices = dataServices;
     this.allowLocalPublishedEvidence = allowLocalPublishedEvidence;
+    this.liveWindowRoot = liveWindowRoot;
+    if (liveWindowRoot) this.liveWindowSqlDigest = createHash("sha256")
+      .update(readFileSync(new URL("../../scripts/realtime-lab/live-windows.sql", import.meta.url))).digest("hex");
     this.project = project;
     this.now = now;
   }
@@ -649,6 +655,31 @@ export class AssetCatalogManager {
         reportable: true,
       });
     }
+    if (this.liveWindowRoot) {
+      for (const run of this.store.list("stream_run",this.project)) {
+        const snapshot=this.#liveWindowSnapshot(run);
+        if (!snapshot) continue;
+        const {job,evidence,hash}=snapshot;
+        const proof={runId:run.id,jobId:job.id,sourceAssetId:"kafka-input:"+run.id,savepointDigest:evidence.savepointDigest,
+          ...(run.liveSourceRunId && evidence.restoredSavepointDigest && {
+            restoredRunId:run.liveSourceRunId,restoredSavepointDigest:evidence.restoredSavepointDigest,
+          })};
+        items.push({
+          id:proof.sourceAssetId,kind:"KAFKA_WINDOW_INPUT",name:"shuduo-live-quotes",businessName:"虚构行情 Kafka 输入 · "+run.id.slice(0,8),
+          system:"LOCAL_KAFKA_FLINK",domain:"证券行情",description:"该窗口运行读取的 Kafka 输入主题",
+          status:"VERIFIED",fields:windowFields([["security_code","STRING"],["event_ms","BIGINT"],["volume","BIGINT"]]),
+          tags:["虚构证券","Kafka"],versionId:run.id,evidenceHash:evidence.planDigest,executableMetrics:false,reportable:false,
+        },{
+          id:"stream-window:"+run.id,kind:"STREAM_WINDOW_SNAPSHOT",name:"shuduo-live-windows",
+          businessName:job.name+(run.liveSourceRunId?" · 续接窗口":" · 停止时窗口"),
+          system:"LOCAL_KAFKA_FLINK",domain:"证券行情",description:"经停机保存点核对的本次已提交窗口",
+          status:"VERIFIED",rowCount:evidence.committedWindowCount,
+          fields:windowFields([["window_start_utc","STRING"],["security_code","STRING"],["event_count","BIGINT"],["total_volume","BIGINT"]]),
+          tags:["虚构证券","Flink","冻结窗口"],versionId:run.id,evidenceHash:hash,
+          executableMetrics:true,reportable:true,streamWindow:proof,
+        });
+      }
+    }
     const publishedRuns = (this.allowLocalPublishedEvidence ? this.store.list("release_run", this.project) : []).filter(
       (item) =>
         item.status === "SUCCEEDED" &&
@@ -758,6 +789,18 @@ export class AssetCatalogManager {
           evidenceHash: job.configHash,
         });
     }
+    const windows=inventory.filter(asset=>asset.kind==="STREAM_WINDOW_SNAPSHOT");
+    const byRun=new Map(windows.map(asset=>[asset.versionId,asset]));
+    for (const asset of windows) {
+      const proof=asset.streamWindow;
+      edges.push({id:"kafka-window:"+asset.versionId,from:proof.sourceAssetId,to:asset.id,type:"FLINK_WINDOW",
+        fieldMappings:[{source:"security_code",target:"security_code"},{source:"event_ms",target:"window_start_utc"},
+          {source:"volume",target:"total_volume"}],evidenceId:asset.versionId,evidenceHash:asset.evidenceHash});
+      const previous=byRun.get(proof.restoredRunId);
+      if (previous&&previous.streamWindow.jobId===proof.jobId&&previous.streamWindow.savepointDigest===proof.restoredSavepointDigest)
+        edges.push({id:"flink-restore:"+asset.versionId,from:previous.id,to:asset.id,type:"FLINK_SAVEPOINT_RESTORE",
+          fieldMappings:[],evidenceId:asset.versionId,evidenceHash:proof.restoredSavepointDigest});
+    }
     for (const asset of inventory.filter((item) => item.kind === "PUBLISHED_DATASET")) {
       const analysis=publishedSqlColumnLineage({store:this.store,project:this.project,run:this.store.get('release_run',asset.versionId,this.project),assetId:asset.id});
       for (const source of ["fixture:accounts", "fixture:positions", "fixture:cash"])
@@ -814,7 +857,23 @@ export class AssetCatalogManager {
     if (asset.kind === "LANDING_TABLE") return this.landingStore.readTable(asset.name);
     if (asset.kind === "STREAM_STATE_TABLE")
       return this.stateStore.state(asset.id.slice("stream:".length));
+    if (asset.kind === "STREAM_WINDOW_SNAPSHOT") {
+      const snapshot=this.#liveWindowSnapshot(this.store.get("stream_run",asset.versionId,this.project));
+      if (snapshot?.hash!==asset.evidenceHash)
+        throw fail(409,"实时窗口的原保存点或提交行待核对","STREAM_WINDOW_EVIDENCE_CHANGED");
+      return structuredClone(snapshot.evidence.windowRows);
+    }
     throw fail(422, "资产没有可执行的本机行数据", "ASSET_ROWS_UNAVAILABLE");
+  }
+
+  #liveWindowSnapshot(run) {
+    if (!this.liveWindowRoot||run?.adapter!==kafkaFlinkAdapter||run.status!=="STOPPED"||!run.liveWindow) return;
+    const job=this.store.get("stream_job",run.jobId,this.project);
+    if (job?.adapter!==kafkaFlinkAdapter) return;
+    try {
+      const evidence=readStoppedLiveWindow(this.liveWindowRoot,run,this.liveWindowSqlDigest);
+      return {job,evidence,hash:stableHash({runId:run.id,sourceRunId:run.liveSourceRunId,sqlDigest:run.liveSqlDigest,evidence})};
+    } catch { return; }
   }
 
   #asset(id) {
@@ -852,4 +911,8 @@ function quoteFields() {
     ["price", "DECIMAL(18,2)"],
     ["volume", "INTEGER"],
   ].map(([name, type]) => ({ name, type, nullable: false }));
+}
+
+function windowFields(fields) {
+  return fields.map(([name,type])=>({name,type,nullable:false}));
 }
