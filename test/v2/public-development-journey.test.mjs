@@ -2454,6 +2454,9 @@ test('a killed publication CLI recovers both original batches through signed sch
   const reviewed={...draft,attestations:{code:true,assertions:true,deliveryFiles:true,cloudScope:true}};
   const publicationBody={...selector,reviewDigest:reviewed.reviewDigest,attestations:reviewed.attestations};
   assert.equal((await f.call(taskPath+'/publication',publicationBody,randomUUID())).status,403);
+  // The separate publication window uses the wall-clock bill read by the
+  // subprocess. The simulated development expiry can fall in the next month.
+  f.alignWallClock();
   Object.assign(f.env,{
     V2_FC_PUBLIC_WRITE_SCOPE:'PUBLICATION_ONLY',
     V2_PUBLIC_PUBLICATION_STARTS_AT:new Date(Date.now()-1000).toISOString(),
