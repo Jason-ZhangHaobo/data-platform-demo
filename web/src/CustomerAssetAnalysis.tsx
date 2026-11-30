@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {customerAnalysisCsv,displayHoldingRatio} from './customer-analysis-csv';
+import {customerAnalysisCsv,customerAnalysisSourceLabel,displayHoldingRatio} from './customer-analysis-csv';
 import {requestTextDownload} from './EvidenceDownload';
 import {readCustomerAssetAnalysis, type CustomerAssetAnalysis as Analysis} from '../../src/v2/customer-asset-analysis-client.mjs';
 import type {PublishedReportBinding} from '../../src/v2/published-report-request.mjs';
@@ -65,7 +65,7 @@ function AnalysisView({analysis,title,refresh,verify,fail}:{analysis:Analysis;ti
     {customer.nullMarketValueCount>0&&<p role="status">{customer.nullMarketValueCount} 条持仓的市值为空，按本次登记口径计为零。</p>}
     <details className="wealth-origins"><summary>查看原批次与计算口径</summary><dl>
       <div><dt>顾问</dt><dd>{analysis.source.advisorId}</dd></div>
-      <div><dt>数据源</dt><dd>MySQL 全量持仓归档</dd></div>
+      <div><dt>数据源</dt><dd>{customerAnalysisSourceLabel(analysis.source)}</dd></div>
       <div><dt>原同步运行</dt><dd><code>{analysis.source.syncRunId}</code></dd></div>
       <div><dt>持仓快照摘要</dt><dd><code>{analysis.source.landingSnapshotHash}</code></dd></div>
       <div><dt>发布批次</dt><dd><code>{analysis.source.batchId}</code></dd></div>

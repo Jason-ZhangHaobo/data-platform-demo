@@ -18,6 +18,7 @@ import { fixtureWealthReportPlanners } from "./accept-agent-wealth-report.mjs";
 import { verifyMysqlCustomerReports } from "./accept-mysql-customer-report.mjs";
 import { verifyMysqlLifecycleRestart } from "./accept-mysql-lifecycle-restart.mjs";
 import { verifyMysqlSyncContract } from "./accept-mysql-contract-gate.mjs";
+import { verifyMysqlIncrementalPublication } from "./accept-mysql-incremental-publication.mjs";
 
 // An explicitly invoked test against a disposable loopback MySQL 8 instance.
 // The CI job provisions these two fixture users. The service only gets the reader.
@@ -563,6 +564,12 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
     taskId:taskResult.id, releaseId, packageDigest:bundle.digest, batchIds, rows:expectedAssetRows,
   }});
   t.diagnostic(JSON.stringify(restarted));
+  const incrementalPublication = await verifyMysqlIncrementalPublication({
+    root, taskId:completed.id, delivery:exactDelivery, expectedTotal:"2125.25",
+    expectedRows:[expectedAssetRows[0],{client_id:"CLIENT-002",holding_market_value:"625.25",available_cash:"200.00",
+      total_assets:"825.25",security_count:1}],
+  });
+  t.diagnostic(JSON.stringify(incrementalPublication));
   t.diagnostic(JSON.stringify({engine:"MySQL", version:probe.serverVersion, sourceTable:table, metadataFields:fields.length,
     fullRows:baseline.finalCount, inserted:change.inserted, updated:change.updated, unchanged:change.unchanged,
     finalRows:landed.length, totalMarketValue:"1900.00", watermark:change.watermark, originalRequestRecovered:true,

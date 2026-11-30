@@ -8,6 +8,12 @@ export function displayHoldingRatio(ratio:string) {
   return digits+(fraction?'.'+fraction:'')+'%';
 }
 
+export function customerAnalysisSourceLabel(source:CustomerAssetAnalysis['source']) {
+  return source.syncMode==='INCREMENTAL_UPSERT'
+    ? 'MySQL 增量持仓归档（保留 '+source.retainedRows+' 行）'
+    : 'MySQL 全量持仓归档';
+}
+
 export function customerAnalysisCsv(verified:CustomerAssetAnalysis, customerKey:string, displayedDigest:string) {
   if(verified.digest!==displayedDigest) throw Error('报表依据已变化，请重新读取后导出。');
   const customer=verified.customers.find(c=>c.customerKey===customerKey);
@@ -28,7 +34,7 @@ export function customerAnalysisCsv(verified:CustomerAssetAnalysis, customerKey:
   }
   if(customer.nullMarketValueCount>0) add('空市值持仓','',String(customer.nullMarketValueCount),'条','','按登记口径以零计入');
   add('来源','发布批次',source.batchId,'','','第 '+source.sequence+' 批');
-  add('来源','报表运行',report.runId,'','','MySQL 全量持仓归档');
+  add('来源','报表运行',report.runId,'','',customerAnalysisSourceLabel(source));
   add('来源','持仓快照摘要',source.landingSnapshotHash,'','','SHA-256');
   return {name:'shuduo-customer-assets-'+source.businessDate+'-'+report.runId.slice(0,8)+'-'+customerKey.slice(0,8)+'.csv',
     content:encodeReportCsv(rows)};
