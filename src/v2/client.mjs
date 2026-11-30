@@ -168,6 +168,7 @@ export const V2_OPERATIONS = Object.freeze([
   "standard_check",
   "asset_agent_list",
   "asset_agent_create",
+  "asset_agent_request",
   "contract_list",
   "contract_detail",
   "contract_create",

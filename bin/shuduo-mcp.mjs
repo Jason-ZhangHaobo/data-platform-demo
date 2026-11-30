@@ -18,6 +18,7 @@ import { submitFundPreparation, readFundPreparation, executeFundPreparation, rea
 import { recheckFundRehearsal } from "../src/v2/fund-rehearsal-recheck.mjs";
 import {distributionReportMetricIds} from '../src/v2/distribution-report-contract.mjs';
 import { assetResourcePath } from "../src/v2/asset-resource-path.mjs";
+import { assetAgentRequestPath } from "../src/v2/asset-agent-request.mjs";
 import { readFrozenAssetQuality } from "../src/v2/frozen-asset-quality-client.mjs";
 import { submitAssetAnnotation, readAssetAnnotationRequest } from "../src/v2/asset-annotation-client.mjs";
 import readline from "node:readline";
@@ -336,7 +337,8 @@ const tools = [
   { name: "standard_create", description: "为可执行资产字段创建受限语义标准。", inputSchema: { type: "object", properties: { name: { type: "string" }, code: { type: "string" }, assetId: { type: "string" }, field: { type: "string" }, semanticType: { type: "string", enum: ["SECURITY_CODE", "CLIENT_ID", "DECIMAL_18_2", "TRADE_DATE"] }, description: { type: "string" } }, required: ["name", "code", "assetId", "field", "semanticType", "description"] } },
   { name: "standard_check", description: "在实际资产行上检查标准；无效值只返回哈希。", inputSchema: { type: "object", properties: { standardId: { type: "string" } }, required: ["standardId"] } },
   { name: "asset_agent_list", description: "列出受治理的数据资产Agent回答。", inputSchema: { type: "object", properties: {} } },
-  { name: "asset_agent_create", description: "让真实模型基于资产摘要和版本绑定血缘找数据、解释口径与影响，不读取业务行。", inputSchema: { type: "object", properties: { message: { type: "string" } }, required: ["message"] } },
+  { name: "asset_agent_create", description: "依据资产摘要和版本血缘发起问答。保留 requestId 可在结果未知时查回原请求。", inputSchema: { type: "object", properties: { message: { type: "string" }, requestId: { type: "string" } }, required: ["message"] } },
+  { name: "asset_agent_request", description: "按原提交账号和请求编号只读核对资产问答。", inputSchema: { type: "object", properties: { requestId: { type: "string" } }, required: ["requestId"], additionalProperties: false } },
   {name:'service_contract_gates',description:'只读查询数据服务契约门禁配置和历史判定；可指定确切版本，历史放行不代表当前时效。',inputSchema:{type:'object',properties:{serviceId:{type:'string'},versionId:{type:'string'}},required:['serviceId']}},
   {name:'service_contract_gate_bind',description:'为本机数据服务绑定确切契约版本和时间依据，不发布服务。',inputSchema:{type:'object',properties:{serviceId:{type:'string'},requestId:{type:'string'},input:{type:'object',properties:{contractId:{type:'string'},contractVersionId:{type:'string'},freshnessBasis:{type:'string',enum:['SOURCE_ROWS','PUBLICATION_FINISHED']}},required:['contractId','contractVersionId'],additionalProperties:false}},required:['serviceId','input','requestId']}},
   {name:'service_contract_gate_version',description:'审阅后保存门禁新版本，要求原绑定修订号、契约版本与理由；不发布服务。',inputSchema:{type:'object',properties:{serviceId:{type:'string'},bindingId:{type:'string'},requestId:{type:'string'},input:{type:'object',properties:{expectedBindingVersion:{type:'integer'},contractVersionId:{type:'string'},freshnessBasis:{type:'string',enum:['SOURCE_ROWS','PUBLICATION_FINISHED']},changeReason:{type:'string'}},required:['expectedBindingVersion','contractVersionId','freshnessBasis','changeReason'],additionalProperties:false}},required:['serviceId','bindingId','input','requestId']}},
@@ -982,11 +984,15 @@ async function callTool(name, args = {}, client=defaultClient) {
       { method: "POST", body: {} },
     );
   if (name === "asset_agent_list") return client.request("/assets/agent/tasks");
-  if (name === "asset_agent_create")
+  if (name === "asset_agent_request") return client.request(assetAgentRequestPath(args.requestId));
+  if (name === "asset_agent_create") {
+    if (args.requestId !== undefined) assetAgentRequestPath(args.requestId);
     return client.request("/assets/agent/tasks", {
       method: "POST",
       body: { message: args.message },
+      ...(args.requestId && { idempotencyKey: args.requestId }),
     });
+  }
   if(name==='service_contract_gates')return client.request(`/data-services/${encodeURIComponent(args.serviceId)}/contract-gates${args.versionId?'?version_id='+encodeURIComponent(args.versionId):''}`);
   if(name==='service_contract_gate_bind'||name==='service_contract_gate_version')return submitServiceGateWrite(client,args);
   if(name==='service_contract_gate_request')return lookupServiceGateWrite(client,args);
