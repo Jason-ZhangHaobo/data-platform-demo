@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
+import { encodingPreferences } from "./static-response.mjs";
 import {distributionContextIds,distributionContext,distributionFamilyForContext,distributionReferenceSql,outputContractForContext} from "./output-contracts.mjs";
 import { fundContext, fundFamily, fundOutputContract, fundReferenceSql } from "./fund-lookthrough.mjs";
 import { isFundContext, fundContextIds } from "./fund-contexts.mjs";
@@ -140,6 +142,41 @@ export function otherHoldingsScope(id) {
 }
 export const allContextIds = [...contextIds, ...stockCashContextIds];
 export const publicV2Contexts = () => allContextIds.map(publicContext);
+function agentContextMetadata(contexts) {
+  return contexts.map(({ id, name, definition, businessDate, tables, validationFamily, capabilities, outputContract }) => ({
+    id, name, definition, businessDate, validationFamily,
+    tables: tables.map(({ name, columns }) => ({ name, columns })),
+    ...(capabilities ? { capabilities } : {}),
+    ...(outputContract ? { outputContract } : {}),
+  }));
+}
+export function createAgentContextResponse(getContexts) {
+  let payload;
+  return (req, res) => {
+    if (req.url !== "/api/v2/contexts?view=agent") return false;
+    if (res.destroyed || res.writableEnded) return true;
+    const preference = encodingPreferences(req.headers["accept-encoding"]);
+    const gzip = preference.gzip > 0 && (!preference.identityExplicit || preference.gzip >= preference.identity);
+    const headers = { "Cache-Control": "no-store", Vary: "Accept-Encoding", "X-Content-Type-Options": "nosniff" };
+    if (!gzip && preference.identity === 0) {
+      res.writeHead(406, { ...headers, "Content-Length": "0" });
+      res.end();
+      return true;
+    }
+    if (!payload) {
+      const identity = Buffer.from(JSON.stringify(agentContextMetadata(getContexts())));
+      payload = { identity, gzip: gzipSync(identity) };
+    }
+    const body = gzip ? payload.gzip : payload.identity;
+    res.writeHead(200, {
+      ...headers, "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(body.length), ...(gzip ? { "Content-Encoding": "gzip" } : {}),
+    });
+    res.end(body);
+    return true;
+  };
+}
+export const servePublicAgentContext = createAgentContextResponse(publicV2Contexts);
 export const classicContextIds = [...allContextIds, ...distributionContextIds, ...fundContextIds];
 const validationFamilies = [
   {

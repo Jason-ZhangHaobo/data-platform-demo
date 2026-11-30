@@ -139,9 +139,12 @@ function observeInPage(expectedUrl, expectedScript, timeOrigin, done) {
         const guestLogin = guestControls.length === 1 && guestControls[0];
         if (!preview && guestLogin && !guestLogin.disabled && !guestLogin.title &&
             guestLogin.textContent.trim() === "受邀用户登录" && guestLogin.getClientRects().length > 0 &&
-            panel.querySelector(".agent-dev-boundary")?.textContent.includes("只读验收"))
+            panel.querySelector(".agent-dev-boundary")?.textContent.includes("只读验收")) {
+          const catalog = performance.getEntriesByName(location.origin+"/api/v2/contexts?view=agent")[0]
+            ?? performance.getEntriesByName(location.origin+"/api/v2/contexts")[0];
           return done({...samples,...selected,status:"OBSERVED",guestReadOnly:true,guestReadyMs:Math.round(performance.now()),contextsEndMs:
-            Math.round(performance.getEntriesByName(location.origin+"/api/v2/contexts")[0]?.responseEnd ?? 0)});
+            Math.round(catalog?.responseEnd ?? 0)});
+        }
       }
     }
     if (performance.now() >= deadline) return done({...samples,...selected,status:selected ? "SELECTION_OR_GUEST_UNCONFIRMED" : "FIRST_SCREEN_UNCONFIRMED"});

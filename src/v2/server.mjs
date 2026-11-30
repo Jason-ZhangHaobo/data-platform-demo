@@ -93,6 +93,8 @@ import {
   publicContext,
   contextIds,
   publicV2Contexts,
+  createAgentContextResponse,
+  servePublicAgentContext,
   classicContextIds,
   validationFamilyForContext,
   referenceSql,
@@ -1795,6 +1797,10 @@ export function createV2Server(options = {}) {
   const statefulRequests = createRequestLane();
   const fixtureContexts = () =>
     localClassicSpark ? classicContextIds.map(publicContext) : publicV2Contexts();
+  const serveAgentContext = localClassicSpark ? createAgentContextResponse(fixtureContexts) : servePublicAgentContext;
+  const serveFixtureContexts = (req, res) => {
+    if (!serveAgentContext(req, res)) return json(res, 200, fixtureContexts());
+  };
   const prefetchedPrivateInputs=new WeakMap();
   const handleRequest = async (req, res) => {
     const started = performance.now();
@@ -1968,7 +1974,7 @@ export function createV2Server(options = {}) {
       if (method === "GET" && !path.startsWith("/api/v2"))
         return await serveV2Static(res, root, path, req.headers["accept-encoding"], publicReadOnly ? {started,phase:"ready"} : undefined);
       // This admitted HTTP read serves built-in fixtures independent of project state.
-      if (isPublicContextRead(req, ingressChannel)) return json(res, 200, fixtureContexts());
+      if (isPublicContextRead(req, ingressChannel)) return serveFixtureContexts(req, res);
       if (typeof persistence.refresh === "function") await persistence.refresh();
       if (memberScopes)
         restrictMemberSecurityReader(memberScopes,auth.sessionFromHeaders(req.headers),path);
@@ -2537,7 +2543,7 @@ export function createV2Server(options = {}) {
       }
       if (!local && path.startsWith("/api/v2/data-services/"))
         throw fail(403, "当前受邀环境未启用受治理的数据服务");
-      if (path === contextsPath && method === "GET") return json(res, 200, fixtureContexts());
+      if (path === contextsPath && method === "GET") return serveFixtureContexts(req, res);
       if (path === "/api/v2/sources" && method === "GET")
         return json(res, 200, ingestion.listSources());
       if (path === "/api/v2/sources" && method === "POST") {
