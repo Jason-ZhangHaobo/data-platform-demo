@@ -80,9 +80,9 @@ export class ReplicatedMetadataStore extends MetadataStore {
     return this.flushQueue;
   }
 
-  async refresh() {
+  async refresh({ discardPending = false } = {}) {
     if (this.closed) throw new Error("云端元数据存储已关闭");
-    if (this.lastFlushError) {
+    if (discardPending || this.lastFlushError) {
       const remote = await this.backend.load(this.project);
       this.#load(remote.payload);
       this.remoteVersion = remote.revision;

@@ -13,8 +13,9 @@ export class CloudStateCoordinator {
   async refresh() {
     if (this.closed) throw new Error("云端状态协调器已关闭");
     if (this.lastFlushError) {
-      const dataState = await this.dataState.refresh(),
-        metadata = await this.metadata.refresh();
+      await this.flushQueue.catch(() => undefined);
+      const dataState = await this.dataState.refresh({ discardPending: true }),
+        metadata = await this.metadata.refresh({ discardPending: true });
       this.dirty = false;
       this.lastFlushError = undefined;
       return { metadata, dataState, recoveredFromConflict: true };
@@ -31,13 +32,14 @@ export class CloudStateCoordinator {
     this.flushQueue = this.flushQueue
       .catch(() => undefined)
       .then(async () => {
+        if (this.lastFlushError) throw this.lastFlushError;
         while (this.dirty || this.metadata.dirty || this.dataState.dirty) {
           this.dirty = false;
           try {
             // Data first: a metadata record must never point at a state snapshot
             // that has not reached durable storage yet. A failed metadata CAS may
-            // leave an unreferenced OSS revision, which is safe to overwrite after
-            // refreshing in the single-instance pilot deployment.
+            // leave an immutable, unreferenced OSS revision for the original
+            // request to reuse after recovery.
             await this.dataState.flush();
             await this.metadata.flush();
             this.lastFlushError = undefined;
@@ -64,7 +66,8 @@ export class CloudStateCoordinator {
 
   async closeReplicated({ closeDataStores = true } = {}) {
     if (this.closed) return;
-    if (this.dirty || this.metadata.dirty || this.dataState.dirty)
+    if (this.lastFlushError) await this.refresh();
+    else if (this.dirty || this.metadata.dirty || this.dataState.dirty)
       await this.flush();
     this.closed = true;
     this.metadata.setMutationListener?.(undefined);
@@ -76,10 +79,7 @@ export class CloudStateCoordinator {
   #markDirty() {
     this.dirty = true;
     queueMicrotask(() => {
-      if (!this.closed)
-        this.flush().catch((error) => {
-          this.lastFlushError = error;
-        });
+      if (!this.closed && !this.lastFlushError) void this.flush().catch(() => {});
     });
   }
 }

@@ -181,6 +181,36 @@ test("cloud coordinator durably flushes metadata and data as one request boundar
   await restoredMetadata.closeReplicated();
 });
 
+test("a failed data commit cannot publish dirty metadata on the next read", async () => {
+  const metadataBackend = new MemorySnapshotBackend(), dataBackend = new MemoryDataStateBackend(), stores = makeStores();
+  const metadata = await ReplicatedMetadataStore.open({ backend: metadataBackend, project: PROJECT, autoFlush: false });
+  const dataState = await ReplicatedDataState.open({ backend: dataBackend, stores, project: PROJECT, autoFlush: false });
+  const coordinator = new CloudStateCoordinator({ metadata, dataState });
+  const existing = metadata.create("data_service", PROJECT, { slug: "existing-holdings" });
+  await coordinator.flush();
+  let attempts = 0;
+  const save = dataBackend.compareAndSwap.bind(dataBackend);
+  dataBackend.compareAndSwap = async (...args) => {
+    attempts++;
+    throw Object.assign(Error("fixture object commit failed"), { code: "FIXTURE_DATA_COMMIT_FAILED" });
+  };
+  try {
+    writeAllStoreTypes(stores);
+    metadata.create("data_service", PROJECT, { slug: "uncommitted-holdings" });
+    await assert.rejects(coordinator.flush(), { code: "FIXTURE_DATA_COMMIT_FAILED" });
+    const refreshed = await coordinator.refresh();
+    assert.equal(refreshed.recoveredFromConflict, true);
+    assert.deepEqual(metadata.list("data_service", PROJECT).map(service => service.id), [existing.id]);
+    assert.equal((await metadataBackend.load(PROJECT)).revision, 1);
+    assert.equal((await dataBackend.load(PROJECT)).revision, 0);
+    assert.equal(stores.landingStore.readTable("raw_positions").length, 0);
+    assert.equal(attempts, 1);
+  } finally {
+    dataBackend.compareAndSwap = save;
+    await coordinator.closeReplicated({ closeDataStores: true });
+  }
+});
+
 test('distribution snapshots survive replica reopening without changing legacy snapshots',async()=>{
  const {getContext}=await import('../../src/v2/context.mjs'),{distributionMetadataForContext}=await import('../../src/v2/output-contract-metadata.mjs');
  const backend=new MemoryDataStateBackend(),stores=makeStores(),replica=await ReplicatedDataState.open({backend,stores,project:PROJECT,autoFlush:false});
