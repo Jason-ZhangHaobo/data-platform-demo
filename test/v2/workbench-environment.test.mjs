@@ -139,7 +139,7 @@ test('actual consumption view shows immutable plan fields, limited authorization
  assert.match(render({...scope,plan:undefined}),/当前消费窗口未开放、已到期或计划不可用/);
  const source=readFileSync('web/src/DataServicesWorkbench.tsx','utf8');
  assert.match(source,/if\(!selected\?\.currentVersion\|\|!canWrite\|\|consumptionScope\)return/);
- assert.match(source,/if\(!versionReview\?\.accepted\|\|!canWrite\|\|consumptionScope\)return/);
+ assert.match(source,/if\(!versionReview\?\.accepted\|\|!canWrite\|\|consumptionScope\|\|busy\|\|pendingSwitch\)return/);
  assert.match(source,/consumptionScope\?consumptionApplicationInput\(consumptionScope,services\)/);
  assert.match(source,/appAlreadyExists \|\| consumptionScope&&!plannedApplicationBody/);
  assert.match(source,/serviceApplicationStatus\(app,scopeClock\)!=="ACTIVE"/);
