@@ -5,7 +5,8 @@ export type CustomerAssetAnalysis = {
   report:{requestId:string;reportId:string;versionId:string;runId:string;reportSnapshotId:string;resultHash:string};
   source:{taskId:string;releaseId:string;batchId:string;sequence:number;packageDigest:string;revisionId:string;
     developmentRunId:string;sourceType:'SERVER_MYSQL';syncTaskId:string;syncRunId:string;sourceRevisionId:string;
-    metadataVersionId:string;landingReceiptHash:string;landingSnapshotHash:string;snapshotHash:string;businessDate:string;advisorId:string};
+    metadataVersionId:string;landingReceiptHash:string;landingSnapshotHash:string;snapshotHash:string;businessDate:string;advisorId:string;
+    syncMode?:'INCREMENTAL_UPSERT';retainedRows?:number};
   customers:{customerKey:string;clientLabel:string;totalAssets:string;holdingMarketValue:string;availableCash:string;
     securityCount:number;nullMarketValueCount:number;assetClasses:Distribution[];industries:Distribution[]}[];
 };

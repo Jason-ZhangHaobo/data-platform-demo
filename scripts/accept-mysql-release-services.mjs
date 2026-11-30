@@ -10,7 +10,7 @@ const cashFields = ["client_id", "available_cash", "total_assets"];
 
 // The caller owns the disposable local project. Use its public product routes
 // for setup, and a separate bearer-only HTTP client for the actual queries.
-export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, packageId, packageDigest, batchIds, expectedRows}) {
+export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, packageId, packageDigest, batchIds, expectedRows, slugPrefix = "mysql"}) {
   const {origin} = new URL(base);
   assert.match(base, /^http:\/\/127\.0\.0\.1:\d+\/api\/v2$/);
   assert.equal(batchIds.length, 2);
@@ -48,11 +48,11 @@ export async function verifyMysqlReleaseServices({base, api, taskId, releaseId, 
       assert.equal(source.sourceEvidence.syncRunId, bundle.manifest.source.syncInput.runId);
       assert.equal(source.sourceEvidence.snapshotHash, bundle.manifest.source.syncInput.snapshotHash);
 
-      const holdings = await publish("dapi", {name:"虚构持仓市值查询 "+sequence, slug:"mysql-holdings-"+sequence,
+      const holdings = await publish("dapi", {name:"虚构持仓市值查询 "+sequence, slug:slugPrefix+"-holdings-"+sequence,
         sourceReleaseRunId:batchId, fields:holdingsFields, rateLimitPerMinute:12, timeoutMs:3000}, source);
-      const cash = await publish("dapi", {name:"虚构可用现金查询 "+sequence, slug:"mysql-cash-"+sequence,
+      const cash = await publish("dapi", {name:"虚构可用现金查询 "+sequence, slug:slugPrefix+"-cash-"+sequence,
         sourceReleaseRunId:batchId, fields:cashFields, rateLimitPerMinute:12, timeoutMs:3000}, source);
-      const combined = await publish("xapi", {name:"虚构客户资产组合 "+sequence, slug:"mysql-assets-"+sequence,
+      const combined = await publish("xapi", {name:"虚构客户资产组合 "+sequence, slug:slugPrefix+"-assets-"+sequence,
         steps:[{alias:"holdings",dapiId:holdings.id,dapiVersionId:holdings.versionId},
           {alias:"cash",dapiId:cash.id,dapiVersionId:cash.versionId}], rateLimitPerMinute:6, timeoutMs:3000}, source);
       for (const service of [holdings,cash,combined]) versionIds.add(service.versionId);

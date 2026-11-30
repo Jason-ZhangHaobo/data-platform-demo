@@ -114,7 +114,7 @@ function checkedCustomerArchive({store,project,ingestion,resolved,actorId}) {
       evidence.snapshotHash!==binding.snapshotHash || evidence.syncRunId!==binding.runId ||
       evidence.metadataVersionId!==binding.metadataVersionId || evidence.businessDate!==frozen.businessDate) throw unproven();
   const sync=store.get('offline_sync_run',binding.runId,project);
-  return {frozen,binding,sync};
+  return {frozen,binding,sync,archive};
 }
 
 // Only this projection leaves the server for a planning call. Values and
@@ -142,7 +142,7 @@ export function customerAssetAnalysis({store,project,ingestion,record,artifacts,
       !same(run.sourceEvidence,evidence) || !same(resolved.rows,data.rows) || snapshot.assetId!==resolved.asset.id ||
       snapshot.contentHash!==resolved.asset.evidenceHash || snapshot.assetVersionId!==src.batchId) throw unproven();
   assertSyncReportWidgets(run.widgets, resolved.expected);
-  const {frozen,binding,sync}=checkedCustomerArchive({store,project,ingestion,resolved,actorId:record.actorId});
+  const {frozen,binding,sync,archive}=checkedCustomerArchive({store,project,ingestion,resolved,actorId:record.actorId});
   const batch=store.get('release_run',src.batchId,project);
   const body={protocol:'shuduo-customer-asset-analysis/v1',scope:'LOCAL_TEST_ONLY',readOnly:true,
     report:{requestId:record.requestId,reportId:report.id,versionId:version.id,runId:run.id,
@@ -150,7 +150,8 @@ export function customerAssetAnalysis({store,project,ingestion,record,artifacts,
     source:{taskId:src.taskId,releaseId:src.releaseId,batchId:src.batchId,sequence:batch.sequence,packageDigest:src.packageDigest,
       revisionId:src.revisionId,developmentRunId:src.runId,sourceType:'SERVER_MYSQL',syncTaskId:binding.taskId,syncRunId:binding.runId,
       sourceRevisionId:binding.sourceRevisionId,metadataVersionId:binding.metadataVersionId,landingReceiptHash:sync.landingReceiptHash,
-      landingSnapshotHash:binding.landingSnapshotHash,snapshotHash:binding.snapshotHash,businessDate:frozen.businessDate,advisorId:frozen.advisorId},
+      landingSnapshotHash:binding.landingSnapshotHash,snapshotHash:binding.snapshotHash,businessDate:frozen.businessDate,advisorId:frozen.advisorId,
+      ...(archive.syncMode?{syncMode:archive.syncMode,retainedRows:archive.retainedRows}:{})},
     customers:customerAssetMetrics(frozen,data.rows)};
   return {...body,digest:publishedReportHash(body)};
 }

@@ -43,9 +43,11 @@ export async function checkedCustomerAssetAnalysis(value, expected) {
     reportSnapshotId:report.reportSnapshotId,resultHash:report.resultHash})) {
     if (expected[field]!==undefined && expected[field]!==actual) invalid();
   }
+  const incremental=source?.syncMode!==undefined;
   if (!exact(source,['taskId','releaseId','batchId','sequence','packageDigest','revisionId','developmentRunId',
       'sourceType','syncTaskId','syncRunId','sourceRevisionId','metadataVersionId','landingReceiptHash',
-      'landingSnapshotHash','snapshotHash','businessDate','advisorId']) || source.sourceType!=='SERVER_MYSQL' ||
+      'landingSnapshotHash','snapshotHash','businessDate','advisorId',...(incremental?['syncMode','retainedRows']:[])]) || source.sourceType!=='SERVER_MYSQL' ||
+      (incremental && (source.syncMode!=='INCREMENTAL_UPSERT'||!Number.isSafeInteger(source.retainedRows)||source.retainedRows<0||source.retainedRows>500)) ||
       ![source.taskId,source.releaseId,source.batchId,source.revisionId,source.developmentRunId,source.syncTaskId,
         source.syncRunId,source.sourceRevisionId,source.metadataVersionId].every(uuid) ||
       ![source.packageDigest,source.landingReceiptHash,source.landingSnapshotHash,source.snapshotHash].every(hash) ||

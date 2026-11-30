@@ -59,3 +59,15 @@ test('even internally rehashed amounts, ratios and projections must match the de
   }
   await assert.rejects(checkedCustomerAssetAnalysis({...receipt,digest:'0'.repeat(64)},expected));
 });
+
+test('incremental report source evidence and CSV display the confirmed retained rows together', async()=>{
+  const { customerAnalysisCsv } = await import('../../web/src/customer-analysis-csv.ts');
+  const original = fixture(), expected = {requestId:original.report.requestId};
+  const receipt = signed({...original,source:{...original.source,syncMode:'INCREMENTAL_UPSERT',retainedRows:1}});
+  const confirmed = await checkedCustomerAssetAnalysis(receipt,expected);
+  assert.match(customerAnalysisCsv(confirmed,confirmed.customers[0].customerKey,confirmed.digest).content,
+    /MySQL 增量持仓归档（保留 1 行）/);
+  for (const source of [{...receipt.source,syncMode:'FULL'}, {...receipt.source,retainedRows:501},
+    {...original.source,retainedRows:1}])
+    await assert.rejects(checkedCustomerAssetAnalysis(signed({...receipt,source}),expected));
+});

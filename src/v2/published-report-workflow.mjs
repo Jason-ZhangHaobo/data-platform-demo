@@ -7,6 +7,7 @@ import { isSyncReportEvidence, syncReportLineage } from "./sync-sql-report.mjs";
 import { customerAssetAnalysis,customerAnalysisPlanCapability } from './customer-asset-analysis.mjs';
 import { requestsCustomerAnalysis,hasCustomerBalanceWidgets } from './customer-analysis-plan-contract.mjs';
 import { archivedSyncInputKind } from './sync-sql-selection.mjs';
+import { mysqlArchiveStrategies } from './mysql-holdings-archive.mjs';
 const fail=(status,code,message)=>Object.assign(Error(message),{status,code});
 export const publishedReportRequestKey=(project,actor,id)=>`${project}:published-report:v1:${actor}:${id}`;
 export function createPublishedReportWorkflow({store,project,reports,reportStore,resolveSource,ingestion,provenance,fundSignedExecutionFor,readSyncCalls,afterStep=()=>{}}){
@@ -41,7 +42,7 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
    if(revision?.author!==actor||binding?.kind!==archivedSyncInputKind||binding.runId!==proof.syncRunId||
       binding.snapshotHash!==proof.snapshotHash||binding.metadataVersionId!==proof.metadataVersionId) return;
    const task=store.get('offline_sync_task',binding.taskId,project);
-   if(task?.sourceType==='SERVER_MYSQL' && task.mode==='FULL' && task.targetTable==='raw_positions') return record.requestId;
+   if(task?.sourceType==='SERVER_MYSQL' && Object.hasOwn(mysqlArchiveStrategies,task.mode) && task.targetTable==='raw_positions') return record.requestId;
  };
  const view=(r,artifacts)=>{
   const result={protocol:'shuduo-published-report-creation/v1',id:r.id,requestId:r.requestId,status:r.status,scope:'LOCAL_TEST_ONLY',source:r.input.source,name:r.input.name,stage:r.stage,error:r.error,
