@@ -395,9 +395,14 @@ export class LandingStore {
   }
 
   hasMysqlMirrorReceipt(targetTable) {
-    return Boolean(this.db.prepare(
-      "SELECT 1 FROM landing_run_receipts WHERE target_table=? AND json_extract(payload,'$.mode')=? LIMIT 1",
-    ).get(targetTable, mysqlMirrorMode));
+    const row = this.db.prepare(
+      `SELECT json_valid(payload) AS valid FROM landing_run_receipts
+       WHERE target_table=? AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.mode')=? ELSE 1 END
+       LIMIT 1`,
+    ).get(targetTable, mysqlMirrorMode);
+    if (row?.valid === 0)
+      throw fail(409, '原同步落地回执与任务、版本或结果不一致', 'SYNC_LANDING_RECEIPT_MISMATCH');
+    return Boolean(row);
   }
 
   #checkedMysqlMirrorStart(target, binding, { expectedRunId, sourceIdentity }) {

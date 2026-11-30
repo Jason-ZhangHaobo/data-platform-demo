@@ -263,7 +263,8 @@ export function IngestionWorkbench({
     ? { runId: pendingLanding.runId, receiptHash: pendingLanding.receiptHash } : undefined;
   const originalOperationBusy = busy === "run-task" || busy === "settle-original-run";
   const waitingForOriginal = Boolean(original && !terminalReceipt(original.receipt));
-  const hasOutstandingRun = selectedTask?.runs.some(run => ["RUNNING", "UNCONFIRMED"].includes(run.status));
+  const hasOutstandingRun = selectedTask?.runs.some(run => ["RUNNING", "UNCONFIRMED"].includes(run.status) ||
+    (selectedTask.mode===mysqlMirrorMode&&run.id===selectedTask.lastRunId&&run.status==='INTERRUPTED'));
   const mayResumeMirror = selectedTask?.mode === mysqlMirrorMode && !!original?.receipt &&
     original.receipt.state === 'UNCONFIRMED' && original.receipt.run.status === 'INTERRUPTED' &&
     selectedTask.lastRunId === original.receipt.run.id;
