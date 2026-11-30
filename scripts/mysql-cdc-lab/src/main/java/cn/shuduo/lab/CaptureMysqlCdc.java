@@ -55,9 +55,11 @@ public final class CaptureMysqlCdc {
         var commits = new AtomicInteger();
         var healthy = new AtomicBoolean(true);
         var executor = Executors.newSingleThreadExecutor();
-        try (DebeziumEngine<ChangeEvent<String, String>> engine = DebeziumEngine.create(Json.class)
+        DebeziumEngine<ChangeEvent<String, String>> engine = DebeziumEngine.create(Json.class)
                 .using(config).using((success, message, error) -> healthy.set(success))
                 .notifying((records, committer) -> {
+                    boolean seedReady = false;
+                    boolean changesReady = false;
                     for (ChangeEvent<String, String> event : records) {
                         try {
                             if (DATA.equals(event.destination()) || TX.equals(event.destination())) {
@@ -66,11 +68,11 @@ public final class CaptureMysqlCdc {
                                 boolean snapshot = "r".equals(payload.path("op").asText());
                                 append(root.resolve(snapshot ? "seed.jsonl" : "changes.jsonl"), payload);
                                 if (snapshot && "last".equals(payload.path("source").path("snapshot").asText())) {
-                                    Files.writeString(root.resolve("seed-ready"), "ready");
+                                    seedReady = true;
                                 }
                                 if (TX.equals(event.destination()) && "END".equals(payload.path("status").asText())
                                         && commits.incrementAndGet() == 2) {
-                                    Files.writeString(root.resolve("changes-ready"), "ready");
+                                    changesReady = true;
                                 }
                             }
                         } catch (java.io.IOException failure) {
@@ -79,7 +81,10 @@ public final class CaptureMysqlCdc {
                         committer.markProcessed(event);
                     }
                     committer.markBatchFinished();
-                }).build()) {
+                    if (seedReady) marker(root.resolve("seed-ready"));
+                    if (changesReady) marker(root.resolve("changes-ready"));
+                }).build();
+        try {
             var future = executor.submit(engine);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(100);
             while (!future.isDone() && !Files.exists(root.resolve("stop")) && System.nanoTime() < deadline) {
@@ -93,6 +98,14 @@ public final class CaptureMysqlCdc {
             if (!healthy.get()) throw new IllegalStateException("Debezium reported capture failure");
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    private static void marker(Path path) {
+        try {
+            Files.writeString(path, "ready");
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
         }
     }
 

@@ -54,15 +54,15 @@ test('real Debezium transactions apply to a recoverable holdings target with ori
   });
   closeSync(fd);
   const exited=new Promise(resolve=>capture.once('exit',resolve));
+  // The fixture log may contain only disposable data. Redact both fixture passwords anyway.
+  const captureTail=()=>readFileSync(engineLog,'utf8').slice(-2600).replaceAll(capturePassword,'[redacted]').replaceAll(writerPassword,'[redacted]');
   const awaitMarker=async(marker)=>{
     for(let i=0;i<160;i++){
       if(existsSync(join(root,marker)))return;
       if(capture.exitCode!==null)break;
       await delay(400);
     }
-    // The fixture log may contain only disposable data. Redact both fixture passwords anyway.
-    const tail=readFileSync(engineLog,'utf8').slice(-2600).replaceAll(capturePassword,'[redacted]').replaceAll(writerPassword,'[redacted]');
-    assert.fail('Debezium marker missing '+marker+'\n'+tail);
+    assert.fail('Debezium marker missing '+marker+'\n'+captureTail());
   };
   await awaitMarker('seed-ready');
   await writer.beginTransaction();
@@ -78,7 +78,8 @@ test('real Debezium transactions apply to a recoverable holdings target with ori
   await writer.commit();
   await awaitMarker('changes-ready');
   writeFileSync(join(root,'stop'),'stop');
-  assert.equal(await exited,0);
+  const captureExit=await exited;
+  assert.equal(captureExit,0,captureExit===0?undefined:captureTail());
 
   const seedText=readFileSync(join(root,'seed.jsonl'),'utf8');
   const source=JSON.parse(seedText.split('\n')[0]).source;
@@ -91,7 +92,14 @@ test('real Debezium transactions apply to a recoverable holdings target with ori
       '--kind',kind,'--out-file',join(fixtureRoot,output)],{},{
       output:text=>messages.push(text),error:text=>errors.push(text),
     });
-    assert.equal(code,0,errors.join(' '));
+    if(code!==0){
+      const layout=readFileSync(join(root,input),'utf8').trimEnd().split('\n').map(line=>{
+        const value=JSON.parse(line);
+        return {op:value.op,boundary:value.status,snapshot:value.source?.snapshot,keys:Object.keys(value.after??value.before??{}),
+          dateType:typeof (value.after??value.before)?.trade_date,order:value.transaction?.total_order,events:value.event_count};
+      });
+      assert.fail(errors.join(' ')+' '+JSON.stringify(layout));
+    }
     return JSON.parse(messages[0]);
   };
   const seed=await prepare('SNAPSHOT','seed.jsonl','cdc_seed.csv');
