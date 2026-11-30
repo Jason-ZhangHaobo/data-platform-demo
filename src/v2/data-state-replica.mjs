@@ -364,9 +364,9 @@ export class ReplicatedDataState {
     return this.flushQueue;
   }
 
-  async refresh() {
+  async refresh({ discardPending = false } = {}) {
     if (this.closed) throw new Error("云端业务状态存储已关闭");
-    if (this.lastFlushError) {
+    if (discardPending || this.lastFlushError) {
       const remote = await this.backend.load(this.project);
       replaceDataStores(this.stores, remote.payload, this.project);
       this.remoteRevision = remote.revision;

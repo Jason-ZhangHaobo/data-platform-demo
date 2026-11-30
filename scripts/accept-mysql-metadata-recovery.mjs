@@ -62,7 +62,7 @@ async function postWithLostResponse(port, path, headers, body, key, expectedStat
 
 // The real OSS snapshot protocol uses this disposable object transport
 // across processes. It never resolves or connects to the fictional host.
-function fileObjects(directory) {
+function fileObjects(directory, refuseSnapshot) {
   return new OssDataStateBackend({
     bucket: "fixture-objects", endpoint: "example.invalid", key: "state.json", maxBytes: 1024 * 1024,
     credentials: { accessKeyId: "fixture-id", accessKeySecret: "fixture-key" },
@@ -77,6 +77,10 @@ function fileObjects(directory) {
     }
     assert.equal(options.method, "PUT");
     assert.equal(options.headers["x-oss-forbid-overwrite"], "true");
+    if (refuseSnapshot && JSON.parse(options.body).payload.tables.serviceSnapshots.some(row => row.id === refuseSnapshot.id)) {
+      refuseSnapshot.onAttempt();
+      return new Response(null, { status: 403 });
+    }
     try { await writeFile(file, options.body, { flag: "wx", mode: 0o600 }); }
     catch (error) { if (error.code === "EEXIST") return new Response(null, { status: 409 }); throw error; }
     return new Response(null, { status: 200 });
@@ -111,21 +115,25 @@ async function seedPrivatePublication(env, batch) {
       sourceAgentTaskId: agent.id, sourceCodeHash: revision.hash, packageId: bundle.id, packageDigest: bundle.digest,
       approvalId: approval.id, publicDeployed: false,
     });
-    const run = store.create("release_run", PROJECT, {
+    const batchRecord = {
       releaseId: release.id, mode: release.mode, scope: release.scope, status: "SUCCEEDED", published: true, publicDeployed: false,
       schedulerTriggered: true, clockMode: "FC_TIMER", engine: batch.engine, engineVersion: batch.engineVersion,
       mainSqlExecuted: true, packageId: bundle.id, packageDigest: bundle.digest, rows: batch.rows, validation,
       testSqlValidation: { passed: true, sqlHash: sha256(bundle.files["tests.sql"]) },
-    });
-    return { taskId: agent.id, releaseId: release.id, batchId: run.id, packageDigest: bundle.digest };
+    };
+    const [run, failedObjectRun, orphanObjectRun] = [1, 2, 3].map(sequence =>
+      store.create("release_run", PROJECT, { ...batchRecord, sequence }));
+    return { taskId: agent.id, releaseId: release.id, batchId: run.id, packageDigest: bundle.digest,
+      failedObjectBatchId: failedObjectRun.id, orphanObjectBatchId: orphanObjectRun.id };
   } finally {
     await store.closeReplicated();
   }
 }
 
-async function startFixture(directory, objects, env) {
+async function startFixture(directory, objects, env, faults) {
   await mkdir(directory);
-  const child = fork(fixtureFile, [directory, objects], { env, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const child = fork(fixtureFile, [directory, objects, JSON.stringify(faults ?? {})],
+    { env, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
   const exited = once(child, "exit");
   const stop = async (abrupt = false) => {
     child.kill(abrupt ? "SIGKILL" : "SIGTERM");
@@ -137,7 +145,12 @@ async function startFixture(directory, objects, env) {
     const [ready] = await once(child, "message", { signal: AbortSignal.timeout(15000) });
     assert.equal(ready.pid, child.pid);
     assert.ok(Number.isInteger(ready.port) && ready.port > 0);
-    return { ...ready, stop };
+    return { ...ready, stop, async failures() {
+      const reading = once(child, "message", { signal: AbortSignal.timeout(5000) });
+      child.send("failures");
+      const [counts] = await reading;
+      return counts;
+    } };
   } catch (error) {
     child.kill();
     await exited;
@@ -165,16 +178,19 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     inspector = await MySqlMetadataBackend.open(env);
     const [[{ version }]] = await inspector.pool.query("SELECT VERSION() AS version");
     assert.match(version, /^8\./);
-    const boot = async () => {
+    const metadataFailureSlug = "metadata-incomplete-draft", dataFailureSlug = "object-incomplete-draft";
+    const refusedSnapshotId = "release-run:" + source.failedObjectBatchId;
+    const orphanSnapshotId = "release-run:" + source.orphanObjectBatchId;
+    const boot = async faults => {
       if (instance) {
         await instance.stop(true);
         instance = undefined;
       }
-      instance = await startFixture(join(root, "instance-" + ++bootCount), objects, env);
+      instance = await startFixture(join(root, "instance-" + ++bootCount), objects, env, faults);
       assert.ok(!instanceIds.has(instance.pid));
       instanceIds.add(instance.pid);
     };
-    await boot();
+    await boot({ refusedSnapshotId, metadataFailureSlug });
     const call = async (path, status, { body, headers, key = randomUUID() } = {}) => {
       const response = await fetch("http://127.0.0.1:" + instance.port + "/api/v2" + path, {
         method: body === undefined ? "GET" : "POST", signal: AbortSignal.timeout(8000),
@@ -234,6 +250,27 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     };
     const callIds = [];
     for (const item of endpoints) callIds.push(await query(item));
+    const drafts = "/data-services/dapis";
+    const failedDraft = (slug, sourceReleaseRunId) => ({ name: slug, slug, sourceReleaseRunId, fields: ["client_id", "total_assets"] });
+    const dataFailureInput = failedDraft(dataFailureSlug, source.failedObjectBatchId);
+    const metadataFailureInput = failedDraft(metadataFailureSlug, source.orphanObjectBatchId);
+    const dataFailureKey = randomUUID(), metadataFailureKey = randomUUID();
+    const checkAbsentInMysql = async (key, slug, revision) => {
+      const state = await inspector.load(PROJECT);
+      assert.equal(state.revision, revision);
+      assert.ok(!state.payload.idempotency.some(item => item.key.endsWith(":" + key)));
+      assert.ok(!state.payload.documents.some(item => item.kind === "data_service" && JSON.parse(item.data).slug === slug));
+    };
+    const checkUnavailable = async slug => {
+      assert.ok(!(await read(drafts)).some(item => item.slug === slug));
+      await read("/open/dapis/" + slug, 404, consumer);
+    };
+    const beforeDataFailure = await inspector.load(PROJECT), initialObjects = await fileObjects(objects).load(PROJECT);
+    assert.equal((await write(drafts, dataFailureInput, 503, dataFailureKey)).code, "CLOUD_DATA_STATE_UNAVAILABLE");
+    await checkUnavailable(dataFailureSlug);
+    await checkAbsentInMysql(dataFailureKey, dataFailureSlug, beforeDataFailure.revision);
+    assert.equal((await fileObjects(objects).load(PROJECT)).revision, initialObjects.revision);
+    for (const item of endpoints) await query(item);
     const history = async status => {
       const original = [];
       for (const callId of callIds) {
@@ -273,9 +310,16 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     checkDatabaseGrant(activeState, issued.application.id, "ACTIVE");
     checkDatabaseGrant(activeState, lostApplicationId, "ACTIVE");
     const activeRevision = activeState.revision;
-    const objectRevision = (await fileObjects(objects).load(PROJECT)).revision;
-    assert.ok(activeRevision > 0 && objectRevision > 0);
+    assert.equal((await write(drafts, metadataFailureInput, 409, metadataFailureKey)).code, "CLOUD_METADATA_CONFLICT");
+    await checkAbsentInMysql(metadataFailureKey, metadataFailureSlug, activeRevision);
+    const orphanObjects = await fileObjects(objects).load(PROJECT);
+    assert.equal(orphanObjects.revision, initialObjects.revision + 1);
+    const orphan = orphanObjects.payload.tables.serviceSnapshots.find(row => row.id === orphanSnapshotId);
+    assert.ok(orphan && orphan.row_count === expectedRows.length);
+    assert.deepEqual(await instance.failures(), { data: 1, metadata: 1 });
     await boot();
+    await checkUnavailable(metadataFailureSlug);
+    await checkUnavailable(dataFailureSlug);
     assert.deepEqual(await read(receiptPath), initial);
     assert.deepEqual(await history("ACTIVE"), originalCalls);
     await read(receiptPath, 404, other);
@@ -295,6 +339,22 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     assert.equal(replay.token, null);
     assert.deepEqual(new Set((await read(applications)).map(application => application.id)), new Set([issued.application.id, lostApplicationId]));
     assert.equal((await inspector.load(PROJECT)).revision, activeRevision);
+    const recoveredDraft = await write(drafts, metadataFailureInput, 201, metadataFailureKey);
+    assert.equal(recoveredDraft.status, "DRAFT");
+    assert.equal(recoveredDraft.currentVersion.snapshotId, orphanSnapshotId);
+    assert.equal(recoveredDraft.currentVersion.snapshotHash, orphan.content_hash);
+    assert.equal((await write(drafts, metadataFailureInput, 200, metadataFailureKey)).id, recoveredDraft.id);
+    assert.deepEqual(await fileObjects(objects).load(PROJECT), orphanObjects);
+    const freshDraft = await write(drafts, dataFailureInput, 201, dataFailureKey);
+    assert.equal(freshDraft.status, "DRAFT");
+    assert.equal(freshDraft.currentVersion.snapshotId, refusedSnapshotId);
+    assert.equal((await write(drafts, dataFailureInput, 200, dataFailureKey)).id, freshDraft.id);
+    const objectRevision = (await fileObjects(objects).load(PROJECT)).revision;
+    assert.equal(objectRevision, orphanObjects.revision + 1);
+    for (const draft of [recoveredDraft, freshDraft]) {
+      const tested = await write(drafts + "/" + draft.id + "/test", { pageSize: 1 });
+      assert.equal(tested.test.status, "PASSED");
+    }
     assert.equal((await write(applications + "/" + lostApplicationId + "/revoke", {})).status, "REVOKED");
     for (const item of endpoints) {
       await query(item);
@@ -320,6 +380,8 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
       abruptRestarts: 2, activeGrantRecovered: true, staleRevisionRejected: true, originalCallsRetained: callIds.length,
       ownerIsolationVerified: true, revokedGrantRecovered: true, duplicateApplications: 0,
       lostIssueResponseRecovered: true, lostRevocationResponseRecovered: true,
+      partialDraftCommitRecovery: true, objectFailureHidden: true, metadataFailureHidden: true,
+      immutableOrphanReused: true, originalDraftRequestsRecovered: 2,
       realSparkRowsReused: true, dataTransport: "FILE_BACKED_OSS_PROTOCOL_FIXTURE" };
   } finally {
     try { await instance?.stop(); }
@@ -331,18 +393,33 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
 }
 
 if (process.argv[1] === fixtureFile) {
-  const [instanceRoot, objects] = process.argv.slice(2);
+  const [instanceRoot, objects, faultInput] = process.argv.slice(2);
   assert.ok(instanceRoot && objects && process.send, "Use the disposable MySQL metadata acceptance harness");
+  const { refusedSnapshotId, metadataFailureSlug } = JSON.parse(faultInput ?? "{}");
+  const failures = { data: 0, metadata: 0 };
   const listener = startCloudV2Listener({ ...process.env, V2_FC_PUBLIC_HTTP_ENABLED: "true", V2_FC_PUBLIC_READ_ONLY: "false",
     V2_PROVISIONING_ONLY: "true", V2_PRIVATE_SMOKE_ENABLED: "true", V2_PRIVATE_DATA_SERVICES_ENABLED: "true",
     V2_ALLOW_INSECURE_PUBLIC_COOKIES: "true" }, {
     host: "127.0.0.1", port: 0, root: instanceRoot, createRunner: () => undefined,
     createArtifactStore: () => new LocalArtifactStore(join(instanceRoot, "artifacts")),
-    createDataBackend: () => fileObjects(objects),
+    createDataBackend: () => fileObjects(objects, refusedSnapshotId && { id: refusedSnapshotId, onAttempt: () => failures.data++ }),
+    openMetadataBackend: async env => {
+      const backend = await MySqlMetadataBackend.open(env);
+      if (metadataFailureSlug) {
+        const save = backend.compareAndSwap.bind(backend);
+        backend.compareAndSwap = (project, revision, payload) => {
+          const fail = payload.documents.some(row => row.kind === "data_service" && JSON.parse(row.data).slug === metadataFailureSlug);
+          if (fail) failures.metadata++;
+          return save(project, fail ? revision - 1 : revision, payload);
+        };
+      }
+      return backend;
+    },
   });
   const stop = () => void listener.close().then(() => process.exit(0), () => process.exit(1));
   process.once("SIGTERM", stop);
   process.once("disconnect", stop);
+  process.on("message", message => { if (message === "failures") process.send(failures); });
   await listener.ready;
   process.send({ port: listener.server.address().port, pid: process.pid });
 }
