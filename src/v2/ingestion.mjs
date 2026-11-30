@@ -2,7 +2,7 @@ import {changelogMode,normalizeChangeConfig,changeSpecHash,initializeChangeTable
 import {ingestionWatermark} from './ingestion-watermark.mjs';
 import { buildSyncSnapshot, checkedSyncSnapshot, syncSnapshotLimits } from './sync-run-snapshot.mjs';
 import {
-  checkedStandardSyncReceipt, standardLandingOutput, standardRunRequestHash,
+  checkedStandardSyncReceipt, mysqlMirrorMode, standardLandingOutput, standardRunRequestHash,
   standardSyncReceiptProtocol, syncLandingBinding, verifyStandardRunReceipt,
 } from './sync-standard-receipt.mjs';
 import { DatabaseSync } from "node:sqlite";
@@ -53,6 +53,7 @@ function mysqlColumnsForComparison(columns, previous = []) {
     ? { ...column, type: "DECIMAL" } : column);
 }
 const landingHash = rows => stableHash(rows.map(({ sourceHash: _source, syncedAt: _time, ...row }) => row));
+const supportedSyncModes = ['FULL', 'INCREMENTAL_UPSERT', changelogMode, mysqlMirrorMode];
 const staleSyncErrors = {
   SOURCE_REVISION_STALE: "数据源版本已变化，请新建同步任务版本",
   METADATA_STALE: "元数据版本已变化，请重新配置同步任务",
@@ -221,6 +222,7 @@ export class LandingStore {
     );
     this.db.exec('CREATE TABLE IF NOT EXISTS landing_run_snapshots(run_id TEXT PRIMARY KEY,target_table TEXT NOT NULL,payload TEXT NOT NULL,snapshot_hash TEXT NOT NULL,byte_count INTEGER NOT NULL)');
     this.db.exec('CREATE TABLE IF NOT EXISTS landing_run_receipts(run_id TEXT PRIMARY KEY,target_table TEXT NOT NULL,payload TEXT NOT NULL,receipt_hash TEXT NOT NULL)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS landing_receipt_target ON landing_run_receipts(target_table)');
     initializeChangeTables(this.db);
     this.mutationListener = undefined;
   }
@@ -229,7 +231,7 @@ export class LandingStore {
     this.mutationListener = listener;
   }
 
-  sync({ targetTable, mode, rows, mapping, keyFields, sourceHash, syncedAt, runId, snapshotBinding,changeConfig,changeGuard,standardExecution }) {
+  sync({ targetTable, mode, rows, mapping, keyFields, sourceHash, syncedAt, runId, snapshotBinding,changeConfig,changeGuard,standardExecution,mysqlMirror }) {
     const target = identifier(targetTable, "目标表"),
       normalizedMapping = normalizeMapping(mapping),
       keys = normalizeKeys(keyFields, normalizedMapping),
@@ -248,8 +250,13 @@ export class LandingStore {
       throw fail(422,"同步主键含不支持的控制字符，请清理后再同步","INVALID_SYNC_KEY_VALUE");
     if (mode!==changelogMode&&new Set(keyed.map((item) => item.key)).size !== keyed.length)
       throw fail(422, "当前批次包含重复同步主键", "DUPLICATE_SYNC_KEY");
-    if (!["FULL", "INCREMENTAL_UPSERT",changelogMode].includes(mode))
+    if (!supportedSyncModes.includes(mode))
       throw fail(400, "同步模式不支持", "INVALID_SYNC_MODE");
+    const mirror = mode === mysqlMirrorMode;
+    if (mirror && (!mysqlMirror || standardExecution?.sourceType !== 'SERVER_MYSQL' ||
+        !/^[a-f0-9]{64}$/.test(mysqlMirror.sourceIdentity ?? '') ||
+        projected.some(row => Object.values(row).includes(undefined))))
+      throw fail(422, '镜像批次须具备原 MySQL 完整快照证据', 'MYSQL_MIRROR_SNAPSHOT_REQUIRED');
     const managed=this.db.prepare('SELECT 1 FROM landing_change_targets WHERE target_table=?').get(target);
     if(mode!==changelogMode&&managed)throw fail(409,'变更受控目标不能用旧FULL/UPSERT覆盖','CHANGE_TARGET_MANAGED');
     const config=mode===changelogMode?normalizeChangeConfig(changeConfig,normalizedMapping,keys):undefined,
@@ -265,6 +272,11 @@ export class LandingStore {
       finalRows, targetHash, snapshotReceipt;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (!mirror && this.hasMysqlMirrorReceipt(target))
+        throw fail(409, '镜像专用目标不能被其他同步任务覆盖', 'MYSQL_MIRROR_TARGET_MANAGED');
+      const previousMirrorRows = mirror
+        ? this.#checkedMysqlMirrorStart(target, snapshotBinding, mysqlMirror)
+        : undefined;
       if (runId && this.db.prepare('SELECT 1 FROM landing_run_snapshots WHERE run_id=?').get(runId))
         throw fail(409,'原同步运行已留存快照，不允许重复落地覆盖','SYNC_SNAPSHOT_EXISTS');
       if (runId && this.hasStandardRunReceipt(runId))
@@ -280,6 +292,13 @@ export class LandingStore {
           .prepare("DELETE FROM landing_rows WHERE target_table=?")
           .run(target);
       }
+      if (previousMirrorRows) {
+        const present = new Set(keyed.map(item => item.key));
+        const remove = this.db.prepare('DELETE FROM landing_rows WHERE target_table=? AND row_key=?');
+        for (const previous of previousMirrorRows) {
+          if (!present.has(previous.rowKey)) deleted += remove.run(target, previous.rowKey).changes;
+        }
+      }
       const get = this.db.prepare(
           "SELECT payload FROM landing_rows WHERE target_table=? AND row_key=?",
         ),
@@ -292,7 +311,7 @@ export class LandingStore {
         if (!prior) inserted++;
         else if (prior.payload === payload) unchanged++;
         else updated++;
-        upsert.run(target, item.key, payload, sourceHash, syncedAt);
+        if (!mirror || prior?.payload !== payload) upsert.run(target, item.key, payload, sourceHash, syncedAt);
       }
       }
       finalRows = this.readTable(target);
@@ -320,10 +339,13 @@ export class LandingStore {
         this.db.prepare('INSERT INTO landing_change_targets VALUES(?,?,?,?,?,?) ON CONFLICT(target_table) DO UPDATE SET state_hash=excluded.state_hash,last_run_id=excluded.last_run_id,receipt=excluded.receipt').run(target,config.epochId,specHash,stateHash,runId,JSON.stringify(receipt));
       }
       if (standardExecution) {
+        if (mirror && snapshotReceipt?.snapshotStatus !== 'RETAINED')
+          throw fail(409, '镜像历史快照已达留存上限，本次目标未改变', 'MYSQL_MIRROR_ARCHIVE_REQUIRED');
         const receipt = { protocol: standardSyncReceiptProtocol, runId, targetTable: target, binding: snapshotBinding,
           mode, sourceType: standardExecution.sourceType, requestHash: standardExecution.requestHash,
           landedAt: new Date(standardExecution.now()).toISOString(), readCount: rows.length,
           inserted, updated, unchanged, deleted, finalCount: finalRows.length, targetHash, ...snapshotReceipt,
+          ...(mirror ? { sourceIdentity: mysqlMirror.sourceIdentity } : {}),
           ...(standardExecution.watermark === undefined ? {} : { watermark: standardExecution.watermark }) };
         const row = { run_id: runId, target_table: target, payload: canonical(receipt), receipt_hash: stableHash(receipt) };
         checkedStandardSyncReceipt(row, snapshotBinding.projectId);
@@ -370,6 +392,35 @@ export class LandingStore {
 
   hasStandardRunReceiptForTarget(targetTable) {
     return Boolean(this.db.prepare('SELECT 1 FROM landing_run_receipts WHERE target_table=? LIMIT 1').get(targetTable));
+  }
+
+  hasMysqlMirrorReceipt(targetTable) {
+    const row = this.db.prepare(
+      `SELECT json_valid(payload) AS valid FROM landing_run_receipts
+       WHERE target_table=? AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.mode')=? ELSE 1 END
+       LIMIT 1`,
+    ).get(targetTable, mysqlMirrorMode);
+    if (row?.valid === 0)
+      throw fail(409, '原同步落地回执与任务、版本或结果不一致', 'SYNC_LANDING_RECEIPT_MISMATCH');
+    return Boolean(row);
+  }
+
+  #checkedMysqlMirrorStart(target, binding, { expectedRunId, sourceIdentity }) {
+    const rows = this.readTable(target);
+    const commit = this.db.prepare('SELECT run_id,target_hash FROM landing_commits WHERE target_table=?').get(target);
+    const conflict = () => fail(409, '镜像目标的原批次或结果有变化，请重新核对', 'MYSQL_MIRROR_TARGET_CHANGED');
+    if ((commit?.run_id ?? null) !== expectedRunId) throw conflict();
+    if (!commit) {
+      if (rows.length || this.hasStandardRunReceiptForTarget(target)) throw conflict();
+      return rows;
+    }
+    const proof = this.readStandardRunReceipt(commit.run_id, binding.projectId);
+    if (proof?.mode !== mysqlMirrorMode || proof.targetHash !== commit.target_hash ||
+        commit.target_hash !== landingHash(rows) || proof.binding.taskId !== binding.taskId ||
+        proof.binding.configHash !== binding.configHash) throw conflict();
+    if (proof.sourceIdentity !== sourceIdentity)
+      throw fail(409, '当前 MySQL 库表与原镜像来源不同，目标保留原状', 'MYSQL_MIRROR_ORIGIN_CHANGED');
+    return rows;
   }
 
   inspectTarget(targetTable, { includeRows = false, includeRecordedRun = false } = {}) {
@@ -437,13 +488,14 @@ const normalizeKeys = (keys, mapping) => {
 };
 
 export class IngestionManager {
-  constructor({ store, landingStore, project, fixtureRoot, serverMysqlAdapter, allowChangelog = true, now = () => Date.now() }) {
+  constructor({ store, landingStore, project, fixtureRoot, serverMysqlAdapter, allowChangelog = true, allowMysqlMirror = false, now = () => Date.now() }) {
     this.store = store;
     this.landingStore = landingStore;
     this.project = project;
     this.fixtureRoot = realpathSync(fixtureRoot);
     this.serverMysqlAdapter = serverMysqlAdapter;
     this.allowChangelog = allowChangelog;
+    this.allowMysqlMirror = allowMysqlMirror;
     this.now = now;
   }
 
@@ -772,7 +824,8 @@ export class IngestionManager {
       ...standardLandingOutput(proof), landingReceiptHash: proof.receiptHash, status: 'SUCCEEDED',
       sourceType: task.sourceType, actualExecution: true, fullLifecycleE2E: false,
       ...(task.sourceType === 'SERVER_MYSQL' ? { sourceStrategy: task.mode === 'FULL'
-        ? 'BOUNDED_FULL_SNAPSHOT' : 'BOUNDED_SNAPSHOT_DIFF_UPSERT' } : {}),
+        ? 'BOUNDED_FULL_SNAPSHOT' : task.mode === mysqlMirrorMode
+          ? 'BOUNDED_SNAPSHOT_DIFF_MIRROR' : 'BOUNDED_SNAPSHOT_DIFF_UPSERT' } : {}),
       durationMs: Date.parse(proof.landedAt) - Date.parse(pending.startedAt), finishedAt: proof.landedAt,
       ...(reconciled ? { reconciled: true, recoveredFromStatus: pending.status } : {}),
       error: undefined, errorCode: undefined,
@@ -815,6 +868,13 @@ export class IngestionManager {
     if(!input||typeof input!=='object'||Array.isArray(input))throw fail(422,'同步配置须为对象','INVALID_SYNC_CONFIG');
     if(['operationField','sequenceField','deleteValues','changePolicy'].some(k=>Object.hasOwn(input,k)))throw fail(422,'请使用独立变更模式和完整changeConfig，不接受忽略的删除控项','UNKNOWN_CHANGE_OPTIONS');
     const config=this.#normalizeTask(input);
+    this.#assertMysqlMirrorOwnership(config);
+    if (config.mode === mysqlMirrorMode) {
+      const prior = this.landingStore.inspectTarget(config.targetTable, {includeRecordedRun:true});
+      if (prior.rowCount || prior.recordedRunId || this.landingStore.hasStandardRunReceiptForTarget(config.targetTable) ||
+          this.store.list('offline_sync_task', this.project).some(task => task.targetTable === config.targetTable))
+        throw fail(409, 'MySQL 镜像须独占没有历史任务的新目标表', 'MYSQL_MIRROR_TARGET_NOT_EMPTY');
+    }
     let registry;
     if(config.mode===changelogMode){
       registry=this.store.list('sync_change_target',this.project).find(r=>r.targetTable===config.targetTable);
@@ -826,6 +886,14 @@ export class IngestionManager {
       }
     }else if(input.changeConfig!==undefined||this.store.list('sync_change_target',this.project).some(r=>r.targetTable===config.targetTable))throw fail(409,'变更受控目标不可用旧模式覆盖，changeConfig仅供变更模式','CHANGE_TARGET_MANAGED');
     return this.store.create('offline_sync_task',this.project,{...config,...(registry?{changeRegistryId:registry.id}:{})});
+  }
+
+  #assertMysqlMirrorOwnership(task) {
+    const owner = this.store.list('offline_sync_task', this.project)
+      .find(item => item.targetTable === task.targetTable && item.mode === mysqlMirrorMode);
+    if (owner ? owner.id !== task.id :
+        this.landingStore.hasMysqlMirrorReceipt(task.targetTable))
+      throw fail(409, '镜像专用目标不能被其他同步任务覆盖', 'MYSQL_MIRROR_TARGET_MANAGED');
   }
 
   #changeRegistry(task){const r=this.store.get('sync_change_target',task.changeRegistryId,this.project);if(!r||r.targetTable!==task.targetTable||r.epochId!==task.changeConfig?.epochId||r.specHash!==task.changeSpecHash)throw fail(409,'变更目标登记与原任务不一致，不能推断恢复状态','CHANGE_REGISTRY_MISSING');return r;}
@@ -921,6 +989,8 @@ export class IngestionManager {
         "Agent未返回可验证的离线同步方案",
         "INVALID_INGESTION_PLAN",
       );
+    if (value.mode === mysqlMirrorMode)
+      throw fail(422, 'MySQL 镜像须在工作台或同步配置入口显式选择', 'MYSQL_MIRROR_MANUAL_ONLY');
     return { kind: "OFFLINE_SYNC", ...this.#normalizeTask(value) };
   }
 
@@ -948,7 +1018,7 @@ export class IngestionManager {
     if (!Object.keys(mapping).every((field) => sourceFields.has(field)))
       throw fail(400, "字段映射引用了不存在的源字段", "UNKNOWN_SOURCE_FIELD");
     const mode = input.mode;
-    if (!["FULL", "INCREMENTAL_UPSERT",changelogMode].includes(mode))
+    if (!supportedSyncModes.includes(mode))
       throw fail(400, "同步模式不支持", "INVALID_SYNC_MODE");
     const keyFields = normalizeKeys(input.keyFields, mapping),
       watermarkField = input.watermarkField
@@ -959,6 +1029,9 @@ export class IngestionManager {
       !Object.values(mapping).includes(watermarkField)
     )
       throw fail(400, "水位字段必须存在于目标映射中", "INVALID_WATERMARK");
+    if (mode === mysqlMirrorMode &&
+        (!this.allowMysqlMirror || source.sourceType !== 'SERVER_MYSQL' || watermarkField))
+      throw fail(422, '镜像仅支持本机 MySQL 完整快照，不能使用记录水位', 'MYSQL_MIRROR_CONFIG_INVALID');
     let changeConfig,changeSpec;
     if(mode===changelogMode){
       if(!this.allowChangelog||source.sourceType!=='LOCAL_CSV')throw fail(403,'CSV变更模式当前仅供本机CSV目标','CHANGE_LOCAL_ONLY');
@@ -991,6 +1064,7 @@ export class IngestionManager {
       started = this.now();
     let resumed,changeReservation;
     let landingAttempted = false;
+    this.#assertMysqlMirrorOwnership(task);
     if(task.mode!==changelogMode&&this.store.list('sync_change_target',this.project).some(r=>r.targetTable===task.targetTable))throw fail(409,'变更受控目标不可用旧任务覆盖','CHANGE_TARGET_MANAGED');
     if(task.mode===changelogMode&&!this.allowChangelog)throw fail(403,'变更模式当前仅供本机执行','CHANGE_LOCAL_ONLY');
     if (request.requestKey) {
@@ -1123,6 +1197,9 @@ export class IngestionManager {
       throw fail(409, '变更受控目标不可被MySQL任务覆盖', 'CHANGE_TARGET_MANAGED');
     if (task.sourceType !== "SERVER_MYSQL")
       throw fail(409, "当前同步任务不是SERVER_MYSQL", "SOURCE_TYPE_MISMATCH");
+    const mirror = task.mode === mysqlMirrorMode;
+    this.#assertMysqlMirrorOwnership(task);
+    let interrupted;
     if (request.requestKey) {
       const prior = this.store
         .list("offline_sync_run", this.project)
@@ -1130,7 +1207,9 @@ export class IngestionManager {
       if (prior) {
         if (prior.taskId !== task.id || prior.requestSignature !== request.requestSignature)
           throw fail(409, "相同幂等键不能用于不同同步请求", "SYNC_IDEMPOTENCY_CONFLICT");
-        return this.#replayStandard(task, prior);
+        if (mirror && prior.id === task.lastRunId && prior.status === 'INTERRUPTED' &&
+            !this.#standardReceipt(task, prior)) interrupted = prior;
+        else return this.#replayStandard(task, prior);
       }
     }
     const source = this.#source(task.sourceId);
@@ -1138,7 +1217,16 @@ export class IngestionManager {
       throw fail(409, "当前同步任务不是SERVER_MYSQL", "SOURCE_TYPE_MISMATCH");
     if (this.serverMysqlAdapter?.supportsOfflineSync !== true)
       throw fail(409, "服务端MySQL同步尚未启用", "MYSQL_SYNC_NOT_ENABLED");
-    const pending = this.store.create("offline_sync_run", this.project, {
+    if (mirror && !this.allowMysqlMirror)
+      throw fail(403, 'MySQL 镜像仅在本机回环开放', 'MYSQL_MIRROR_LOCAL_ONLY');
+    if (mirror && !interrupted && ['RUNNING','UNCONFIRMED','INTERRUPTED'].includes(task.status))
+      throw fail(409, '镜像已有待核对的原请求，请先查看其批次', 'MYSQL_MIRROR_RUN_PENDING');
+    const originalTarget = mirror
+      ? this.landingStore.inspectTarget(task.targetTable, {includeRecordedRun:true})
+      : undefined;
+    const pending = interrupted ? this.store.update('offline_sync_run', interrupted.id, this.project,
+      {status:'RUNNING',error:undefined,errorCode:undefined}, {expectedVersion:interrupted.version}) :
+      this.store.create("offline_sync_run", this.project, {
       taskId: task.id,
       status: "RUNNING",
       sourceType: "SERVER_MYSQL",
@@ -1152,6 +1240,7 @@ export class IngestionManager {
       actualExecution: true,
       fullLifecycleE2E: false,
     });
+    if (!pending) throw fail(409, '原镜像请求状态已有变化，请重新核对', 'MYSQL_MIRROR_RUN_PENDING');
     let landingAttempted = false;
     try {
       this.#beginTaskRun(task, pending);
@@ -1161,11 +1250,18 @@ export class IngestionManager {
       if (!metadata || source.currentMetadataId !== metadata.id)
         throw fail(409, "元数据版本已变化，请重新配置同步任务", "METADATA_STALE");
       const revision = this.#revision(task.sourceRevisionId),
-        snapshot = await this.serverMysqlAdapter.readRows(revision.tableName),
+        snapshot = await this.serverMysqlAdapter.readRows(revision.tableName, mirror ? {mirror:true} : undefined),
         currentColumns = snapshot.columns ?? (await this.serverMysqlAdapter.describe(revision.tableName)).columns;
       if (ingestionSchemaHash(metadata.columns) !== metadata.schemaHash ||
-          ingestionSchemaHash(mysqlColumnsForComparison(currentColumns, metadata.columns)) !== metadata.schemaHash)
+          ingestionSchemaHash(mirror ? currentColumns : mysqlColumnsForComparison(currentColumns, metadata.columns)) !== metadata.schemaHash)
         throw fail(409, "MySQL表结构在元数据采集后发生变化", "SOURCE_CHANGED");
+      if (mirror) {
+        const current = this.#source(task.sourceId);
+        if (current.currentRevisionId !== revision.id || current.currentMetadataId !== metadata.id)
+          throw fail(409, '读取期间原 MySQL 配置已有变化，目标保留原状', 'MYSQL_MIRROR_SOURCE_CHANGED');
+        if (snapshot.mirrorEvidence?.complete !== true || snapshot.rowCount !== snapshot.rows.length)
+          throw fail(409, '尚未取得 MySQL 完整快照，目标保留原状', 'MYSQL_MIRROR_SNAPSHOT_REQUIRED');
+      }
       const sourceKeyFields = task.keyFields.map(
           (target) =>
             Object.entries(task.mapping).find(([, mapped]) => mapped === target)?.[0],
@@ -1184,6 +1280,10 @@ export class IngestionManager {
         watermark=ingestionWatermark(rows,task.watermarkField?Object.entries(task.mapping).find(([,target])=>target===task.watermarkField)?.[0]:undefined,metadata.columns);
       landingAttempted = true;
       this.landingStore.sync({
+          ...(mirror ? { mysqlMirror: {
+            expectedRunId: originalTarget.recordedRunId ?? null,
+            sourceIdentity: snapshot.mirrorEvidence.sourceIdentity,
+          } } : {}),
           standardExecution: { sourceType: task.sourceType, requestHash: standardRunRequestHash(pending), watermark, now: () => this.now() },
           runId: pending.id,
           snapshotBinding: syncLandingBinding(task, this.project, sourceHash),
@@ -1204,7 +1304,7 @@ export class IngestionManager {
         sourceRevisionId: task.sourceRevisionId,
         metadataVersionId: task.metadataVersionId,
         configHash: task.configHash,
-        error: "服务端MySQL同步失败",
+        error: typeof error.code === 'string' && error.code.startsWith('MYSQL_MIRROR_') ? error.message : "服务端MySQL同步失败",
         errorCode: error.code ?? "MYSQL_SYNC_FAILED",
         durationMs: this.now() - started,
         finishedAt: new Date(this.now()).toISOString(),

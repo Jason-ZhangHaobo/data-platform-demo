@@ -76,6 +76,8 @@ GET `/quality/rules/:id/version-requests/:requestId`仅按原UUID回读，404 QU
 
 `POST /sync/tasks` 的 `mapping` 为源字段到目标字段的对象，`keyFields` 与 `watermarkField` 使用目标字段。字段映射不含表达式转换。可选的 `sourceRevisionId` 和 `metadataVersionId` 须同时提供，用于冻结已经核对的源／元数据版本；旧调用同时省略时使用服务端当前版本。
 
+本机回环的 MySQL `INCREMENTAL_MIRROR` 任务须使用独占新目标及主键映射。每次提交使用原配置和空对象，请求幂等键用于核对或恢复。成功回执包含写入、更新、原样保留、删除及最终行数，完整历史快照从原批次入口读取。[快照镜像](m4a-ingestion.md#按完整-mysql-快照同步删除)
+
 - 单独提供一个版本字段可返回400 `SYNC_SOURCE_BINDING_REQUIRED`；版本已变化返回409 `SYNC_SOURCE_BINDING_CHANGED`，不创建任务。
 - CLI `sync create` 支持 `--source-revision-id` 与 `--metadata-version-id`；MCP `sync_task_create` 使用同名JSON字段，均调用相同API。
 - 主键1—5列且逐列非空，含不支持的控制字符拒绝。执行失败回执可含 `EMPTY_SYNC_KEY`、`INVALID_SYNC_KEY_VALUE`，不修改原目标数据。

@@ -410,6 +410,46 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   assert.deepEqual((await api("/release/runs",200)).map(item=>item.id).sort(),[...batchIds].sort());
   assert.equal(generations,1);
   assert.deepEqual(planningCalls,{intent:1,report:2});
+  const mirrorTarget = "raw_positions_mirror";
+  const mirrorBody = {
+    name:"持仓删除镜像",sourceId:source.id,sourceRevisionId:newer.revisionId,metadataVersionId:newer.id,
+    mode:"INCREMENTAL_MIRROR",targetTable:mirrorTarget,
+    mapping:Object.fromEntries(fields.map(field=>[field,field])),keyFields:["position_id"],
+  };
+  const mirror = await api("/sync/tasks",201,mirrorBody,"mysql-mirror-task");
+  const mirrorPath = "/sync/tasks/"+mirror.id;
+  const mirrorRows = () => api("/sync/targets/"+mirrorTarget+"/rows",200);
+  const mirrorSeed = await api(mirrorPath+"/run",200,{},"mysql-mirror-seed");
+  assert.equal(mirrorSeed.sourceStrategy,"BOUNDED_SNAPSHOT_DIFF_MIRROR");
+  assert.deepEqual(counts(mirrorSeed),[3,3,0,0,3]);
+  const seedRows = await mirrorRows();
+  assert.deepEqual(seedRows.map(row=>row.position_id),["POS-001","POS-002","POS-003"]);
+  await api("/sync/tasks",409,{...mirrorBody,mode:"FULL"},"mysql-mirror-owner-conflict");
+
+  const [removed] = await writer.execute("DELETE FROM fixture_holdings WHERE position_id=?",["POS-002"]);
+  assert.equal(removed.affectedRows,1);
+  const [updated] = await writer.execute("UPDATE fixture_holdings SET market_value=? WHERE position_id=?",["1575.2400","POS-001"]);
+  assert.equal(updated.affectedRows,1);
+  const mirrored = await api(mirrorPath+"/run",200,{},"mysql-mirror-delete");
+  assert.deepEqual([...counts(mirrored),mirrored.deleted],[2,0,1,1,2,1]);
+  const mirroredRows = await mirrorRows();
+  assert.deepEqual(mirroredRows.map(row=>[row.position_id,row.market_value]),[["POS-001","1575.2400"],["POS-003","299.7500"]]);
+  assert.equal(mirroredRows[1].sourceHash,seedRows[2].sourceHash);
+  await writer.execute("DELETE FROM fixture_holdings WHERE position_id IN (?,?)",["POS-001","POS-003"]);
+  assert.equal((await api(mirrorPath+"/run",200,{},"mysql-mirror-delete")).id,mirrored.id);
+  assert.deepEqual(await mirrorRows(),mirroredRows);
+  const cleared = await api(mirrorPath+"/run",200,{},"mysql-mirror-clear");
+  assert.deepEqual([...counts(cleared),cleared.deleted],[0,0,0,0,0,2]);
+  assert.deepEqual(await mirrorRows(),[]);
+  for (const [saved,rows] of [[mirrorSeed,seedRows],[mirrored,mirroredRows]]) {
+    const archive = await api(mirrorPath+"/runs/"+saved.id+"/snapshot",200);
+    assert.equal(archive.status,"VERIFIED");
+    assert.deepEqual(projection(archive.rows),projection(rows));
+  }
+  assert.deepEqual(projection(await targetRows()),expected);
+  t.diagnostic(JSON.stringify({mirrorMySQLVersion:probe.serverVersion,mirrorSeed:mirrorSeed.finalCount,
+    mirrorUpdates:mirrored.updated,mirrorDeletes:[mirrored.deleted,cleared.deleted],mirrorFinal:cleared.finalCount,
+    mirrorHistoricalCounts:[3,2],mirrorReplayReturnedOriginal:true,otherTargetUnaffected:true}));
   t.diagnostic(JSON.stringify({engine:"MySQL", version:probe.serverVersion, sourceTable:table, metadataFields:fields.length,
     fullRows:baseline.finalCount, inserted:change.inserted, updated:change.updated, unchanged:change.unchanged,
     finalRows:landed.length, totalMarketValue:"1900.00", watermark:change.watermark, originalRequestRecovered:true,

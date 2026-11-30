@@ -247,7 +247,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo sources test|metadata --id ID
   shuduo sources revision --id ID --file positions_schema_change.csv
   shuduo sync list
-  shuduo sync create --name 名称 --source-id ID --target-table raw_positions --mode full|incremental|changelog --mapping from:to,... --keys position_id [--watermark trade_date] [--source-revision-id ID --metadata-version-id ID] [--change-epoch UUID --operation-field op --sequence-field seq] [--request-id UUID]
+  shuduo sync create --name 名称 --source-id ID --target-table raw_positions --mode full|incremental|changelog|mirror --mapping from:to,... --keys position_id [--watermark trade_date] [--source-revision-id ID --metadata-version-id ID] [--change-epoch UUID --operation-field op --sequence-field seq] [--request-id UUID]
   shuduo sync run --id ID [--request-id UUID]
   shuduo sync run-request --id TASK_UUID --request-id KEY
   shuduo sync settle-request --id TASK_UUID --request-id KEY --run-id RUN_UUID --receipt-hash SHA256 --confirm
@@ -1380,10 +1380,12 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
     }
     else if (resource === "sync" && action === "create") {
       const mode = required(parsed.options, "mode");
-      if (!["full", "incremental","changelog"].includes(mode))
-        throw new Error("--mode必须是full、incremental或changelog");
+      const modes = {full:"FULL",incremental:"INCREMENTAL_UPSERT",changelog:"INCREMENTAL_CHANGELOG",mirror:"INCREMENTAL_MIRROR"};
+      if (!Object.hasOwn(modes,mode))
+        throw new Error("--mode须为full、incremental、changelog或mirror");
       const controls=['change_epoch','operation_field','sequence_field'].some(k=>parsed.options[k]!==undefined);
       if(mode!=='changelog'&&controls)throw Error('变更控制字段仅供--mode changelog');if(mode==='changelog'&&parsed.options.watermark!==undefined)throw Error('变更模式使用独立序号，不使用记录水位');
+      if(mode==='mirror'&&parsed.options.watermark!==undefined)throw Error('MySQL 镜像使用完整快照，不使用记录水位');
       const changeConfig=mode==='changelog'?csvChangeConfig({epochId:parsed.options.change_epoch,operationField:parsed.options.operation_field,sequenceField:parsed.options.sequence_field}):undefined;
       const sourceRevisionId=parsed.options.source_revision_id,metadataVersionId=parsed.options.metadata_version_id;
       if(Boolean(sourceRevisionId)!==Boolean(metadataVersionId))throw Error("--source-revision-id与--metadata-version-id须同时提供");
@@ -1394,7 +1396,7 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
           name: required(parsed.options, "name"),
           sourceId: required(parsed.options, "source_id"),
           targetTable: required(parsed.options, "target_table"),
-          mode: mode === "full" ? "FULL" : mode==='changelog'?'INCREMENTAL_CHANGELOG':"INCREMENTAL_UPSERT",
+          mode: modes[mode],
           ...(changeConfig?{changeConfig}:{}),
           ...(sourceRevisionId?{sourceRevisionId,metadataVersionId}:{}),
           mapping: mapping(required(parsed.options, "mapping")),

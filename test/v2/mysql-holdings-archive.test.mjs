@@ -29,12 +29,18 @@ async function setup(t) {
   const rows = original.rows.map(cells=>Object.fromEntries(fields.map((name,i)=>
     [name==='market_value'?'amount_rmb':name,cells[i]])));
   let amountType = 'DECIMAL(18,2)', reads = 0;
+  const mirrorFixture = {complete:true,sourceIdentity:'a'.repeat(64),wait:undefined};
   const columns = () => Object.keys(mapping).map((name,index)=>({name, ordinal:index+1, nullable:false,
     type:name==='amount_rmb'?amountType:name==='trade_date'?'DATE':'VARCHAR'}));
   const adapter = {profileId:'server-mysql-synthetic',allowTables:['holdings_fixture'],supportsOfflineSync:true,
     async probe() {return {serverVersion:'8.4.fixture'};},
     async describe(tableName) {reads++;return {tableName,columns:columns(),rowCount:rows.length};},
-    async readRows() {reads++;return {rows:structuredClone(rows),columns:columns()};},
+    async readRows(_table, {mirror = false} = {}) {
+      reads++;
+      await mirrorFixture.wait;
+      return {rows:structuredClone(rows),columns:columns(),rowCount:rows.length,
+        ...(mirror ? {mirrorEvidence:{complete:mirrorFixture.complete,sourceIdentity:mirrorFixture.sourceIdentity}} : {})};
+    },
   };
   const app = createV2Server({root,serverMysqlAdapter:adapter,env:{V2_LOCAL_DEVELOPMENT:'true',V2_RELEASE_SCHEDULER_MODE:'DISABLED'}});
   t.after(async()=>{
@@ -49,8 +55,66 @@ async function setup(t) {
   const run = await ingestion.runServerMysqlTask(task.id);
   const resources = {store:app.store,project:PROJECT,ingestion,landingStore:app.landingStore};
   const read = () => archivedSyncSqlInput(resources,task.id,run.id);
-  return {app,resources,source,task,run,metadata,rows,read,reads:()=>reads,setType:value=>{amountType=value;}};
+  return {app,resources,source,task,run,metadata,rows,read,mirrorFixture,mapping,reads:()=>reads,setType:value=>{amountType=value;}};
 }
+
+test('an exclusive MySQL mirror rejects incomplete or changed origins and retains exact previous batches', async t => {
+  const f=await setup(t), ingestion=f.app.ingestion, targetTable='raw_positions_mirror';
+  const config={name:'虚构持仓镜像',sourceId:f.source.id,mode:'INCREMENTAL_MIRROR',targetTable,
+    mapping:f.mapping,keyFields:['position_id']};
+  await new Promise(resolve=>f.app.server.listen(0,'127.0.0.1',resolve));
+  const client=new V2Client({baseUrl:'http://127.0.0.1:'+f.app.server.address().port+'/api/v2'});
+  let task;
+  assert.equal(await runV2Cli(['sync','create','--name',config.name,'--source-id',config.sourceId,'--mode','mirror',
+    '--target-table',targetTable,'--mapping',Object.entries(config.mapping).map(pair=>pair.join(':')).join(','),'--keys','position_id'],
+    {},{client,output:text=>{task=JSON.parse(text);},error:()=>{}}),0);
+  assert.equal(task.mode,config.mode);
+  assert.throws(()=>ingestion.createTask({...config,mode:'FULL'}),{code:'MYSQL_MIRROR_TARGET_MANAGED'});
+  assert.throws(()=>ingestion.createTask({...config,targetTable:'raw_positions'}),{code:'MYSQL_MIRROR_TARGET_NOT_EMPTY'});
+  const run = (key=randomUUID())=>ingestion.runServerMysqlTask(task.id,{requestKey:key,requestSignature:'same-mirror-config'});
+  const first=await run(), firstRows=ingestion.previewTarget(targetTable);
+  assert.equal(first.finalCount,f.rows.length);
+  const dropped=f.rows.pop().position_id;
+  f.mirrorFixture.complete=false;
+  await assert.rejects(run(),{code:'MYSQL_MIRROR_SNAPSHOT_REQUIRED'});
+  f.mirrorFixture.complete=true;
+  f.mirrorFixture.sourceIdentity='b'.repeat(64);
+  await assert.rejects(run(),{code:'MYSQL_MIRROR_ORIGIN_CHANGED'});
+  assert.deepEqual(ingestion.previewTarget(targetTable),firstRows);
+  f.mirrorFixture.sourceIdentity='a'.repeat(64);
+  const key=randomUUID(), next=await run(key);
+  assert.equal(next.deleted,1);
+  assert.equal(next.unchanged,f.rows.length);
+  const beforeReplay=ingestion.previewTarget(targetTable), reads=f.reads();
+  assert.equal(beforeReplay.some(row=>row.position_id===dropped),false);
+  assert.equal((await run(key)).id,next.id);
+  assert.equal(f.reads(),reads);
+  assert.equal(ingestion.retainedRunSnapshot(task.id,first.id).rows.some(row=>row.position_id===dropped),true);
+  assert.deepEqual(ingestion.previewTarget('raw_positions').map(row=>row.position_id),firstRows.map(row=>row.position_id));
+});
+
+test('a MySQL mirror serializes requests and reuses a precommit interrupted run only by its original key', async t=>{
+  const f=await setup(t), ingestion=f.app.ingestion;
+  const task=ingestion.createTask({name:'镜像恢复验证',sourceId:f.source.id,mode:'INCREMENTAL_MIRROR',
+    targetTable:'holdings_recovery',mapping:f.mapping,keyFields:['position_id']});
+  let unblock;
+  f.mirrorFixture.wait=new Promise(resolve=>{unblock=resolve;});
+  const current=ingestion.runServerMysqlTask(task.id,{requestKey:'seed',requestSignature:'seed-signature'});
+  await assert.rejects(ingestion.runServerMysqlTask(task.id,{requestKey:'second'}),{code:'MYSQL_MIRROR_RUN_PENDING'});
+  unblock();
+  const seed=await current;
+  f.mirrorFixture.wait=undefined;
+  const prior=f.app.store.create('offline_sync_run',PROJECT,{taskId:task.id,status:'INTERRUPTED',sourceType:task.sourceType,
+    sourceRevisionId:task.sourceRevisionId,metadataVersionId:task.metadataVersionId,configHash:task.configHash,
+    standardReceiptVersion:1,requestKey:'same-interrupted',requestSignature:'original-signature',startedAt:new Date().toISOString()});
+  f.app.store.update('offline_sync_task',task.id,PROJECT,{status:'RUNNING',lastRunId:prior.id});
+  f.rows.pop();
+  await assert.rejects(ingestion.runServerMysqlTask(task.id,{requestKey:'different'}),{code:'MYSQL_MIRROR_RUN_PENDING'});
+  const recovered=await ingestion.runServerMysqlTask(task.id,{requestKey:prior.requestKey,requestSignature:prior.requestSignature});
+  assert.equal(recovered.id,prior.id);
+  assert.equal(recovered.deleted,1);
+  assert.equal(ingestion.retainedRunSnapshot(task.id,seed.id).rowCount,f.rows.length+1);
+});
 
 test('CLI and MCP select the same MySQL archive through HTTP without rereading the source', async t => {
   const f = await setup(t);

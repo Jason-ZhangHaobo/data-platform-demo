@@ -85,7 +85,8 @@ export function createServerMysqlSourceAdapter(env = process.env, options = {}) 
       if (connection) await connection.end().catch(() => undefined);
     }
   };
-  const withReadTransaction = (action) => withConnection(async (connection) => {
+  const withReadTransaction = (action, consistent = false) => withConnection(async (connection) => {
+    if (consistent) await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     await connection.query("START TRANSACTION READ ONLY");
     // withConnection closes the session on error, discarding this read transaction.
     const result = await action(connection);
@@ -140,7 +141,7 @@ export function createServerMysqlSourceAdapter(env = process.env, options = {}) 
         };
       });
     },
-    async readRows(tableName) {
+    async readRows(tableName, { mirror = false } = {}) {
       assertTable(tableName);
       if (!status.supportsOfflineSync)
         throw Object.assign(new Error("服务端MySQL同步尚未启用"), {
@@ -169,16 +170,45 @@ export function createServerMysqlSourceAdapter(env = process.env, options = {}) 
             status: 413,
             code: "MYSQL_SOURCE_BYTE_LIMIT",
           });
+        const columns = await readColumns(connection, tableName);
+        let mirrorEvidence;
+        if (mirror) {
+          const [tableRows] = await connection.execute({
+            sql: `SELECT TABLE_TYPE AS table_type, ENGINE AS engine, DATABASE() AS schema_name,
+                         @@server_uuid AS server_uuid
+                  FROM information_schema.TABLES
+                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+            timeout: queryTimeoutMs,
+          }, [tableName]);
+          const table = tableRows?.[0];
+          if (tableRows?.length !== 1 || table.table_type !== "BASE TABLE" || table.engine !== "InnoDB" ||
+              typeof table.schema_name !== "string" || !table.schema_name ||
+              typeof table.server_uuid !== "string" || !/^[a-f0-9-]{36}$/i.test(table.server_uuid))
+            throw Object.assign(new Error("镜像须读取可识别的 MySQL InnoDB 原表"), {
+              status: 409, code: "MYSQL_MIRROR_SOURCE_UNCONFIRMED",
+            });
+          const [count] = await connection.query({
+            sql: `SELECT COUNT(*) AS row_count FROM \`${tableName}\``,
+            timeout: queryTimeoutMs,
+          });
+          if (Number(count?.[0]?.row_count) !== normalized.length)
+            throw safeError(undefined, "MYSQL_MIRROR_SNAPSHOT_INCOMPLETE");
+          mirrorEvidence = {
+            complete: true,
+            sourceIdentity: createHash("sha256").update(JSON.stringify([table.server_uuid, table.schema_name, tableName])).digest("hex"),
+          };
+        }
         return {
           // The table read above holds its metadata lock until this transaction
           // commits. Bind these rows to that definition, including DECIMAL scale.
-          columns: await readColumns(connection, tableName),
+          columns,
           rows: normalized,
           rowCount: normalized.length,
           contentHash: createHash("sha256").update(body).digest("hex"),
           strategy: "BOUNDED_SNAPSHOT",
+          ...(mirrorEvidence ? { mirrorEvidence } : {}),
         };
-      });
+      }, mirror);
     },
   };
 }
