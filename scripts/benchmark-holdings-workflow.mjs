@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { contextIds, getContext, validationContractId } from "../src/v2/context.mjs";
@@ -91,7 +91,13 @@ export function scoreHoldingsBenchmark(directory) {
     status: passedCaseCount === cases.length ? "PASSED" : "FAILED", cases };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function invokedDirectly(entry) {
+  if (!entry) return false;
+  try { return realpathSync(entry) === fileURLToPath(import.meta.url); }
+  catch { return false; }
+}
+
+if (invokedDirectly(process.argv[1])) {
   try {
     const { positionals, values } = parseArgs({ allowPositionals: true,
       options: { out: { type: "string" }, input: { type: "string" } } });

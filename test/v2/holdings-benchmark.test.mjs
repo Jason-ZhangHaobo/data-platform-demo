@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { contextIds, getContext, validationContractId } from "../../src/v2/context.mjs";
 import { encodeReportCsv } from "../../src/v2/report-csv.mjs";
 import { prepareHoldingsBenchmark, scoreHoldingsBenchmark } from "../../scripts/benchmark-holdings-workflow.mjs";
@@ -66,4 +67,12 @@ test("benchmark reports case and field failures without returning raw rows", t =
   assert.doesNotMatch(JSON.stringify(report), /1234567|CLIENT-001/);
   assert.throws(() => execFileSync(process.execPath, ["scripts/benchmark-holdings-workflow.mjs", "score", "--input", directory],
     { stdio: "pipe" }), error => error.status === 2 && JSON.parse(error.stdout).caseCount === 5);
+});
+
+test("CLI runs when invoked through a filesystem alias", t => {
+  const root = rootFor(t), alias = join(root, "benchmark.mjs"), destination = join(root, "prepared");
+  symlinkSync(fileURLToPath(new URL("../../scripts/benchmark-holdings-workflow.mjs", import.meta.url)), alias);
+  const result = execFileSync(process.execPath, [alias, "prepare", "--out", destination], { encoding: "utf8" });
+  assert.equal(JSON.parse(result).sampleCount, 5);
+  assert.equal(JSON.parse(readFileSync(join(destination, "manifest.json"))).classification, "SYNTHETIC");
 });
