@@ -10,6 +10,23 @@ const legacyFields = ["client_id", "holding_market_value", "available_cash", "to
 const legacyKinds = ["VALUE_MISMATCH", "INVALID_NUMBER", "CLIENT_COUNT", "DUPLICATE_CLIENT", "CLIENT_SCOPE", "OUTPUT_FIELDS"];
 const fieldsFor=id=>fundRequirementScope(id)?.metrics.map(metric=>metric.field)??distributionMetadataForContext(id)?.fields.map(f=>f.name)??legacyFields;
 const kindsFor=id=>distributionMetadataForContext(id)?[...legacyKinds,"ROW_COUNT","DUPLICATE_KEY","GROUP_SCOPE","DECIMAL_RANGE"]:legacyKinds;
+
+export function fundSqlRepairMessage(run, contextId) {
+  const fallback = "Spark 未完成基金 SQL。请核对当前查询的语法、登记字段、参数和只读范围。";
+  const scope = fundRequirementScope(contextId);
+  if (!run || !scope || run.contextId !== contextId) return fallback;
+  if (run.status === "VALIDATION_FAILED") return "基金独立断言未通过，请检查组合范围、同日权重和敞口计算。";
+  if (run.status !== "FAILED" || typeof run.error !== "string") return fallback;
+  if (run.error.startsWith("[MISSING_AGGREGATION]"))
+    return "Spark 发现未分组的表达式。先按组合、交易日和资产类别汇总敞口，再关联每个组合当日唯一的基金持仓市值，最后计算占比。不要在同一层引用未分组的分母。";
+  const unresolved = /^\[UNRESOLVED_COLUMN(?:\.[A-Z_]+)?\][^\n]*?with name (?:`[A-Za-z_][A-Za-z0-9_]{0,63}`\.)?`([A-Za-z_][A-Za-z0-9_]{0,63})` cannot be resolved/.exec(run.error.slice(0, 512));
+  if (!unresolved) return fallback;
+  const field = unresolved[1];
+  const sources = scope.tables.filter(table => table.columns.some(([column]) => column === field));
+  if (!sources.length) return fallback;
+  const references = sources.map(table => table.name + "." + field).join("、");
+  return `Spark 未找到当前查询层中的登记字段 ${field}。已登记来源为 ${references}。检查表别名、连接和中间查询是否投影了此字段。`;
+}
 const classify = (issues,fields,issueKinds) => {
   const selectedFields = new Set(), kinds = new Set();
   for (const raw of issues) {

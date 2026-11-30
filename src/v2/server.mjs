@@ -23,7 +23,7 @@ import {resolveAssistedContinuation} from './assisted-sql-delivery-source.mjs';
 import {resolveSqlRepairComparison,repairComparisonAttribution,explicitRepairAttribution} from './sql-repair-comparison.mjs';
 import {resolveExplicitSqlRepairSource} from './sql-repair-source.mjs';
 import {sameSqlIgnoringLayout} from './sql-repair-progress.mjs';
-import {buildSqlRepairFeedback} from './sql-repair-feedback.mjs';
+import {buildSqlRepairFeedback, fundSqlRepairMessage} from './sql-repair-feedback.mjs';
 import { ingressDenialReasons } from "./fc-ingress.mjs";
 import { createRequestLane } from "./request-lane.mjs";
 import { createAssetAnnotationRequests } from "./asset-annotation-requests.mjs";
@@ -8195,6 +8195,19 @@ export function createV2Server(options = {}) {
                   attempts:[...get('agent',task.id).attempts,{attempt,status:code,model:generated.model,usage:generated.usage,computationSkipped:true}]});
                 return;
               }
+              if (fundPreparation && error && sameSqlIgnoringLayout(generated.sql, sql)) {
+                const latest = get("agent", task.id);
+                const code = "FUND_REPAIR_SQL_UNCHANGED";
+                store.update("agent", task.id, PROJECT, {
+                  status: "FAILED", stage: code, code, usedTokens,
+                  error: "模型未修改上一次失败的基金 SQL，已保留原运行记录，未再次提交 Spark。",
+                  attempts: [...latest.attempts, {
+                    attempt, status: code, code, model: generated.model, usage: generated.usage, computationSkipped: true,
+                  }],
+                  finishedAt: new Date().toISOString(),
+                });
+                return;
+              }
               if(explicitRepair){
                 store.update('agent',task.id,PROJECT,{usedTokens});
                 resolveExplicitSqlRepairSource({sourceRunId:body.sourceRunId,actorId,contextId:context.id,currentSql:currentCode,project:PROJECT,read:(kind,id)=>store.get(kind,id,PROJECT)});
@@ -8262,9 +8275,7 @@ export function createV2Server(options = {}) {
                 return;
               }
               error = fundPreparation
-                ? completed.status === "VALIDATION_FAILED"
-                  ? "基金独立断言未通过，请检查组合范围、同日权重和敞口计算。"
-                  : "Spark 未完成基金 SQL。请核对当前查询的语法、登记字段、参数和只读范围。"
+                ? fundSqlRepairMessage(completed, context.id)
                 : task.syncInput ? completed.code === syncSqlOutputSchemaCode ? syncSqlOutputSchemaMessage
                   : "当前 SQL 未通过冻结批次或登记回归断言，请核对输出列、交易日、客户范围与金额聚合。"
                 : completed.error ?? completed.validation?.issues?.join("；");

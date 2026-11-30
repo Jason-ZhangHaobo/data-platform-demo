@@ -1,12 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildSqlRepairFeedback, safeSqlRepairFeedback } from "../../src/v2/sql-repair-feedback.mjs";
+import { buildSqlRepairFeedback, fundSqlRepairMessage, safeSqlRepairFeedback } from "../../src/v2/sql-repair-feedback.mjs";
+import { fundContextId } from "../../src/v2/fund-contexts.mjs";
 import { validationFamilyForContext } from "../../src/v2/context.mjs";
 import { generateSql } from "../../src/v2/model.mjs";
 import { getContext, referenceSqlForContext } from "../../src/v2/context.mjs";
 import{createHash}from'node:crypto';import{sqlLineageSchemaHash}from'../../src/v2/sql-column-lineage.mjs';
 
 const contextId = "stock-cash-t1", family = validationFamilyForContext(contextId);
+
+test("fund repair names a registered unresolved field without returning Spark diagnostics", () => {
+  const run = {contextId:fundContextId,status:"FAILED",
+    error:"[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `SECRET_ALIAS`.`manager_id` cannot be resolved. [PRIVATE_ROW] \n SELECT PRIVATE_SQL"};
+  const guidance = fundSqlRepairMessage(run,fundContextId);
+  assert.match(guidance,/portfolios\.manager_id/);
+  assert.doesNotMatch(guidance,/SECRET_ALIAS|PRIVATE_ROW|PRIVATE_SQL/);
+  for (const record of [
+    {...run,error:run.error.replace("manager_id","SECRET_COLUMN")},
+    {...run,error:"unrecognized response containing manager_id and SECRET_COLUMN"},
+    {...run,contextId},
+  ]) assert.doesNotMatch(fundSqlRepairMessage(record,fundContextId),/manager_id|SECRET|PRIVATE/);
+  const grouped = fundSqlRepairMessage({...run,error:"[MISSING_AGGREGATION] The expression PRIVATE_SQL is not grouped."},fundContextId);
+  assert.match(grouped,/再关联每个组合当日唯一的基金持仓市值/);
+  assert.doesNotMatch(grouped,/PRIVATE_SQL/);
+});
 function receipt() {
   return { contextId, status: "VALIDATION_FAILED", rows: [{ secret: "SYNTHETIC_ROW_DO_NOT_SEND" }],
     validation: { passed: false, contractId: family.id, regressions: family.contextIds.map(id => ({ contextId: id,
