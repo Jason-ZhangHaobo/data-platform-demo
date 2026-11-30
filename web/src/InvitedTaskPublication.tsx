@@ -6,9 +6,10 @@ import {AgentPublicationApprovalActions} from './AgentPublicationApprovalActions
 import {AgentPublicationReview,publicationTargetMatches} from './AgentPublicationReview';
 import {InvitedPublicationBasis} from './InvitedPublicationBasis';
 import {checkedAgentPublication,checkedExactPublicationApproval,checkedExactPublicationReceipt,type Publication} from './agent-delivery-evidence-read';
-import {invitedBatchAssertions,invitedPublicationMonitor} from './invited-publication-monitor';
+import {invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from './invited-publication-monitor';
 import {checkedCloudPublicationPreflight,type CloudPublicationPreflight,type Workflow} from './agent-workflow-read';
 import {reviewAttestationsComplete} from './delivery-presentation';
+import {createPublicationReader} from './publication-read';
 import {publicationMonitorHref} from './ops-publication';
 import {invitedPublicationPin,pinInvitedPublication,type InvitedApprovalPin,type InvitedEditorSource} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
@@ -24,7 +25,7 @@ type Review={preflight:CloudPublicationPreflight;window:PublicationTarget};
 const labels:Record<string,string>={SCHEDULED:'等待调度',QUEUED:'已排队',RUNNING:'运行中',SUCCEEDED:'成功',FAILED:'失败',CANCELLED:'已取消',INTERRUPTED:'已中断'};
 const beijing=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 
-function PublicationBatches({history,source}:{history:Publication;source:Source}){
+function PublicationBatches({history,source,current}:{history:Publication;source:Source;current:boolean}){
   const {release,runs,alerts}=history;
   if(!release)return null;
   const {pair,complete}=invitedPublicationMonitor(history);
@@ -32,7 +33,7 @@ function PublicationBatches({history,source}:{history:Publication;source:Source}
     taskId:source.taskId,releaseId:release.id,revisionId:source.revisionId,firstBatchId:pair.firstBatchId,secondBatchId:pair.secondBatchId,
     source:{runId:source.runId,packageDigest:release.packageDigest,verificationId:release.verificationId,reviewDigest:release.reviewDigest}});
   return <div className="invited-batch-history" aria-label="原发布的两个批次">
-    <p role="status">{complete?'两个测试批次均已完成并通过监控核验':pair?.triggered!==undefined?
+    <p role="status">{!current?'以下为上次确认的原批次记录。':complete?'两个测试批次均已完成并通过监控核验':pair?.triggered!==undefined?
       `发布已登记，调度器已触发 ${pair.triggered} / 2 批。`:'发布已登记，调度依据待核对。'}</p>
     <dl className="invited-rehearsal"><div><dt>发布编号</dt><dd><code>{release.id}</code></dd></div></dl>
     <ol>{runs.map(batch=>{
@@ -62,82 +63,95 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const exact=useMemo(()=>({taskId,revisionId,revisionHash,runId,packageId,packageDigest,verificationId}),
     [taskId,revisionId,revisionHash,runId,packageId,packageDigest,verificationId]);
   const selector=useMemo(()=>({sourceKind:'AGENT' as const,sourceRunId:runId,packageDigest,verificationId}),[runId,packageDigest,verificationId]);
-  const [saved,setSaved]=useState<Saved>(),[error,setError]=useState(''),[reading,setReading]=useState(true);
+  const [saved,setSaved]=useState<Saved>(),[error,setError]=useState(''),[readError,setReadError]=useState(''),[reading,setReading]=useState(true);
   const [review,setReview]=useState<Review>(),[busy,setBusy]=useState(false),[section,setSection]=useState('');
   const [checked,setChecked]=useState<Record<string,boolean>>({}),[approval,setApproval]=useState<SavedApproval>();
   const evidenceButton=useRef<HTMLButtonElement|null>(null),reviewButton=useRef<HTMLButtonElement|null>(null);
   const reviewHeading=useRef<HTMLHeadingElement>(null);
   useEffect(()=>{if(review)reviewHeading.current?.focus();},[review]);
-  const mounted=useRef(false),readEpoch=useRef(0),opening=useRef(false);
-  const latest=useRef({access,verified,workflow,checked,approval,saved});
-  latest.current={access,verified,workflow,checked,approval,saved};
+  const mounted=useRef(false),opening=useRef(false);
+  const reader=useRef<ReturnType<typeof createPublicationReader<Saved>> | undefined>(undefined);
+  const latest=useRef({access,verified,workflow,checked,approval,saved,readError,reading});
+  latest.current={access,verified,workflow,checked,approval,saved,readError,reading};
   const target=access.publicationTarget;
   function activeWindow(){
-    const {access,verified}=latest.current,window=access.publicationTarget;
-    return verified&&access.publicationSupported&&window&&Date.now()<Date.parse(access.sessionExpiresAt??'')&&
+    const {access,verified,readError}=latest.current,window=access.publicationTarget;
+    return verified&&!readError&&access.publicationSupported&&window&&Date.now()<Date.parse(access.sessionExpiresAt??'')&&
       publicationTargetMatches(window,exact)?window:undefined;
   }
   const closeReview=useCallback(()=>{setReview(undefined);setSection('');setChecked({});setApproval(undefined);},[]);
   const dismiss=()=>{closeReview();requestAnimationFrame(()=>reviewButton.current?.focus());};
   useEffect(()=>{closeReview();},[closeReview,target?.startsAt,target?.expiresAt,target?.taskId,target?.packageDigest,target?.verificationId]);
 
-  const load=useCallback(async()=>{
-    const stamp=++readEpoch.current,current=()=>mounted.current&&stamp===readEpoch.current;
+  const readSaved=useCallback(async():Promise<Saved>=>{
     setReading(true);
-    try{
-      const pin=invitedPublicationPin(location.href);
-      if(!pin)throw Error('原发布链接不完整。');
-      let releaseId=pin.releaseId,approved:SavedApproval|undefined,requestFound=false,originalBatches:string[]|undefined;
-      if(pin.approval){
-        let original: {protocol:string;runs?:{id:string}[]}|undefined;
-        try {original=await api(publicationRequestReceiptPath(taskId,pin.approval.requestId));}
-        catch(cause){if((cause as {status?:number}).status!==404)throw cause;}
-        if(original){
-          requestFound=true;
-          const expected={...exact,reviewDigest:pin.approval.reviewDigest};
-          if(original.protocol==='shuduo-cloud-publication-receipt/v1'){
-            const found=checkedExactPublicationReceipt(original,expected);
-            if(releaseId&&found!==releaseId)throw Error('原请求对应另一发布。');
-            releaseId=found;originalBatches=original.runs!.map(batch=>batch.id);
-          }else approved=checkedExactPublicationApproval(original,expected,pin.approval);
+    const pin=invitedPublicationPin(location.href);
+    if(!pin)throw Error('原发布链接不完整。');
+    let releaseId=pin.releaseId,approved:SavedApproval|undefined,requestFound=false,originalBatches:string[]|undefined;
+    if(pin.approval){
+      let original: {protocol:string;runs?:{id:string}[]}|undefined;
+      try {original=await api(publicationRequestReceiptPath(taskId,pin.approval.requestId));}
+      catch(cause){if((cause as {status?:number}).status!==404)throw cause;}
+      if(original){
+        requestFound=true;
+        const expected={...exact,reviewDigest:pin.approval.reviewDigest};
+        if(original.protocol==='shuduo-cloud-publication-receipt/v1'){
+          const found=checkedExactPublicationReceipt(original,expected);
+          if(releaseId&&found!==releaseId)throw Error('原请求对应另一发布。');
+          releaseId=found;originalBatches=original.runs!.map(batch=>batch.id);
+        }else approved=checkedExactPublicationApproval(original,expected,pin.approval);
+      }
+    }
+    const history=checkedAgentPublication(await api(publicationHistoryPath(taskId,{...selector,...(releaseId?{releaseId}:{})})),{
+      taskId,scope:'PRIVATE_CLOUD_TEST',selector,releaseId});
+    if(history.readMode!=='SAVED_HISTORY')throw Error('原发布监控的保存状态尚未核实。');
+    // A signed event may create the release between the two GETs.
+    const sameApproval=!approved||approved.approvalId===(history.release as {approvalId?:string}|undefined)?.approvalId;
+    if(history.release&&(history.release.packageId!==packageId||history.release.sourceRevisionId!==revisionId||
+      pin.approval&&(!requestFound||!sameApproval||history.release.reviewDigest!==pin.approval.reviewDigest)||
+      originalBatches&&!originalBatches.every((id,i)=>history.runs.find(row=>row.sequence===i+1)?.id===id)))
+      throw Error('原发布请求、交付包或批次未能对应。');
+    return {history,approval:approved,requestFound};
+  },[api,exact,packageId,revisionId,selector,taskId]);
+  const load=useCallback(()=>reader.current?.refresh(),[]);
+  useEffect(()=>{
+    mounted.current=true;
+    setSaved(undefined);
+    setReadError('');
+    const publicationReader=createPublicationReader<Saved>({
+      read:readSaved,
+      onValue:value=>{
+        if(value.history.release){
+          const url=pinInvitedPublication(location.href,{...exact,contextId:source.contextId,requestId:source.requestId},deliveryId,undefined,value.history.release.id);
+          if(url.href!==location.href)window.history.replaceState(null,'',url);
+          closeReview();
         }
-      }
-      if(!current())return;
-      const history=checkedAgentPublication(await api(publicationHistoryPath(taskId,{...selector,...(releaseId?{releaseId}:{})})),{
-        taskId,scope:'PRIVATE_CLOUD_TEST',selector,releaseId});
-      if(history.readMode!=='SAVED_HISTORY')throw Error('原发布监控的保存状态尚未核实。');
-      // A signed event may create the release between the two GETs.
-      const sameApproval=!approved||approved.approvalId===(history.release as {approvalId?:string}|undefined)?.approvalId;
-      if(history.release&&(history.release.packageId!==packageId||history.release.sourceRevisionId!==revisionId||
-        pin.approval&&(!requestFound||!sameApproval||history.release.reviewDigest!==pin.approval.reviewDigest)||
-        originalBatches&&!originalBatches.every((id,i)=>history.runs.find(row=>row.sequence===i+1)?.id===id)))
-        throw Error('原发布请求、交付包或批次未能对应。');
-      if(!current())return;
-      if(history.release){
-        const url=pinInvitedPublication(location.href,{...exact,contextId:source.contextId,requestId:source.requestId},deliveryId,undefined,history.release.id);
-        if(url.href!==location.href)window.history.replaceState(null,'',url);
-        closeReview();
-      }
-      setSaved({history,approval:approved,requestFound});setError('');
-    }catch(cause){
-      if(current()){setSaved(undefined);setError((cause as Error).message);closeReview();}
-    }finally{if(current())setReading(false);}
-  },[api,closeReview,deliveryId,exact,packageId,revisionId,selector,source.contextId,source.requestId,taskId]);
-  useEffect(()=>{mounted.current=true;void load();return()=>{mounted.current=false;readEpoch.current++;};},[load]);
+        setSaved(value);setReadError('');setError('');setReading(false);
+      },
+      onError:cause=>{
+        const {message,status,code}=cause as Error & {status?:number;code?:string};
+        if(code==='WORKBENCH_SESSION_CHANGED'||(status!==undefined&&status<500&&status!==408&&status!==429))setSaved(undefined);
+        setReadError(message);setReading(false);closeReview();
+      },
+    });
+    reader.current=publicationReader;
+    void publicationReader.refresh();
+    return()=>{mounted.current=false;publicationReader.close();reader.current=undefined;};
+  },[readSaved,closeReview,deliveryId,exact,source.contextId,source.requestId]);
 
   const release=saved?.history.release,queued=approval?.background?.state==='QUEUED'||saved?.approval?.background?.state==='QUEUED';
   const consumptionSource=useMemo(()=>release?{sourceKind:'AGENT' as const,scope:'PRIVATE_CLOUD_TEST' as const,
     taskId,revisionId,runId,packageDigest,releaseId:release.id}:undefined,[release?.id,taskId,revisionId,runId,packageDigest]);
   const monitor=saved&&invitedPublicationMonitor(saved.history);
-  const observe=Boolean(target)&&(queued||Boolean(release&&['WAITING_SCHEDULER','RUNNING_CLOUD_TEST','ACTIVE_CLOUD_TEST'].includes(release.status)));
+  const observe=shouldObserveInvitedPublication(saved?.history,queued);
   useEffect(()=>{
-    if(!observe||error)return;
+    if(!observe||readError)return;
     const delays=[4000,10000,20000,30000];let count=0,alive=true,timer:ReturnType<typeof setTimeout>|undefined;
     const schedule=()=>{clearTimeout(timer);if(alive&&document.visibilityState==='visible'&&count<delays.length)
       timer=setTimeout(async()=>{count++;await load();schedule();},delays[count]);};
     schedule();document.addEventListener('visibilitychange',schedule);
     return()=>{alive=false;clearTimeout(timer);document.removeEventListener('visibilitychange',schedule);};
-  },[observe,release?.id,error,load]);
+  },[observe,readError,load]);
 
   async function preflight(){
     return checkedCloudPublicationPreflight(await api(publicationPreflightPath(taskId,selector)),latest.current.workflow);
@@ -157,11 +171,11 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   }
   async function beforeWrite(){
     const window=activeWindow();
-    if(!window||!review||window.startsAt!==review.window.startsAt||window.expiresAt!==review.window.expiresAt||
+    if(!window||!review||latest.current.reading||window.startsAt!==review.window.startsAt||window.expiresAt!==review.window.expiresAt||
       latest.current.saved?.history.release||!latest.current.approval&&!reviewAttestationsComplete(latest.current.checked,true))
       throw Error('须核对当前窗口、原发布记录和四项审阅依据。');
     const p=await preflight(),requestId=p.approvalRequestId;
-    if(!mounted.current||activeWindow()?.expiresAt!==window.expiresAt||p.reviewDigest!==review.preflight.reviewDigest||!requestId||
+    if(!mounted.current||latest.current.reading||activeWindow()?.expiresAt!==window.expiresAt||p.reviewDigest!==review.preflight.reviewDigest||!requestId||
       requestId!==review.preflight.approvalRequestId||p.backgroundPublicationSupported!==review.preflight.backgroundPublicationSupported){
       if(mounted.current)closeReview();
       throw Error('窗口或审阅版本已变化，请重新读取并审阅。');
@@ -174,14 +188,15 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const mayReview=Boolean(activeWindow()&&saved&&!release&&!reading&&!busy);
   return <section className="invited-publication" aria-label="测试发布与运行监控">
     <header><h3><ShieldCheck size={17}/>测试发布与运行监控</h3><button type="button" className="button" disabled={reading||busy} onClick={()=>void load()}><RefreshCw size={14}/>刷新发布记录</button></header>
-    {!saved&&!error&&<p role="status">正在读取原发布记录…</p>}
+    {!saved&&!readError&&<p role="status">正在读取原发布记录…</p>}
     {error&&<p role="alert">{error}</p>}
-    {release&&saved?<PublicationBatches history={saved.history} source={source}/>:saved&&<>
+    {readError&&<p role="alert">原发布监控暂未确认。{readError} 可刷新原记录。</p>}
+    {release&&saved?<PublicationBatches history={saved.history} source={source} current={!readError}/>:saved&&!readError&&<>
       {saved.approval?<p role="status">此版本的批准已保存{saved.approval.background?'，后台发布回执待核对':'，尚未发起测试发布'}。</p>:<p role="status">此包及演练暂无已登记发布。</p>}
       {mayReview&&!review&&<button ref={reviewButton} type="button" className="button primary" onClick={()=>void openReview()}>审阅并发布两个测试批次</button>}
       {!review&&!activeWindow()&&<p>{verified?'发布操作须进入此包及演练的受邀发布窗口。':'原开发或签名演练依据尚待核对。'}</p>}
     </>}
-    {consumptionSource&&access.consumptionSupported&&monitor?.complete&&monitor.pair&&<Suspense fallback={<p role="status">正在打开批次接口记录…</p>}>
+    {consumptionSource&&access.consumptionSupported&&!readError&&monitor?.complete&&monitor.pair&&<Suspense fallback={<p role="status">正在打开批次接口记录…</p>}>
       <InvitedBatchConsumption key={consumptionSource.releaseId} api={api} source={consumptionSource} access={access}
         verified={verified&&!reading&&!busy} fund={source.contextId.startsWith('fund-')} batchIds={[monitor.pair.firstBatchId,monitor.pair.secondBatchId]}/>
     </Suspense>}
@@ -193,7 +208,8 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
           requestId={review.preflight.approvalRequestId} expected={{...exact,reviewDigest:review.preflight.reviewDigest}} window={review.window}
           disabled={reading||busy||!activeWindow()} confirmed={reviewAttestationsComplete(checked,true)} backgroundSupported={review.preflight.backgroundPublicationSupported}
           api={api} beforeWrite={beforeWrite} onSaved={setApproval} onClose={dismiss} onReleased={id=>{
-            history.replaceState(null,'',pinInvitedPublication(location.href,source,deliveryId,undefined,id));closeReview();void load();
+            history.replaceState(null,'',pinInvitedPublication(location.href,source,deliveryId,undefined,id));closeReview();
+            reader.current?.invalidate();void load();
           }}/>} />
       {section&&<InvitedPublicationBasis section={section} workflow={workflow} preflight={review.preflight} onClose={()=>{setSection('');evidenceButton.current?.focus();}}/>}
     </>}
