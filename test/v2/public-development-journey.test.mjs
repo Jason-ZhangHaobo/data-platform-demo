@@ -1862,6 +1862,26 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
       assert.equal((await f.privateCall(result.event)).body.state,'RELEASE_BATCH_ALREADY_SETTLED');
     }else f.complete(prepared,measure?await measuredSpark(t,f,prepared,'workbench publication '+(index+1)):undefined);
     assert.equal((await f.privateCall(tick)).body.replayed,true);
+    if(cashChange && index===0){
+      const beforeQueue=f.queueCounts();
+      const beforeCompute=f.counts();
+      const partial=await cli('v3-reconcile');
+      assert.deepEqual(partial.publication.batches.map(row=>row.status),['SUCCEEDED','SCHEDULED']);
+      assert.equal(partial.publication.monitoringStatus,'PENDING');
+      assert.equal(partial.next,undefined);
+      assert.deepEqual(saved().outcomes[0].actions.publication.monitoringObservation?.batches,
+        [{id:batchIds[0],status:'SUCCEEDED'},{id:batchIds[1],status:'SCHEDULED'}]);
+      const partialBytes=readFileSync(checkpoint,'utf8');
+      assert.equal((await cli('v3-reconcile')).publication.monitoringStatus,'PENDING');
+      alter=(path,value)=>{if(path===receiptPath)value.runs[1].id=randomUUID();};
+      assert.equal((await cli('v3-reconcile')).reason,'ORIGINAL_PUBLICATION_UNCONFIRMED');
+      alter=(path,value)=>{if(path===receiptPath)value.runs[0].status='SCHEDULED';};
+      assert.equal((await cli('v3-reconcile')).reason,'ORIGINAL_PUBLICATION_UNCONFIRMED');
+      alter=undefined;
+      assert.equal(readFileSync(checkpoint,'utf8'),partialBytes);
+      assert.deepEqual(f.queueCounts(),beforeQueue);
+      assert.deepEqual(f.counts(),beforeCompute);
+    }
   }
   if(cashChange){
     closePublicationWindow();
@@ -1912,6 +1932,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.deepEqual(monitored.next,{step:'CONSUMPTION',status:'HANDOFF_REQUIRED',
     reason:'ORIGINAL_CONSUMPTION_EVIDENCE_REQUIRED',pendingBatchIds:batchIds});
   assert.deepEqual(monitored.publication.monitoring.map(row=>row.batchId),batchIds);
+  assert.equal(saved().outcomes[0].actions.publication.monitoringObservation,undefined);
   const scheduledBatches=[firstResult,secondResult].map(row=>({
     batchId:row.id,clockMode:'FC_TIMER',scheduledTriggerAt:row.scheduledTriggerAt,
     triggeredAt:row.triggeredAt,finishedAt:row.finishedAt,workerResultDigest:row.workerResultDigest,

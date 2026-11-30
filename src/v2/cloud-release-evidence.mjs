@@ -10,6 +10,23 @@ const originalBatchResult = (store,project,run) =>
   storedWorkerBatchResult(store,run,run.remoteSubmission?.prepared?.job,`${project}:cloud-release-result:${run.id}`);
 const time = value => typeof value === "string" ? Date.parse(value) : NaN;
 
+const observedBatchStatuses = new Set(["SCHEDULED","RUNNING","SUCCEEDED"]);
+const observedRunningStages = new Set(["SUBMITTING","WAITING_FOR_WORKER_RESULT","WORKER_RESULT_UNCONFIRMED","UNCONFIRMED"]);
+
+export function validStoredPublicationObservation(observation, publication) {
+  const {releaseId,observedAt,batches}=observation??{};
+  const {id,status,batchIds,monitoring,cancelled}=publication??{};
+  return Boolean(observation && Object.keys(observation).length===3 &&
+    status==="CONFIRMED" && releaseId===id && typeof id==="string" && uuid.test(id) && !monitoring && !cancelled &&
+    Number.isFinite(time(observedAt)) &&
+    Array.isArray(batchIds) && batchIds.length===2 && new Set(batchIds).size===2 &&
+    Array.isArray(batches) && batches.length===2 && !batches.every(row=>row?.status==="SUCCEEDED") &&
+    batches.every((row,index)=>row && typeof row.id==="string" && uuid.test(row.id) && row.id===batchIds[index] &&
+      observedBatchStatuses.has(row.status) && (row.status==="RUNNING"
+        ? Object.keys(row).length===3 && observedRunningStages.has(row.stage)
+        : Object.keys(row).length===2 && !Object.hasOwn(row,"stage"))));
+}
+
 export function validStoredPublicationSchedule(batches, {batchIds, monitoring, approvalTiming}) {
   const approved = time(approvalTiming?.approvedAt);
   return Number.isFinite(approved) && Array.isArray(batches) && batches.length === 2 &&
