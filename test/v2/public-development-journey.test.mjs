@@ -1895,7 +1895,14 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal(readFileSync(checkpoint,'utf8'),beforeUsage);
   assert.deepEqual(f.queueCounts(),queueBeforeReadback);
   f.store.update('release_run',batchIds[0],PROJECT,{workerResultDigest:firstResult.workerResultDigest});
-  alter=(path,value)=>{if(path==='/status')value.budget.remoteSpark.runCount=1;};
+  alter=(path,value)=>{
+    if(path==='/status'){
+      // This mutation exercises the same-month usage floor, including when the
+      // simulated publication timers have advanced into a new billing month.
+      value.budget.month=month;
+      value.budget.remoteSpark.runCount=1;
+    }
+  };
   assert.equal((await cli('v3-publish',['--reconcile'])).reason,'WORKBENCH_USAGE_UNCONFIRMED');
   assert.equal(readFileSync(checkpoint,'utf8'),beforeUsage);
   alter=undefined;
