@@ -1,4 +1,5 @@
 import { isServiceGrantRequestId, serviceGrantRequestPath } from "../../src/v2/service-grant-request.mjs";
+export { readServiceApplicationStatus, revokeServiceApplication } from "../../src/v2/service-revocation-client.mjs";
 
 type VersionMap = Record<string, string>;
 export type ReviewedGrantRequest = {requestId:string;serviceId:string;versionId:string;additionalVersions?:VersionMap};
@@ -37,6 +38,20 @@ export function saveReviewedGrant(storageKey: string, value?: ReviewedGrantReque
     if (value) sessionStorage.setItem(storageKey, JSON.stringify(value));
     else sessionStorage.removeItem(storageKey);
   } catch { /* Storage is optional and never holds a credential. */ }
+}
+
+export function loadPendingRevocation(storageKey: string) {
+  try {
+    const id=sessionStorage.getItem(storageKey);
+    if (isServiceGrantRequestId(id)) return id;
+  } catch { /* The current page still retains its pending state. */ }
+}
+
+export function savePendingRevocation(storageKey: string, id?: string) {
+  try {
+    if (id) sessionStorage.setItem(storageKey,id);
+    else sessionStorage.removeItem(storageKey);
+  } catch { /* This marker contains only the application ID. */ }
 }
 
 export async function readReviewedGrant(api:<T>(path:string)=>Promise<T>, request:ReviewedGrantRequest) {

@@ -2,7 +2,9 @@ import {distributionMetadataById} from "../../src/v2/output-contract-metadata.mj
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 const ServiceContractGatesPanel=lazy(async()=>({default:(await import('./ServiceContractGatesPanel')).ServiceContractGatesPanel}));
 import { EvidenceDownload, requestTextDownload } from "./EvidenceDownload";
-import { customerGrantBatch, loadReviewedGrant, matchesReviewedGrant, readReviewedGrant, reviewedGrantVersions, saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
+import { customerGrantBatch, loadPendingRevocation, loadReviewedGrant, matchesReviewedGrant, readReviewedGrant,
+  readServiceApplicationStatus, reviewedGrantVersions, revokeServiceApplication, savePendingRevocation,
+  saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
 import {agentConsumptionTarget} from "./agent-consumption-view";
 const AgentConsumptionPanel=lazy(()=>import('./AgentConsumptionPanel'));
 import { isFundContext } from "../../src/v2/fund-contexts.mjs";
@@ -280,9 +282,14 @@ export function DataServicesWorkbench({
     [notice, setNotice] = useState("");
   const grantStorageKey = `shuduo:reviewed-grant:${grantRecoveryScope ?? "local"}`;
   const [pendingGrant,setPendingGrant]=useState(()=>loadReviewedGrant(grantStorageKey));
+  const revokeStorageKey = grantStorageKey + ":revocation";
+  const [pendingRevocation,setPendingRevocation]=useState(()=>loadPendingRevocation(revokeStorageKey));
   const [grantNotFound,setGrantNotFound]=useState(false);
   function rememberGrant(value?:ReviewedGrantRequest) {
     saveReviewedGrant(grantStorageKey,value);setPendingGrant(value);setGrantNotFound(false);
+  }
+  function rememberRevocation(id?:string) {
+    savePendingRevocation(revokeStorageKey,id);setPendingRevocation(id);
   }
   const [plannedDapiIndex,setPlannedDapiIndex]=useState(0);
   const [dapiName, setDapiName] = useState(scopePlan?.dapis[0]?.name??"客户持仓查询"),
@@ -805,6 +812,45 @@ export function DataServicesWorkbench({
       setBusy("");
     }
   };
+  const revocationClient = {request:(path:string, options?:{body:object})=>api(path,options?.body)};
+  function confirmRevocation(id:string) {
+    for(const serviceId of applications.find(app=>app.id===id)?.serviceIds??[]) {
+      const slot="app:"+serviceId;
+      if(!requestKeys.current[slot]?.localTimed)delete requestKeys.current[slot];
+    }
+    setApplications(current=>current.map(app=>app.id===id?{...app,status:"REVOKED"}:app));
+    setIssuedToken("");setTokenVisible(false);rememberRevocation();
+    setNotice("凭证已撤销，旧令牌不能继续调用");
+  }
+  async function revokeApplication(id:string) {
+    if(!canWrite||busy||pendingRevocation||!scopedApplications.some(app=>app.id===id))return;
+    setBusy("revoke");setError("");setNotice("");
+    rememberRevocation(id);setIssuedToken("");setTokenVisible(false);
+    try {
+      await revokeServiceApplication(revocationClient,id);
+      confirmRevocation(id);
+    } catch(cause) {
+      const failure=cause as Error&{code?:string};
+      if(failure.code!=="SERVICE_REVOCATION_UNCONFIRMED") {
+        rememberRevocation();
+        setError(failure.message);
+      }
+    } finally {setBusy("");}
+  }
+  async function recoverRevocation() {
+    if(!pendingRevocation||busy)return;
+    setBusy("revoke-check");setError("");setNotice("");
+    try {
+      const app=await readServiceApplicationStatus(revocationClient,pendingRevocation);
+      if(app.status==="REVOKED")confirmRevocation(app.id);
+      else {
+        setApplications(current=>current.map(item=>item.id===app.id?{...item,status:app.status}:item));
+        rememberRevocation();
+        setNotice(app.status==="ACTIVE"?"原应用仍有效，可重新发起撤销。":"原应用已到期，旧令牌已失效。");
+      }
+    } catch(cause) {setError((cause as Error).message);}
+    finally {setBusy("");}
+  }
   const loadRecovery = async () => {
     if(!selected)return;
     const serviceId=selected.id;
@@ -883,6 +929,11 @@ export function DataServicesWorkbench({
           <button className="button" disabled={!!busy} onClick={recoverApplication}>查看原签发结果</button>
           {grantNotFound&&services.some(item=>item.id===pendingGrant.serviceId)&&selectedId!==pendingGrant.serviceId&&
             <button className="button" disabled={!!busy} onClick={()=>setSelectedId(pendingGrant.serviceId)}>打开原接口</button>}
+        </div>
+      </section>}
+      {pendingRevocation&&<section className="service-feedback error" role="status" aria-label="原凭证撤销">
+        <div><strong>撤销结果待核对</strong><p>应用 {pendingRevocation.slice(0,8)}</p>
+          <button className="button" disabled={!!busy} onClick={recoverRevocation}>核对撤销结果</button>
         </div>
       </section>}
       {bindingDeclared&&<section className={"service-feedback service-source-feedback"+(bindingError||readFailed?" error":"")} role="status" aria-label="确切发布来源">
@@ -1456,7 +1507,9 @@ LIMIT :limit OFFSET :offset`}</pre>
           {scopedApplications.filter(app=>consumptionScope||!selected||app.serviceIds.includes(selected.id)).map(app=><div key={app.id}><span>{app.name} · {applicationStatusText(serviceApplicationStatus(app,scopeClock))}
             {app.customerAccess&&<small>仅 {app.customerAccess.clientId} · {app.customerAccess.maskedFields.length
               ? `已遮盖 ${app.customerAccess.maskedFields.map(field=>customerMaskFields.find(item=>item[0]===field)?.[1]??field).join('、')}` : '字段按接口版本返回'}</small>}
-            {app.expiresAt&&<small>到期：{new Date(app.expiresAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})}</small>}</span><button className="button" disabled={!canWrite||serviceApplicationStatus(app,scopeClock)!=="ACTIVE"||!!busy} onClick={async()=>{if(!canWrite||!scopedApplications.some(a=>a.id===app.id))return;setBusy("revoke");try{await api(`/data-services/applications/${app.id}/revoke`,{});for(const id of app.serviceIds){const slot="app:"+id;if(!requestKeys.current[slot]?.localTimed)delete requestKeys.current[slot];}setIssuedToken("");await reload();setNotice("凭证已撤销，旧令牌不能继续调用");}catch(e){setError((e as Error).message);}finally{setBusy("");}}}>撤销凭证</button></div>)}
+            {app.expiresAt&&<small>到期：{new Date(app.expiresAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})}</small>}</span>
+            <button className="button" disabled={!canWrite||serviceApplicationStatus(app,scopeClock)!=="ACTIVE"||!!busy||!!pendingRevocation}
+              onClick={()=>void revokeApplication(app.id)}>撤销凭证</button></div>)}
           {privateCloud&&agentTarget&&
             <Suspense fallback={<p role="status">正在打开 Agent 消费核验…</p>}>
               <AgentConsumptionPanel key={scopeKey} api={api} target={agentTarget} applicationStatus={activeApplicationStatus}

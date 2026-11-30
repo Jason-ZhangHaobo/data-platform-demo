@@ -3,6 +3,7 @@ import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,43 @@ const ownerEmail = "metadata-owner@example.invalid";
 const otherEmail = "metadata-peer@example.invalid";
 const fixtureAccountPassword = "FixturePassword!2026";
 const applications = "/data-services/applications";
+
+async function postWithLostResponse(port, path, headers, body, key, expectedStatus) {
+  let upstreamStatus, forwarded = 0;
+  const target = "/api/v2" + path;
+  const proxy = createServer((incoming, downstream) => {
+    if (incoming.method !== "POST" || incoming.url !== target || forwarded !== 0) {
+      downstream.writeHead(400).end();
+      return;
+    }
+    forwarded++;
+    const upstream = request({ host: "127.0.0.1", port, path: target, method: "POST",
+      headers: incoming.headers, agent: false }, response => {
+      // The control plane writes these headers only after its persistence flush.
+      // Discard the complete response including any one-time credential.
+      upstreamStatus = response.statusCode;
+      response.resume();
+      downstream.destroy();
+    });
+    upstream.on("error", () => downstream.destroy());
+    incoming.pipe(upstream);
+  });
+  try {
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    await assert.rejects(fetch("http://127.0.0.1:" + proxy.address().port + target, {
+      method: "POST", headers: { "X-Shuduo-Client": "cli", "Content-Type": "application/json", "Idempotency-Key": key, ...headers },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
+    }), { name: "TypeError" });
+    assert.equal(forwarded, 1);
+    assert.equal(upstreamStatus, expectedStatus);
+  } finally {
+    const closed = once(proxy, "close");
+    proxy.close();
+    proxy.closeAllConnections();
+    await closed;
+  }
+}
 
 // The real OSS snapshot protocol uses this disposable object transport
 // across processes. It never resolves or connects to the fictional host.
@@ -217,17 +255,23 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     const receiptPath = applications + "/requests/" + requestId, initial = await read(receiptPath);
     assert.equal(initial.application.id, issued.application.id);
     assert.equal(initial.token, null);
-    const checkDatabaseGrant = ({ payload }, status) => {
-      const grants = payload.documents.filter(item => item.kind === "service_app");
-      assert.equal(grants.length, 1);
-      assert.equal(grants[0].id, issued.application.id);
-      const record = JSON.parse(grants[0].data);
+    const checkDatabaseGrant = ({ payload }, id, status) => {
+      assert.equal(payload.documents.filter(item => item.kind === "service_app").length, 2);
+      const grant = payload.documents.find(item => item.kind === "service_app" && item.id === id);
+      assert.ok(grant);
+      const record = JSON.parse(grant.data);
       assert.equal(record.status, status);
       assert.deepEqual(record.versionGrants, versionGrants);
-      assert.equal(payload.idempotency.filter(item => item.result_id === grants[0].id).length, 1);
+      assert.equal(payload.idempotency.filter(item => item.result_id === id).length, 1);
     };
+    const lostRequestId = randomUUID(), lostInput = { ...input, name: "虚构签发响应中断" };
+    await postWithLostResponse(instance.port, applications, owner, lostInput, lostRequestId, 201);
     const originalCalls = await history("ACTIVE"), activeState = await inspector.load(PROJECT);
-    checkDatabaseGrant(activeState, "ACTIVE");
+    const lostClaim = activeState.payload.idempotency.filter(item => item.key.endsWith(":" + lostRequestId));
+    assert.equal(lostClaim.length, 1);
+    const lostApplicationId = lostClaim[0].result_id;
+    checkDatabaseGrant(activeState, issued.application.id, "ACTIVE");
+    checkDatabaseGrant(activeState, lostApplicationId, "ACTIVE");
     const activeRevision = activeState.revision;
     const objectRevision = (await fileObjects(objects).load(PROJECT)).revision;
     assert.ok(activeRevision > 0 && objectRevision > 0);
@@ -236,25 +280,38 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     assert.deepEqual(await history("ACTIVE"), originalCalls);
     await read(receiptPath, 404, other);
     await read(receiptPath, 401, consumer);
+    const lostReceiptPath = applications + "/requests/" + lostRequestId;
+    await read(lostReceiptPath, 404, other);
+    await read(lostReceiptPath, 401, consumer);
+    const recovered = await read(lostReceiptPath);
+    assert.equal(recovered.application.id, lostApplicationId);
+    assert.deepEqual(recovered.application.versionGrants, versionGrants);
+    assert.equal(recovered.token, null);
+    const lostReplay = await write(applications, lostInput, 200, lostRequestId);
+    assert.equal(lostReplay.application.id, lostApplicationId);
+    assert.equal(lostReplay.token, null);
     const replay = await write(applications, input, 200, requestId);
     assert.equal(replay.application.id, issued.application.id);
     assert.equal(replay.token, null);
-    assert.deepEqual((await read(applications)).map(application => application.id), [issued.application.id]);
+    assert.deepEqual(new Set((await read(applications)).map(application => application.id)), new Set([issued.application.id, lostApplicationId]));
     assert.equal((await inspector.load(PROJECT)).revision, activeRevision);
+    assert.equal((await write(applications + "/" + lostApplicationId + "/revoke", {})).status, "REVOKED");
     for (const item of endpoints) {
       await query(item);
       const refusal = await read(item.path + "?client_id=" + denied.client_id, 403, consumer);
       assert.equal(refusal.code, "CUSTOMER_SCOPE_FORBIDDEN");
     }
     assert.equal((await read(cash.path, 403, consumer)).code, "SERVICE_FORBIDDEN");
-    assert.equal((await write(applications + "/" + issued.application.id + "/revoke", {})).status, "REVOKED");
-    const revoked = await read(receiptPath), revokedCalls = await history("REVOKED");
+    await postWithLostResponse(instance.port, applications + "/" + issued.application.id + "/revoke", owner, {}, randomUUID(), 200);
     const saved = await inspector.load(PROJECT);
-    checkDatabaseGrant(saved, "REVOKED");
+    checkDatabaseGrant(saved, issued.application.id, "REVOKED");
+    checkDatabaseGrant(saved, lostApplicationId, "REVOKED");
     assert.ok(saved.revision > activeRevision);
     await boot();
-    assert.deepEqual(await read(receiptPath), revoked);
-    assert.deepEqual(await history("REVOKED"), revokedCalls);
+    const revoked = await read(receiptPath);
+    assert.deepEqual(revoked, { ...initial, application: { ...initial.application, status: "REVOKED" } });
+    assert.equal((await read(lostReceiptPath)).application.status, "REVOKED");
+    assert.deepEqual(await history("REVOKED"), originalCalls.map(call => ({ ...call, applicationStatus: "REVOKED" })));
     for (const item of endpoints) assert.equal((await read(item.path, 401, consumer)).code, "TOKEN_INVALID");
     await assert.rejects(inspector.compareAndSwap(PROJECT, activeRevision, saved.payload), { code: "CLOUD_METADATA_CONFLICT" });
     assert.equal((await inspector.load(PROJECT)).revision, saved.revision);
@@ -262,6 +319,7 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     return { mysqlMetadataRecovery: true, mysqlVersion: version, cloudRuntimeProcesses: instanceIds.size,
       abruptRestarts: 2, activeGrantRecovered: true, staleRevisionRejected: true, originalCallsRetained: callIds.length,
       ownerIsolationVerified: true, revokedGrantRecovered: true, duplicateApplications: 0,
+      lostIssueResponseRecovered: true, lostRevocationResponseRecovered: true,
       realSparkRowsReused: true, dataTransport: "FILE_BACKED_OSS_PROTOCOL_FIXTURE" };
   } finally {
     try { await instance?.stop(); }
