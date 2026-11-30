@@ -37,7 +37,8 @@ def row_number_window(number):
     seen = set()
     while spec.alias:
         name = spec.alias
-        if (name in seen or spec.args.get("partition_by") or spec.args.get("order") or spec.args.get("spec")):
+        # Spark permits a named window to reference one concrete definition.
+        if (len(seen) >= 2 or name in seen or spec.args.get("partition_by") or spec.args.get("order") or spec.args.get("spec")):
             raise ValueError(message)
         seen.add(name)
         matches = [item for item in definitions if isinstance(item, exp.Window) and item.name == name]

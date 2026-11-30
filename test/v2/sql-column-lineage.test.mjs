@@ -134,6 +134,7 @@ test('ranking requires an exact window in the same SELECT and explicit keys', ()
         'SELECT ROW_NUMBER() OVER RANKING AS rn FROM positions WINDOW ranking AS (PARTITION BY client_id ORDER BY position_id)',
         'SELECT ROW_NUMBER() OVER w AS rn FROM positions WINDOW w AS (PARTITION BY client_id)',
         'SELECT ROW_NUMBER() OVER one AS rn FROM positions WINDOW one AS two, two AS one',
+        'SELECT ROW_NUMBER() OVER one AS rn FROM positions WINDOW one AS two, two AS base, base AS (PARTITION BY client_id ORDER BY position_id)',
         'SELECT ROW_NUMBER() OVER w AS rn FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)',
         'WITH other AS (SELECT position_id FROM positions WINDOW w AS (PARTITION BY client_id ORDER BY position_id)) SELECT ROW_NUMBER() OVER w AS rn FROM other',
     ]) {

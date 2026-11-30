@@ -51,7 +51,7 @@ Agent修正中的条件摘要用`shuduo-sql-condition-reference-summary/v1`，�
 
 本机 Spark SQL 支持 `ROW_NUMBER() OVER (PARTITION BY … ORDER BY …)`。两组键都须写在 `OVER` 内，保留记录的顺序遵循明确业务口径。不同持仓编号仍应分别计入。同一排序值下若不能唯一确定要保留哪条业务记录，需要补充排序键或改用已登记的其他去重方案。
 
-也可以在同一 `SELECT` 声明命名窗口，再用 `ROW_NUMBER() OVER 窗口名` 引用。窗口名或其别名必须在当前查询内解析，且最终定义要同时具备分区键和排序键。名字缺失、循环引用和带自定义框架的排名会被拒绝。详见 [Spark SELECT 语法](https://spark.apache.org/docs/3.5.6/sql-ref-syntax-qry-select.html)。
+也可以在同一 `SELECT` 声明命名窗口，再用 `ROW_NUMBER() OVER 窗口名` 引用。可直接引用定义，或经一层别名引用。最终定义要同时具备分区键和排序键。名字缺失、多层或循环引用，以及带自定义框架的排名会被拒绝。详见 [Spark SELECT 语法](https://spark.apache.org/docs/3.5.6/sql-ref-syntax-qry-select.html)。
 
 原运行的字段来源分别展示窗口分区键、窗口排序键和外层筛选。静态解析展开命名引用，Spark 执行及版本摘要仍使用原代码。修正请求只携带登记源字段和条件类型，旧运行按原状态回读。
 
