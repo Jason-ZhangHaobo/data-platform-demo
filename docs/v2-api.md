@@ -28,6 +28,8 @@
 
 POST `/sync/tasks`新增mode=INCREMENTAL_CHANGELOG、changeConfig={epochId,operationField,sequenceField}，映射不得含控制列，当前仅本机CSV。新模式未知参数拒绝，创建按规范对象摘要幂等；POST run仅原配置空body，稳定请求UUID用于原提交回读/恢复。run.changeState含代号/状态摘要及接受、删除事件、重复/旧事件计数，deleted仍是物理行数。业务状态追加可选控制表并保持旧v1形状与版本链兼容，见[协议和多端用法](csv-changelog.md)。
 
+沿 CDC 检查点执行的 `INCREMENTAL_CHANGELOG` 也可在 POST run 提供唯一字段 `expectedPreviousRunId`。首批为 null，后续为已核对批次 UUID。该字段绑定原请求摘要，服务端核对目标当前提交。普通空对象调用继续使用既有合同。[CDC 续接](m4b-realtime.md#以持久检查点续接归档)
+
 ## 当前质量证据与时效（2026-11-19）
 
 既有质量详情/list/overview新增sourceFreshness，health可为STALE（当前数据待检测）；总览增加stale/unconfirmed计数。新实际run保存inputRowsHash/evaluatedAt，时效非空通过含validUntil。读取比较当前输入，不创建run或改写告警/历史；CLI/MCP共用原接口。Agent currentInputStatus与按lastRunId读取的latestRun随聚合上下文发送，见[状态定义](quality-current-evidence.md)。

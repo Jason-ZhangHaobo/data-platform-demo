@@ -2746,13 +2746,22 @@ export function createV2Server(options = {}) {
           if(task.mode==='INCREMENTAL_CHANGELOG'&&(!local||options.ingress||!isLoopbackRequest(req)))throw fail(403,'CSV变更执行仅在本机回环开放');
           if(task.mode===mysqlMirrorMode&&(!local||options.ingress||!isLoopbackRequest(req)))throw fail(403,'MySQL 镜像执行仅在本机回环开放');
           const runBody=await readBody(req);
-          if((task.mode==='INCREMENTAL_CHANGELOG'||task.mode===mysqlMirrorMode)&&(!runBody||typeof runBody!=='object'||Array.isArray(runBody)||Object.keys(runBody).length))throw fail(422,'删除同步只使用原任务配置，不接受覆盖或重置参数');
+          const changeRun=task.mode==='INCREMENTAL_CHANGELOG';
+          const hasPrevious=changeRun&&runBody&&typeof runBody==='object'&&!Array.isArray(runBody)&&
+            Object.keys(runBody).length===1&&Object.hasOwn(runBody,'expectedPreviousRunId');
+          if((changeRun||task.mode===mysqlMirrorMode)&&(!runBody||typeof runBody!=='object'||Array.isArray(runBody)||
+              (Object.keys(runBody).length&&!hasPrevious)))throw fail(422,'删除同步只使用原配置及可选的上游批次编号');
+          const expectedPreviousRunId=hasPrevious?runBody.expectedPreviousRunId:undefined;
+          if(hasPrevious&&expectedPreviousRunId!==null&&
+              (typeof expectedPreviousRunId!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(expectedPreviousRunId)))
+            throw fail(422,'须使用确切的上游批次编号，首批须明确传入 null');
           const requestKey = text(req.headers["idempotency-key"], 1, 100),
             requestSignature = hash(
               JSON.stringify({
                 taskId: task.id,
                 configHash: task.configHash,
                 sourceRevisionId: task.sourceRevisionId,
+                ...(hasPrevious?{expectedPreviousRunId}:{}),
               }),
             );
           return json(
@@ -2763,7 +2772,7 @@ export function createV2Server(options = {}) {
                   requestKey,
                   requestSignature,
                 })
-              : ingestion.runTask(task.id, { requestKey, requestSignature }),
+              : ingestion.runTask(task.id, { requestKey, requestSignature, ...(hasPrevious?{expectedPreviousRunId}:{}) }),
           );
         }
       }

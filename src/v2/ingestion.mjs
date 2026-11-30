@@ -908,8 +908,12 @@ export class IngestionManager {
     const run=this.store.update('offline_sync_run',pending.id,this.project,{...output,status:'SUCCEEDED',actualExecution:true,fullLifecycleE2E:false,finishedAt:new Date(this.now()).toISOString(),durationMs:this.now()-Date.parse(pending.startedAt),...(reconciled?{reconciled:true,recoveredFromStatus:pending.status}:{}),error:undefined,errorCode:undefined});
     this.store.update('offline_sync_task',task.id,this.project,{status:'SUCCEEDED',lastRunId:run.id});return run;
   }
-  #reserveChange(task,pending){
+  #reserveChange(task,pending,expectedPreviousRunId){
     const r=this.#changeRegistry(task),marker=this.landingStore.changeStatus(task.targetTable);
+    if(expectedPreviousRunId!==undefined&&(r.lastRunId??null)!==expectedPreviousRunId)
+      throw fail(409,'原变更目标已被其他批次推进','CHANGE_PREVIOUS_RUN_CHANGED');
+    if(expectedPreviousRunId!==undefined&&(marker?.last_run_id??null)!==expectedPreviousRunId)
+      throw fail(409,'原落地指针和续接批次不符','CHANGE_PREVIOUS_RUN_CHANGED');
     const reused=r.status==='UPDATING'&&r.pendingRunId===pending.id,status=reused?r.previousStatus:r.status,hash=reused?r.previousStateHash:r.stateHash;
     if(status==='DRAFT'&&(!marker&&this.landingStore.readTable(task.targetTable).length===0)||status==='READY'&&marker?.state_hash===hash&&marker?.epoch_id===r.epochId&&marker?.spec_hash===r.specHash){
       const before={...r,status,stateHash:hash};if(!reused){const metadata=this.store.get('source_metadata',task.metadataVersionId,this.project),columns=new Map(metadata.columns.map(c=>[c.name,c]));this.store.update('sync_change_target',r.id,this.project,{status:'UPDATING',pendingRunId:pending.id,previousStatus:status,previousStateHash:hash,...(status==='DRAFT'?{pendingTargetFields:Object.entries(task.mapping).map(([from,name])=>({name,type:columns.get(from)?.type??'STRING',nullable:columns.get(from)?.nullable??true}))}:{})});}
@@ -1093,6 +1097,9 @@ export class IngestionManager {
       }
     }
     if(task.mode===changelogMode&&!resumed&&(()=>{const r=this.#changeRegistry(task);return r.status==='UPDATING'||r.lastRunId&&this.store.get('offline_sync_run',r.lastRunId,this.project)?.status!=='SUCCEEDED';})())throw fail(409,'目标有未确认的原请求，请先恢复原请求','CHANGE_STATE_UNCONFIRMED');
+    if(task.mode===changelogMode&&!resumed&&request.expectedPreviousRunId!==undefined&&
+        (this.#changeRegistry(task).lastRunId??null)!==request.expectedPreviousRunId)
+      throw fail(409,'原变更目标已被其他批次推进','CHANGE_PREVIOUS_RUN_CHANGED');
     const pending = resumed??this.store.create("offline_sync_run", this.project, {
       taskId: task.id,
       status: "RUNNING",
@@ -1142,7 +1149,7 @@ export class IngestionManager {
           "SOURCE_CHANGED",
         );
       const watermark=ingestionWatermark(parsed.rows,task.watermarkField?Object.entries(task.mapping).find(([,target])=>target===task.watermarkField)?.[0]:undefined,metadata.columns);
-      if(task.mode===changelogMode)changeReservation=this.#reserveChange(task,pending);
+      if(task.mode===changelogMode)changeReservation=this.#reserveChange(task,pending,request.expectedPreviousRunId);
       landingAttempted = true;
       const output = this.landingStore.sync({
         ...(changeReservation?{changeConfig:task.changeConfig,changeGuard:changeReservation.guard}:{}),
@@ -1165,7 +1172,7 @@ export class IngestionManager {
       if(task.mode===changelogMode){
         let receipt;try{receipt=this.#changeReceipt(task,pending);}catch{throw Object.assign(fail(409,'原变更控制证据待核对，保留原请求','CHANGE_STATE_UNCONFIRMED'),{runId:pending.id});}
         if(receipt){try{const r=this.#changeRegistry(task);this.store.update('sync_change_target',r.id,this.project,{status:'UPDATING',pendingRunId:pending.id});this.store.update('offline_sync_run',pending.id,this.project,{status:'UNCONFIRMED',error:'落地已提交，元数据结果待原请求核对',errorCode:'CHANGE_RESULT_UNCONFIRMED'});this.store.update('offline_sync_task',task.id,this.project,{status:'UNCONFIRMED',lastRunId:pending.id});}catch{}throw Object.assign(fail(409,'落地已提交，请使用原请求回读，不重新落地','CHANGE_RESULT_UNCONFIRMED'),{runId:pending.id});}
-        if(resumed&&!changeReservation)changeReservation=this.#reserveChange(task,pending);
+        if(resumed&&!changeReservation)changeReservation=this.#reserveChange(task,pending,request.expectedPreviousRunId);
         this.#rollbackChange(task,pending,changeReservation);
       } else if (landingAttempted) this.#preserveStandardCommit(task, pending, error);
       const run = this.store.update(

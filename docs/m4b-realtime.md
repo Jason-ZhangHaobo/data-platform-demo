@@ -82,6 +82,19 @@ shuduo sync prepare-cdc --source-config journal-source.json --archive changes.js
 
 既有应用按行应用更新和删除，保存墓碑、原批次快照和幂等回执。验收由实际 MySQL、Debezium Engine 和本机 SQLite 完成，覆盖提交前回滚、两笔提交、应用重启和重复回放。当前接入的是已归档批次，持续抓取、连接器偏移托管、跨故障切换和生产资源另行验收。[Debezium Engine](https://debezium.io/documentation/reference/stable/development/engine.html)
 
+#### 以持久检查点续接归档
+
+```sh
+shuduo sync apply-cdc --source-config journal-source.json --archive seed.jsonl --kind SNAPSHOT \
+  --fixture-dir /absolute/registered-sources --target-table journal_positions --checkpoint /absolute/cdc-checkpoint.json
+```
+
+目标须从新表起步。检查点绑定本机 API、库表、变更代号、源目录和目标。后续用同一个检查点、同一配置及 `--kind CHANGES` 应用按位点递增的已完整归档事务。命令先保存原请求编号，再登记文件及原版本并执行。目标若已由别的批次推进，服务端拒绝提交到错误的上游。
+
+若应用后的响应丢失，使用同一归档重跑命令。命令先读取原请求，已落地时直接找回原批次，待核对时保留同一编号。另一归档到达时须先完成在途批次，已完成归档只读回当前检查点，不重新写入。检查点和源目录须留在同一本机项目，保留版本化源文件以供原快照核对。
+
+实际采集验收用相同的 Debezium 位点和模式历史文件重开采集器，读取关闭期间提交的 MySQL 事务。完整的空事务边界单独计数，只有含业务行的事务可以组成待落地批次。生产连接器的托管和自动唤醒仍待验收。[Debezium 位点与模式历史](https://debezium.io/documentation/reference/3.4/development/engine.html)
+
 1. 实时源和事件日志版本保存行数与内容SHA-256；只允许合成目录普通JSONL，拒绝任意路径与符号链接。
 2. 行情事件严格校验event_id、sequence、security_code、UTC event_time、正价格和非负成交量，不接受额外字段。
 3. 独立状态库保存已处理事件、按证券最新状态和Checkpoint；event_id重复只计重复数，不重复更新。
