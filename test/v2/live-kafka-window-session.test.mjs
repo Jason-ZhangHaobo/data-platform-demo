@@ -4,7 +4,7 @@ import {createHash} from "node:crypto";
 import {mkdirSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {liveWindowRestoreArtifacts,liveWindowWorkDirectory,loopbackKafkaBootstrap,liveWindowObservation} from "../../src/v2/live-kafka-window-session.mjs";
+import {liveWindowRestoreArtifacts,liveWindowWorkDirectory,loopbackKafkaBootstrap,liveWindowObservation,readStoppedLiveWindow} from "../../src/v2/live-kafka-window-session.mjs";
 
 const sqlDigest="a".repeat(64);
 const planDigest="e".repeat(64);
@@ -32,6 +32,7 @@ test("a live progress frame keeps the same job and previously committed rows thr
     sample(rows,{flinkJobId:"d".repeat(32)}),sample([rows[0]]),sample([row("00",1,11),rows[1]]),
     sample([rows[0],rows[0]]),sample(rows,{state:"STOPPED"}),sample(rows,{sqlDigest:"d".repeat(64)}),
     sample(rows,{planDigest:"d".repeat(64)}),sample(rows,{restoredSavepointDigest:"d".repeat(64)}),
+    sample(rows,{windowArchive:{status:"LIMIT_EXCEEDED",rowCount:2}}),
   ]) assert.throws(()=>liveWindowObservation(unsafe,sqlDigest,running),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
   assert.throws(()=>liveWindowObservation(sample(),sqlDigest,stopped),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
 });
@@ -59,4 +60,46 @@ test("resume binds the original stopped run, plan and savepoint metadata without
   writeFileSync(copied,"fixture original metadata",{mode:0o600});
   symlinkSync(copied,metadata);
   assert.throws(()=>liveWindowRestoreArtifacts(root,id,evidence),/LIVE_WINDOW_RESTORE_UNVERIFIED/);
+});
+
+test("a complete sealed archive extends the preview only when every retained byte and window matches",t=>{
+  const root=mkdtempSync(join(tmpdir(),"shuduo-live-archive-"));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const id="00000000-0000-4000-8000-000000000002",base=join(liveWindowWorkDirectory(root,id),"session","run");
+  const savepoint=join(base,"savepoints","savepoint-local"),metadata="fixture original metadata";
+  mkdirSync(savepoint,{recursive:true});
+  const sha=bytes=>createHash("sha256").update(bytes).digest("hex");
+  const plan=JSON.stringify({sqlDigest,offsets:[{partition:0,offset:2},{partition:1,offset:9}]});
+  writeFileSync(join(base,"live-plan.json"),plan);
+  writeFileSync(join(savepoint,"_metadata"),metadata);
+  const path=join(base,"committed-windows.jsonl");
+  const rows=Array.from({length:32},(_,i)=>({
+    ...row("00",1,i+10),window_start_utc:new Date(Date.UTC(2026,10,1,0,0,i*10)).toISOString().slice(0,19).replace("T"," "),
+  }));
+  const stopped=(kept=rows,preview=kept.slice(-24),archive=true)=>{
+    const body=kept.map(r=>JSON.stringify(r)).join("\n")+"\n";
+    const terminal=sample(preview,{state:"STOPPED",savepointDigest:sha(metadata),planDigest:sha(plan),committedWindowCount:rows.length,
+      ...(archive && {windowArchive:{status:"COMPLETE",rowCount:rows.length,byteCount:Buffer.byteLength(body),sha256:sha(body)}})});
+    writeFileSync(path,body);
+    writeFileSync(join(base,"evidence.json"),JSON.stringify(terminal));
+    const {sqlDigest:unused,...liveWindow}=terminal;
+    return {id,status:"STOPPED",actualExecution:true,publicDeployed:false,liveSqlDigest:sqlDigest,liveWindow};
+  };
+  const run=stopped();
+  assert.deepEqual(readStoppedLiveWindow(root,run,sqlDigest).windowRows,rows);
+  assert.equal(run.liveWindow.windowRows.length,24);
+  rmSync(path);
+  assert.throws(()=>readStoppedLiveWindow(root,run,sqlDigest),/ENOENT/);
+  stopped();
+  writeFileSync(path,"changed");
+  assert.throws(()=>readStoppedLiveWindow(root,run,sqlDigest),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
+  assert.throws(()=>readStoppedLiveWindow(root,stopped(rows.slice(1),rows.slice(-24)),sqlDigest),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
+  assert.throws(()=>readStoppedLiveWindow(root,stopped([rows[1],...rows.slice(1)]),sqlDigest),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
+  assert.throws(()=>readStoppedLiveWindow(root,stopped(rows,[...rows.slice(-25,-1)]),sqlDigest),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
+  assert.throws(()=>readStoppedLiveWindow(root,stopped(rows,rows.slice(-24),false),sqlDigest),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
+  const limited=stopped();
+  limited.liveWindow.windowArchive={status:"LIMIT_EXCEEDED",rowCount:rows.length};
+  writeFileSync(join(base,"evidence.json"),JSON.stringify({...limited.liveWindow,sqlDigest}));
+  assert.throws(()=>readStoppedLiveWindow(root,limited,sqlDigest),/LIVE_WINDOW_EVIDENCE_MISMATCH/);
+  assert.equal(liveWindowRestoreArtifacts(root,id,limited.liveWindow).savepointDigest,sha(metadata));
 });

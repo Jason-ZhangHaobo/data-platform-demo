@@ -12,13 +12,17 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -33,6 +37,8 @@ final class QuoteWindowSession {
     private static final String INPUT_TOPIC = "shuduo-live-quotes";
     private static final String OUTPUT_TOPIC = "shuduo-live-windows";
     private static final int MAX_VISIBLE_ROWS = 24;
+    private static final int MAX_ARCHIVE_ROWS = 10000;
+    private static final int MAX_ARCHIVE_BYTES = 2 * 1024 * 1024;
 
     private record Topics(String clusterId, String inputId, String outputId) {}
 
@@ -114,7 +120,8 @@ final class QuoteWindowSession {
                 while (System.nanoTime() < drainUntil) observed.read(consumer);
                 var finished = observed.snapshot("STOPPED").put("savepointDigest",
                     fileDigest(localSavepoint(run, saved).resolve("_metadata")));
-                JSON.writerWithDefaultPrettyPrinter().writeValue(run.resolve("evidence.json").toFile(), finished);
+                observed.sealArchive(run, finished);
+                writeAtomic(run.resolve("evidence.json"), JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(finished));
                 emit(finished);
             } finally {
                 stopJob(job);
@@ -205,6 +212,12 @@ final class QuoteWindowSession {
         System.out.flush();
     }
 
+    private static void writeAtomic(Path destination, byte[] bytes) throws IOException {
+        Path pending = destination.resolveSibling(destination.getFileName() + ".pending");
+        Files.write(pending, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        Files.move(pending, destination, StandardCopyOption.ATOMIC_MOVE);
+    }
+
     private static final class Observations {
         private final String jobId;
         private final String session;
@@ -213,6 +226,9 @@ final class QuoteWindowSession {
         private final String restoreDigest;
         private final int sourcePartitions;
         private final ArrayDeque<JsonNode> rows = new ArrayDeque<>();
+        private final ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        private final HashSet<String> archivedKeys = new HashSet<>();
+        private boolean archiveLimitExceeded;
         private long count;
 
         Observations(String jobId, String session, String sqlDigest, String planDigest, String restoreDigest, int sourcePartitions) {
@@ -239,11 +255,39 @@ final class QuoteWindowSession {
                 clean.remove("session_id");
                 require(rows.stream().noneMatch(prior -> prior.get("window_start_utc").equals(clean.get("window_start_utc")) &&
                     prior.get("security_code").equals(clean.get("security_code"))), "LIVE_WINDOW_DUPLICATED");
+                keepArchiveRow(clean);
                 rows.addLast(clean);
                 if (rows.size() > MAX_VISIBLE_ROWS) rows.removeFirst();
                 count++;
             }
             return count != before;
+        }
+
+        private void keepArchiveRow(ObjectNode row) throws IOException {
+            if (archiveLimitExceeded) return;
+            String key = row.get("window_start_utc").asText() + "/" + row.get("security_code").asText();
+            require(archivedKeys.add(key), "LIVE_WINDOW_DUPLICATED");
+            byte[] encoded = JSON.writeValueAsBytes(row);
+            if (count >= MAX_ARCHIVE_ROWS || archive.size() + encoded.length + 1 > MAX_ARCHIVE_BYTES) {
+                archiveLimitExceeded = true;
+                archivedKeys.clear();
+                archive.reset();
+                return;
+            }
+            archive.writeBytes(encoded);
+            archive.write('\n');
+        }
+
+        void sealArchive(Path run, ObjectNode evidence) throws Exception {
+            if (count == 0) return;
+            var receipt = evidence.putObject("windowArchive").put("rowCount", count);
+            if (archiveLimitExceeded) {
+                receipt.put("status", "LIMIT_EXCEEDED");
+                return;
+            }
+            Path output = run.resolve("committed-windows.jsonl");
+            writeAtomic(output, archive.toByteArray());
+            receipt.put("status", "COMPLETE").put("byteCount", archive.size()).put("sha256", fileDigest(output));
         }
 
         ObjectNode snapshot(String state) {
