@@ -10,7 +10,7 @@ import { validationFamilyForContext } from "./context.mjs";
 import { sqlRequirementProtocol } from "./sql-requirement-contract.mjs";
 import { cloudV3BaseCases, cloudV3CheckpointCase, cloudV3PredecessorApprovals, cloudV3UsageKeys, validCloudV3UsageFloor } from "./cloud-v3-case-selection.mjs";
 import { validStoredCloudV3DevelopmentDrivers } from "./cloud-v3-development-drivers.mjs";
-import { validStoredPublicationSchedule } from "./cloud-release-evidence.mjs";
+import { validStoredPublicationObservation, validStoredPublicationSchedule } from "./cloud-release-evidence.mjs";
 import { validBackgroundPreparationEvidence } from "./delivery-preparation-evidence.mjs";
 import { validPublicationInitiation } from "./publication-initiation-evidence.mjs";
 import {validBatchConsumptionAttribution} from './service-consumption-attribution.mjs';
@@ -312,6 +312,9 @@ export function readCloudV3Cases(path,{completionPath,nextPath,nextCompletionPat
         (publication.status!=="CONFIRMED" || !id(publication.id) || !digest(publication.packageDigest) ||
           !validStoredPublicationSchedule(publication.scheduledBatches,publication)))
       stop("原发布批次的调度证据不一致");
+    if (publication?.monitoringObservation!==undefined &&
+        !validStoredPublicationObservation(publication.monitoringObservation,publication))
+      stop("原发布批次的上次观察与发布不一致");
     if (publication?.initiationEvidence!==undefined &&
         (publication.status!=="CONFIRMED" || item.code?.taskId!==item.taskId ||
           !validPublicationInitiation(publication.initiationEvidence,item.code,publication)))
@@ -448,9 +451,11 @@ function cloudV3CaseProgress(fullPlan,entries) {
       const phaseAttribution=cloudV3PhaseAttribution(existing.item,{approvalTimingVerified:validCloudV3ApprovalTiming(publication?.approvalTiming),
         verifiedCompletionScope:existing.completion?.scope});
       const evidenceScope=existing.completion?.scope;
+      const monitoringObservation=stage==="MONITORING_PENDING" && !existing.completion ? publication?.monitoringObservation : undefined;
       const directAutonomousOutcome=directAutonomousOutcomeFor({status,evidenceScope,phaseAttribution});
       return {...item,status,creationStatus:existing.item.actions.agent.status,phase:existing.item.phase,
         ...(existing.completion ? {evidenceScope:existing.completion.scope} : {checkpointStage:stage}),
+        ...(monitoringObservation ? {monitoringObservation} : {}),
         ...(existing.item.developmentDriverEvidence ? {developmentDriverEvidence:existing.item.developmentDriverEvidence} : {}),
         ...(existing.item.actions.delivery?.preparationEvidence ?
           {deliveryPreparationEvidence:existing.item.actions.delivery.preparationEvidence} : {}),

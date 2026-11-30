@@ -7,7 +7,7 @@ import { agentExecutionEvidencePath, validSettledDevelopmentFailure } from "../s
 import { agentContextDerivationBody, agentContextDerivationRequest } from "../src/v2/agent-context-derivation.mjs";
 import { durableDeliveryMode } from "../src/v2/agent-development-workflow.mjs";
 import { readCloudV3Review } from "../src/v2/cloud-v3-review.mjs";
-import { exactPublicationReviewBasis, validStoredPublicationSchedule } from "../src/v2/cloud-release-evidence.mjs";
+import { exactPublicationReviewBasis, validStoredPublicationObservation, validStoredPublicationSchedule } from "../src/v2/cloud-release-evidence.mjs";
 import { cloudV3CheckpointCase, cloudV3PredecessorApprovals, cloudV3UsageKeys, validCloudV3UsageFloor } from "../src/v2/cloud-v3-case-selection.mjs";
 import { bindCloudV3DevelopmentDrivers } from "../src/v2/cloud-v3-development-drivers.mjs";
 import { getContext, validationFamilyForContext } from "../src/v2/context.mjs";
@@ -792,7 +792,22 @@ function bindPublication(item, receipt) {
     ...(scheduledBatches?{scheduledBatches}:{}),
     ...(initiationEvidence?{initiationEvidence}:{}),
     ...(approvalTiming ? {approvalTiming} : {}),...(release.status==="CANCELLED" ? {cancelled:true} : {})};
+  if (verified || release.status==="CANCELLED") delete item.actions.publication.monitoringObservation;
   return saved;
+}
+
+function recordPendingMonitoring(item, publication) {
+  if (publication.monitoringStatus!=="PENDING") return true;
+  const action=item.actions.publication;
+  const batches=publication.batches.map(({id,status,stage})=>({id,status,...(stage?{stage}:{})}));
+  const prior=action.monitoringObservation;
+  if (prior && (!validStoredPublicationObservation(prior,action) ||
+      prior.batches.some((row,index)=>row.status==="SUCCEEDED" && batches[index].status!=="SUCCEEDED"))) return false;
+  if (isDeepStrictEqual(prior?.batches,batches)) return true;
+  const observation={releaseId:publication.releaseId,observedAt:new Date().toISOString(),batches};
+  if (!validStoredPublicationObservation(observation,action)) return false;
+  action.monitoringObservation=observation;
+  return true;
 }
 
 export async function submitCloudV3Publication(path,client,{reviewPath,billPath,reconcile=false,workbench=false}={}) {
@@ -819,7 +834,8 @@ export async function submitCloudV3Publication(path,client,{reviewPath,billPath,
       }
       catch { return response("PENDING","ORIGINAL_PUBLICATION_UNCONFIRMED"); }
       const publication = bindPublication(item,receipt);
-      if (!publication) return response("PENDING","ORIGINAL_PUBLICATION_UNCONFIRMED");
+      if (!publication || !recordPendingMonitoring(item,publication))
+        return response("PENDING","ORIGINAL_PUBLICATION_UNCONFIRMED");
       if (action.origin === "WORKBENCH" && publication.status === "COMPLETED_CLOUD_TEST" &&
           ["VERIFIED","NEEDS_ATTENTION"].includes(publication.monitoringStatus)) {
         try {

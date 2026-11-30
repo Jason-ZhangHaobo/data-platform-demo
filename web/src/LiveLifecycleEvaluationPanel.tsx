@@ -40,7 +40,8 @@ type Overview = {
   invitedCloud?: {status:"UNCONFIRMED"} | {
     status:"VERIFIED"; caseCount:number; verifiedCaseCount:number; directAutonomousSuccesses:number;
     directAutonomousCompletionRate:number|null; targetRequired:number; targetRate:number; nextCaseId:string|null;
-    cases:{caseId:string;status:string;stage?:string}[];
+    cases:{caseId:string;status:string;stage?:string;
+      monitoringObservation?:{observedAt:string;batches:{status:string;stage?:string}[]}}[];
   };
 };
 type Api = <T>(path: string) => Promise<T>;
@@ -74,6 +75,11 @@ const formalStages: Record<string,string> = {
   PUBLICATION_UNCONFIRMED:"发布回执待核对", MONITORING_PENDING:"原批次监控待核对", MONITORING_UNCONFIRMED:"监控回执待核对",
   CONSUMPTION_PENDING:"待授权消费", CONSUMPTION_UNCONFIRMED:"原消费回执待核对", COMPLETION_RECEIPT_PENDING:"待核对完成回执",
 };
+const observedBatchStatus: Record<string,string> = {
+  SCHEDULED:"待调度", RUNNING:"运行中", SUCCEEDED:"已返回成功状态",
+  SUBMITTING:"提交待确认", WAITING_FOR_WORKER_RESULT:"等待 Worker 结果",
+  WORKER_RESULT_UNCONFIRMED:"结果待核对", UNCONFIRMED:"运行阶段待确认",
+};
 
 function InvitedCloudReceipts({overview}:{overview:Overview}) {
   const cloud=overview.invitedCloud;
@@ -96,6 +102,12 @@ function InvitedCloudReceipts({overview}:{overview:Overview}) {
       <div><span>自主完成目标 {Math.round(cloud.targetRate*100)}%</span><strong>{cloud.targetRequired} / {cloud.caseCount}</strong></div>
     </div>
     {next&&<p><strong>续接 · {label(next.caseId)}</strong> · {state(next)}</p>}
+    {next?.monitoringObservation&&<p>
+      留存回读 {new Date(next.monitoringObservation.observedAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}
+      {next.monitoringObservation.batches.map((batch,index)=><Fragment key={index}>
+        {" · 第 "}{index+1}{" 批 "}{observedBatchStatus[batch.stage ?? batch.status]??"状态待核对"}
+      </Fragment>)}
+    </p>}
     <details><summary>查看 {cloud.caseCount} 例正式回执状态</summary><div className="ops-live-table-v2">
       <table aria-label="正式受邀云端逐例回执"><thead><tr><th scope="col">案例</th><th scope="col">留存状态</th></tr></thead>
         <tbody>{cloud.cases.map(row=><tr key={row.caseId}><th scope="row">{label(row.caseId)}<small>

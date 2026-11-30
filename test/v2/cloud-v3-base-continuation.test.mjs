@@ -125,6 +125,26 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   write(manifest,{checkpoint,completionPath,publicUrl:"https://not-an-input.invalid"});
   assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
 
+  const waiting=structuredClone(state);
+  const waitingItem=waiting.outcomes[0], waitingPublication=waitingItem.actions.publication;
+  delete waitingItem.consumption;
+  delete waitingPublication.monitoring;
+  waitingPublication.monitoringObservation={releaseId:publication.id,observedAt:moment(5),
+    batches:[{id:publication.batchIds[0],status:"SUCCEEDED"},
+      {id:publication.batchIds[1],status:"RUNNING",stage:"WORKER_RESULT_UNCONFIRMED"}]};
+  const waitingPath=join(dir,"waiting.json");
+  write(waitingPath,waiting);
+  write(manifest,{checkpoint:waitingPath});
+  const waitingView=await invitedCloudEvaluationOverview(manifest);
+  assert.equal(waitingView.verifiedCaseCount,0);
+  assert.deepEqual(waitingView.cases[0],{caseId:firstDefinition.id,status:"ORIGINAL_CHECKPOINT",stage:"MONITORING_PENDING",
+    monitoringObservation:{observedAt:moment(5),batches:[{status:"SUCCEEDED"},{status:"RUNNING",stage:"WORKER_RESULT_UNCONFIRMED"}]}});
+  assert.equal(JSON.stringify(waitingView).includes(publication.id),false);
+  for (const batchId of publication.batchIds) assert.equal(JSON.stringify(waitingView).includes(batchId),false);
+  waitingPublication.monitoringObservation.batches.reverse();
+  write(waitingPath,waiting);
+  assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
+
   const partial=structuredClone(state);
   const incomplete=partial.outcomes[0].consumption[publication.batchIds[1]];
   delete incomplete.reportDigest;

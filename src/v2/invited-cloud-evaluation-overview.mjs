@@ -30,9 +30,13 @@ export async function invitedCloudEvaluationOverview(manifestPath) {
       directAutonomousSuccesses:run.score.directAutonomousSuccesses,
       directAutonomousCompletionRate:run.score.directAutonomousCompletionRate,
       targetRequired:run.score.requiredSuccesses, targetRate:run.score.targetRate, nextCaseId:run.nextCaseId,
-      cases:run.cases.map(({caseId,status,checkpointStage})=>({caseId,
+      cases:run.cases.map(({caseId,status,checkpointStage,monitoringObservation})=>({caseId,
         status:casesStatuses.has(status)?status:"UNCONFIRMED",
         ...(checkpointStage!==undefined && {stage:stages.has(checkpointStage)?checkpointStage:"UNCONFIRMED"}),
+        ...(monitoringObservation && {monitoringObservation:{
+          observedAt:monitoringObservation.observedAt,
+          batches:monitoringObservation.batches.map(({status,stage})=>({status,...(stage ? {stage} : {})})),
+        }}),
       })),
     };
   } catch {
