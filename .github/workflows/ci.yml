@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  V2_CONTROL_BUILD_PROTOCOL: shuduo-control-build-source/v2
+
 jobs:
   mysql-cdc:
     name: Verify Debezium MySQL CDC
@@ -126,6 +129,33 @@ jobs:
         run: |
           scripts/build-v2-fc-package.sh "$GITHUB_WORKSPACE/v2-function.zip"
           bash scripts/verify-v2-packaged-entry.sh "$GITHUB_WORKSPACE/v2-function.zip" "$GITHUB_WORKSPACE"
+      - name: Record the already verified main package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --input-type=module - "$(git rev-parse 'HEAD^{tree}')" <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { createHash } from 'node:crypto';
+          const zip = readFileSync('v2-function.zip');
+          const { GITHUB_SHA: source, GITHUB_RUN_ID: buildRunId, GITHUB_RUN_ATTEMPT: buildAttempt } = process.env;
+          writeFileSync('control-build-source.json', JSON.stringify({
+            protocol: process.env.V2_CONTROL_BUILD_PROTOCOL, applicationSource: source, applicationTree: process.argv[2],
+            workflowSource: source, buildRunId, buildAttempt,
+            sha256: createHash('sha256').update(zip).digest('hex'), bytes: zip.length,
+          }) + '\n', {flag:'wx'});
+          NODE
+      - name: Retain the checked main control plane package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v6
+        with:
+          name: shuduo-v2-control-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            v2-function.zip
+            control-build-source.json
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - name: Deliver the two fictional customer reports
         id: wealth_reports
         uses: actions/upload-artifact@v6

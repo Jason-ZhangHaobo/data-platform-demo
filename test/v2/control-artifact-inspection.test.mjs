@@ -40,6 +40,40 @@ test('an older application can use a protected main build only with its exact wo
  assert.match(workflow,/python3 -m pip install --require-hashes --no-deps --requirement deploy\/sql-lineage-requirements.txt/);
  for(const banned of ['id-token:','secrets.','environment:','aliyun'])assert(!workflow.includes(banned));
 });
+test('only the successful main push can supply its already verified control package', () => {
+ const source = 'a'.repeat(40), path = '.github/workflows/ci.yml';
+ const identity = {source, buildRunId:'12345678', artifactId:'12345679'};
+ const run = {id:12345678, name:'CI', head_sha:source, head_branch:'main', path, event:'push',
+   run_attempt:1, status:'completed', conclusion:'success'};
+ const artifact = {id:12345679, expired:false, workflow_run:{id:12345678}, name:`shuduo-v2-control-${source}-attempt-1`,
+   digest:'sha256:'+'b'.repeat(64)};
+ const build = {protocol:'shuduo-control-build-source/v2', applicationSource:source, workflowSource:source,
+   buildRunId:'12345678', buildAttempt:'1'};
+ assert.equal(validateArtifactIdentity(run,artifact,identity,build), path);
+ assert.throws(() => validateArtifactIdentity(run,{...artifact,name:`shuduo-v2-control-${source}-attempt-2`},identity,build), /ARTIFACT_NOT_VERIFIED/);
+ assert.equal(validateArtifactIdentity({...run,run_attempt:2},{...artifact,id:12345680,name:`shuduo-v2-control-${source}-attempt-2`},
+   {...identity,artifactId:'12345680'},{...build,buildAttempt:'2'}), path);
+ assert.throws(() => validateArtifactIdentity(run,artifact,identity), /BUILD_SOURCE_NOT_VERIFIED/);
+ for (const patch of [{event:'workflow_dispatch'}, {event:'pull_request'}, {head_branch:'feature'},
+   {path:'.github/workflows/imitation.yml'}, {head_sha:'c'.repeat(40)}, {run_attempt:2}])
+   assert.throws(() => validateArtifactIdentity({...run,...patch},artifact,identity,build), /BUILD_SOURCE_NOT_VERIFIED/);
+ assert.throws(() => validateArtifactIdentity({...run,conclusion:'failure'},artifact,identity,build), /BUILD_NOT_VERIFIED/);
+ assert.throws(() => validateArtifactIdentity(run,artifact,identity,{...build,protocol:'shuduo-control-build-source/v1'}),
+   /BUILD_SOURCE_NOT_VERIFIED/);
+ for (const patch of [{workflowSource:'c'.repeat(40)}, {applicationSource:'d'.repeat(40)}, {buildRunId:'12345680'}])
+   assert.throws(() => validateArtifactIdentity(run,artifact,identity,{...build,...patch}), /BUILD_SOURCE_NOT_VERIFIED/);
+
+ const workflow = readFileSync(new URL('../../.github/workflows/ci.yml',import.meta.url),'utf8');
+ assert.equal(requiresTrackedControlSources(build,workflow,true),true);
+ assert.throws(() => requiresTrackedControlSources(build,'name: CI',true), /BUILD_SOURCE_PROTOCOL_MISMATCH/);
+ assert.throws(() => requiresTrackedControlSources(build,workflow.replace(build.protocol,'unrecognized'),true), /BUILD_SOURCE_PROTOCOL_MISMATCH/);
+ assert.equal((workflow.match(/scripts\/build-v2-fc-package\.sh/g) ?? []).length,1);
+ for (const step of ['Record the already verified main package','Retain the checked main control plane package'])
+   assert.match(workflow, new RegExp(`${step}\\s+if: github.event_name == 'push' && github.ref == 'refs/heads/main'`));
+ assert.match(workflow, /Verify deployable V2 Function Compute package[\s\S]+verify-v2-packaged-entry\.sh[\s\S]+Retain the checked main control plane package/);
+ assert.match(workflow, /name: shuduo-v2-control-\$\{\{ github.sha \}\}-attempt-\$\{\{ github.run_attempt \}\}/);
+ assert.doesNotMatch(workflow, /id-token:|secrets\.|environment: v2-staging/);
+});
 test('readonly artifact source checks cover budget accounting, durable ownership, event scope and delivery',()=>{
  const prior=['fc-ingress','server','cloud-server','public-status','auth','private-application','request-lane','static-response','cloud-state-coordinator','public-development-access','public-publication-access','cloud-publication','private-release-timer','public-service-access','private-data-services','data-services','private-task-consumption'];
  assert.deepEqual(controlArtifactSources,[...prior,'budget','durable-agent','model','model-diagnostics','agent-event-driver','agent-development-workflow'].map(name=>`src/v2/${name}.mjs`));
