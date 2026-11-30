@@ -1,0 +1,290 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { LocalArtifactStore } from "../src/v2/artifact-store.mjs";
+import { AuthManager } from "../src/v2/auth.mjs";
+import { startCloudV2Listener } from "../src/v2/cloud-server.mjs";
+import { contextIds, referenceSql, validationContractId } from "../src/v2/context.mjs";
+import { createDeliveryPackage, sha256 } from "../src/v2/delivery.mjs";
+import { ReplicatedMetadataStore } from "../src/v2/metadata-replica.mjs";
+import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
+import { OssDataStateBackend } from "../src/v2/oss-data-state-backend.mjs";
+import { PROJECT } from "../src/v2/request-scope.mjs";
+
+const fixtureFile = fileURLToPath(import.meta.url);
+const ownerEmail = "metadata-owner@example.invalid";
+const otherEmail = "metadata-peer@example.invalid";
+const fixtureAccountPassword = "FixturePassword!2026";
+const applications = "/data-services/applications";
+
+// The real OSS snapshot protocol uses this disposable object transport
+// across processes. It never resolves or connects to the fictional host.
+function fileObjects(directory) {
+  return new OssDataStateBackend({
+    bucket: "fixture-objects", endpoint: "example.invalid", key: "state.json", maxBytes: 1024 * 1024,
+    credentials: { accessKeyId: "fixture-id", accessKeySecret: "fixture-key" },
+  }, async (url, options) => {
+    const key = new URL(url);
+    assert.equal(key.hostname, "fixture-objects.example.invalid");
+    assert.match(key.pathname, /^\/state\.json(?:\.revisions\/[1-9][0-9]*\.json)?$/);
+    const file = join(directory, key.pathname.slice(1).replace("/", "-"));
+    if (options.method === "GET") {
+      try { return new Response(await readFile(file), { status: 200 }); }
+      catch (error) { if (error.code === "ENOENT") return new Response(null, { status: 404 }); throw error; }
+    }
+    assert.equal(options.method, "PUT");
+    assert.equal(options.headers["x-oss-forbid-overwrite"], "true");
+    try { await writeFile(file, options.body, { flag: "wx", mode: 0o600 }); }
+    catch (error) { if (error.code === "EEXIST") return new Response(null, { status: 409 }); throw error; }
+    return new Response(null, { status: 200 });
+  });
+}
+
+async function seedPrivatePublication(env, batch) {
+  const store = await ReplicatedMetadataStore.open({
+    backend: await MySqlMetadataBackend.open(env), project: PROJECT, autoFlush: false,
+  });
+  try {
+    assert.equal(store.remoteVersion, 0, "Metadata recovery requires a fresh disposable schema");
+    const auth = new AuthManager({ store, project: PROJECT, env: {} });
+    const owner = auth.bootstrapAdmin({ email: ownerEmail, password: fixtureAccountPassword, displayName: "虚构发布工程师" });
+    const other = auth.bootstrapAdmin({ email: otherEmail, password: fixtureAccountPassword, displayName: "虚构另一工程师" });
+    for (const user of [owner, other]) store.update("auth_user", user.id, PROJECT, {
+      memberships: [{ projectId: PROJECT, role: "ENGINEER" }],
+    });
+    // Only the archived rows were computed by Spark. These records register a
+    // fictional, completed private release for the isolated control-plane test.
+    const agent = store.create("agent", PROJECT, { submittedBy: owner.id });
+    const revision = store.create("revision", PROJECT, { sql: referenceSql, hash: sha256(referenceSql), contextId: "holdings-t1" });
+    const validation = { passed: true, contractId: validationContractId, regressions: contextIds.map(contextId => ({ contextId, passed: true })) };
+    const sourceRun = store.create("run", PROJECT, {
+      revisionId: revision.id, revisionHash: revision.hash, status: "SUCCEEDED", engine: batch.engine,
+      engineVersion: batch.engineVersion, mainSqlExecuted: true, isolation: "FUNCTION_PROCESS", rows: batch.rows, validation,
+    });
+    const bundle = store.create("delivery_package", PROJECT, createDeliveryPackage({ run: sourceRun, revision }));
+    const approval = store.create("release_approval", PROJECT, { status: "APPROVED", packageId: bundle.id, packageDigest: bundle.digest });
+    const release = store.create("release", PROJECT, {
+      mode: "DURABLE_PRIVATE_RELEASE_V1", scope: "PRIVATE_CLOUD_TEST", status: "COMPLETED_CLOUD_TEST", health: "HEALTHY",
+      sourceAgentTaskId: agent.id, sourceCodeHash: revision.hash, packageId: bundle.id, packageDigest: bundle.digest,
+      approvalId: approval.id, publicDeployed: false,
+    });
+    const run = store.create("release_run", PROJECT, {
+      releaseId: release.id, mode: release.mode, scope: release.scope, status: "SUCCEEDED", published: true, publicDeployed: false,
+      schedulerTriggered: true, clockMode: "FC_TIMER", engine: batch.engine, engineVersion: batch.engineVersion,
+      mainSqlExecuted: true, packageId: bundle.id, packageDigest: bundle.digest, rows: batch.rows, validation,
+      testSqlValidation: { passed: true, sqlHash: sha256(bundle.files["tests.sql"]) },
+    });
+    return { taskId: agent.id, releaseId: release.id, batchId: run.id, packageDigest: bundle.digest };
+  } finally {
+    await store.closeReplicated();
+  }
+}
+
+async function startFixture(directory, objects, env) {
+  await mkdir(directory);
+  const child = fork(fixtureFile, [directory, objects], { env, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(child, "exit");
+  const stop = async (abrupt = false) => {
+    child.kill(abrupt ? "SIGKILL" : "SIGTERM");
+    const [code, signal] = await exited;
+    if (abrupt) assert.equal(signal, "SIGKILL");
+    else assert.equal(code, 0, "Disposable control-plane process did not shut down cleanly");
+  };
+  try {
+    const [ready] = await once(child, "message", { signal: AbortSignal.timeout(15000) });
+    assert.equal(ready.pid, child.pid);
+    assert.ok(Number.isInteger(ready.port) && ready.port > 0);
+    return { ...ready, stop };
+  } catch (error) {
+    child.kill();
+    await exited;
+    throw error;
+  }
+}
+
+export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
+  assert.equal(batch.engine, "Apache Spark");
+  assert.equal(batch.engineVersion, "3.5.9");
+  assert.deepEqual(batch.rows, expectedRows);
+  assert.equal(batch.testSqlValidation.passed, true);
+  const mysqlPassword = process.env.SHUDUO_TEST_METADATA_PASSWORD;
+  assert.ok(mysqlPassword, "Missing disposable CI MySQL metadata credential");
+  const env = { V2_MYSQL_HOST: "127.0.0.1", V2_MYSQL_PORT: process.env.SHUDUO_TEST_MYSQL_PORT,
+    V2_MYSQL_DATABASE: "shuduo_metadata_test", V2_MYSQL_USER: "shuduo_fixture_metadata",
+    V2_MYSQL_PASSWORD: mysqlPassword, V2_MYSQL_CONNECT_ATTEMPTS: "1" };
+  const root = await mkdtemp(join(tmpdir(), "shuduo-mysql-metadata-"));
+  const objects = join(root, "objects");
+  let instance, inspector, bootCount = 0;
+  const instanceIds = new Set();
+  try {
+    await mkdir(objects);
+    const source = await seedPrivatePublication(env, batch);
+    inspector = await MySqlMetadataBackend.open(env);
+    const [[{ version }]] = await inspector.pool.query("SELECT VERSION() AS version");
+    assert.match(version, /^8\./);
+    const boot = async () => {
+      if (instance) {
+        await instance.stop(true);
+        instance = undefined;
+      }
+      instance = await startFixture(join(root, "instance-" + ++bootCount), objects, env);
+      assert.ok(!instanceIds.has(instance.pid));
+      instanceIds.add(instance.pid);
+    };
+    await boot();
+    const call = async (path, status, { body, headers, key = randomUUID() } = {}) => {
+      const response = await fetch("http://127.0.0.1:" + instance.port + "/api/v2" + path, {
+        method: body === undefined ? "GET" : "POST", signal: AbortSignal.timeout(8000),
+        headers: { "X-Shuduo-Client": "cli", Connection: "close", "Content-Type": "application/json",
+          ...(body !== undefined && { "Idempotency-Key": key }), ...headers },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+      const value = await response.json();
+      assert.equal(response.status, status, String(value.code ?? path));
+      return { value, cookies: response.headers.getSetCookie() };
+    };
+    const login = async email => {
+      const { value, cookies } = await call("/auth/login", 200, { body: { email, password: fixtureAccountPassword } });
+      assert.equal(value.role, "ENGINEER");
+      return { Cookie: cookies.map(cookie => cookie.split(";")[0]).join("; "), "X-CSRF-Token": value.csrfToken };
+    };
+    const owner = await login(ownerEmail), other = await login(otherEmail);
+    const read = async (path, status = 200, headers = owner) => (await call(path, status, { headers })).value;
+    const write = async (path, body, status = 200, key) => (await call(path, status, { headers: owner, body, key })).value;
+    const publish = async (type, slug, fields) => {
+      const route = "/data-services/" + type + "s";
+      const draft = await write(route, { name: slug, slug, ...fields }, 201);
+      const path = route + "/" + draft.id;
+      const tested = await write(path + "/test", { pageSize: 1 });
+      assert.equal(tested.test.status, "PASSED");
+      const { service, version } = await write(path + "/publish", { configHash: draft.currentVersion.configHash });
+      return { id: service.id, versionId: version.id, path: "/open/" + type + "s/" + slug };
+    };
+    const holdings = await publish("dapi", "metadata-holdings", {
+      sourceReleaseRunId: source.batchId, fields: ["client_id", "holding_market_value", "security_count"],
+    });
+    const cash = await publish("dapi", "metadata-cash", {
+      sourceReleaseRunId: source.batchId, fields: ["client_id", "available_cash", "total_assets"],
+    });
+    const combined = await publish("xapi", "metadata-combined", { steps: [
+      { alias: "holdings", dapiId: holdings.id, dapiVersionId: holdings.versionId },
+      { alias: "cash", dapiId: cash.id, dapiVersionId: cash.versionId },
+    ] });
+    const versionGrants = { [holdings.id]: holdings.versionId, [combined.id]: combined.versionId };
+    const [allowed, denied] = expectedRows;
+    const requestId = randomUUID(), input = { name: "虚构同批应用", serviceIds: [holdings.id, combined.id],
+      expectedVersionGrants: versionGrants, customerAccess: { clientId: allowed.client_id, maskedFields: ["client_id", "security_count"] } };
+    const issued = await write(applications, input, 201, requestId);
+    assert.deepEqual(issued.application.versionGrants, versionGrants);
+    const consumer = { Authorization: "Bearer " + issued.token };
+    const endpoints = [
+      { ...holdings, expected: { client_id: "******", holding_market_value: allowed.holding_market_value, security_count: "******" } },
+      { ...combined, expected: { client_id: "******", holdings: { holding_market_value: allowed.holding_market_value, security_count: "******" },
+        cash: { available_cash: allowed.available_cash, total_assets: allowed.total_assets } } },
+    ];
+    const query = async item => {
+      const result = await read(item.path + "?page=1&page_size=1", 200, consumer);
+      assert.equal(result.service.versionId, item.versionId);
+      assert.equal(result.pagination.total, 1);
+      assert.deepEqual(result.data, [item.expected]);
+      return result.callId;
+    };
+    const callIds = [];
+    for (const item of endpoints) callIds.push(await query(item));
+    const history = async status => {
+      const original = [];
+      for (const callId of callIds) {
+        const params = new URLSearchParams({ agent_task_id: source.taskId, package_digest: source.packageDigest,
+          release_id: source.releaseId, call_id_digest: sha256(callId) });
+        const receipt = await read("/data-services/task-evidence?" + params);
+        assert.equal(receipt.status, "PENDING");
+        assert.equal(receipt.services.length, 1);
+        const call = receipt.services[0].call;
+        assert.equal(call.callId, callId);
+        assert.equal(call.verified, true);
+        assert.equal(call.coverage, "SINGLE_CUSTOMER");
+        assert.equal(call.applicationStatus, status);
+        assert.equal(call.data, undefined);
+        original.push(call);
+      }
+      return original;
+    };
+    const receiptPath = applications + "/requests/" + requestId, initial = await read(receiptPath);
+    assert.equal(initial.application.id, issued.application.id);
+    assert.equal(initial.token, null);
+    const checkDatabaseGrant = ({ payload }, status) => {
+      const grants = payload.documents.filter(item => item.kind === "service_app");
+      assert.equal(grants.length, 1);
+      assert.equal(grants[0].id, issued.application.id);
+      const record = JSON.parse(grants[0].data);
+      assert.equal(record.status, status);
+      assert.deepEqual(record.versionGrants, versionGrants);
+      assert.equal(payload.idempotency.filter(item => item.result_id === grants[0].id).length, 1);
+    };
+    const originalCalls = await history("ACTIVE"), activeState = await inspector.load(PROJECT);
+    checkDatabaseGrant(activeState, "ACTIVE");
+    const activeRevision = activeState.revision;
+    const objectRevision = (await fileObjects(objects).load(PROJECT)).revision;
+    assert.ok(activeRevision > 0 && objectRevision > 0);
+    await boot();
+    assert.deepEqual(await read(receiptPath), initial);
+    assert.deepEqual(await history("ACTIVE"), originalCalls);
+    await read(receiptPath, 404, other);
+    await read(receiptPath, 401, consumer);
+    const replay = await write(applications, input, 200, requestId);
+    assert.equal(replay.application.id, issued.application.id);
+    assert.equal(replay.token, null);
+    assert.deepEqual((await read(applications)).map(application => application.id), [issued.application.id]);
+    assert.equal((await inspector.load(PROJECT)).revision, activeRevision);
+    for (const item of endpoints) {
+      await query(item);
+      const refusal = await read(item.path + "?client_id=" + denied.client_id, 403, consumer);
+      assert.equal(refusal.code, "CUSTOMER_SCOPE_FORBIDDEN");
+    }
+    assert.equal((await read(cash.path, 403, consumer)).code, "SERVICE_FORBIDDEN");
+    assert.equal((await write(applications + "/" + issued.application.id + "/revoke", {})).status, "REVOKED");
+    const revoked = await read(receiptPath), revokedCalls = await history("REVOKED");
+    const saved = await inspector.load(PROJECT);
+    checkDatabaseGrant(saved, "REVOKED");
+    assert.ok(saved.revision > activeRevision);
+    await boot();
+    assert.deepEqual(await read(receiptPath), revoked);
+    assert.deepEqual(await history("REVOKED"), revokedCalls);
+    for (const item of endpoints) assert.equal((await read(item.path, 401, consumer)).code, "TOKEN_INVALID");
+    await assert.rejects(inspector.compareAndSwap(PROJECT, activeRevision, saved.payload), { code: "CLOUD_METADATA_CONFLICT" });
+    assert.equal((await inspector.load(PROJECT)).revision, saved.revision);
+    assert.equal((await fileObjects(objects).load(PROJECT)).revision, objectRevision);
+    return { mysqlMetadataRecovery: true, mysqlVersion: version, cloudRuntimeProcesses: instanceIds.size,
+      abruptRestarts: 2, activeGrantRecovered: true, staleRevisionRejected: true, originalCallsRetained: callIds.length,
+      ownerIsolationVerified: true, revokedGrantRecovered: true, duplicateApplications: 0,
+      realSparkRowsReused: true, dataTransport: "FILE_BACKED_OSS_PROTOCOL_FIXTURE" };
+  } finally {
+    try { await instance?.stop(); }
+    finally {
+      await inspector?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+}
+
+if (process.argv[1] === fixtureFile) {
+  const [instanceRoot, objects] = process.argv.slice(2);
+  assert.ok(instanceRoot && objects && process.send, "Use the disposable MySQL metadata acceptance harness");
+  const listener = startCloudV2Listener({ ...process.env, V2_FC_PUBLIC_HTTP_ENABLED: "true", V2_FC_PUBLIC_READ_ONLY: "false",
+    V2_PROVISIONING_ONLY: "true", V2_PRIVATE_SMOKE_ENABLED: "true", V2_PRIVATE_DATA_SERVICES_ENABLED: "true",
+    V2_ALLOW_INSECURE_PUBLIC_COOKIES: "true" }, {
+    host: "127.0.0.1", port: 0, root: instanceRoot, createRunner: () => undefined,
+    createArtifactStore: () => new LocalArtifactStore(join(instanceRoot, "artifacts")),
+    createDataBackend: () => fileObjects(objects),
+  });
+  const stop = () => void listener.close().then(() => process.exit(0), () => process.exit(1));
+  process.once("SIGTERM", stop);
+  process.once("disconnect", stop);
+  await listener.ready;
+  process.send({ port: listener.server.address().port, pid: process.pid });
+}
