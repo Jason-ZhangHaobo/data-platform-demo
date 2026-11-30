@@ -3455,9 +3455,20 @@ export function createV2Server(options = {}) {
         }
       }
       const securityQuery = path.match(
-        /^\/api\/v2\/security\/query\/([^/]+)$/,
+        /^\/api\/v2\/security\/query\/([^/]+)(\/export)?$/,
       );
       if (securityQuery && method === "POST") {
+        if (securityQuery[2]) {
+          if (!local || options.ingress || !isLoopbackRequest(req) || req.headers.authorization !== undefined)
+            throw Object.assign(fail(403, "安全查询导出仅在本机回环开放"), {code:"SECURITY_EXPORT_LOCAL_ONLY"});
+          const body = await readBody(req);
+          if (!body || typeof body !== "object" || Array.isArray(body) ||
+              Object.keys(body).length !== 1 || !Object.hasOwn(body, "previewAuditId"))
+            throw Object.assign(fail(422, "导出仅接受原预览审计编号"), {code:"SECURITY_EXPORT_PREVIEW_REQUIRED"});
+          const actorId = text(req.headers["x-actor-id"], 3, 80);
+          res.setHeader("Cache-Control", "no-store");
+          return json(res,200,security.exportCsv(actorId,decodeURIComponent(securityQuery[1]),body.previewAuditId));
+        }
         await readBody(req);
         const actorId = text(req.headers["x-actor-id"], 3, 80);
         return json(

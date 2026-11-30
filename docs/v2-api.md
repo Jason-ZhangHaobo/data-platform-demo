@@ -425,6 +425,7 @@ FC 公网入口启用时，`GET /contexts` 通过入口、来源和项目检查�
 | GET /security/policies/:id | 无 | 当前及历史策略版本 |
 | POST /security/policies/:id/versions | 角色/范围/字段动作/说明 | 创建新策略版本并退役旧版本 |
 | POST /security/query/:assetId | 空对象；X-Actor-Id | 实际行级过滤、列脱敏或403拒绝，并写安全审计 |
+| POST /security/query/:assetId/export | `{previewAuditId}`；X-Actor-Id；本机回环 | 重核原预览并返回受控 CSV、字节摘要和独立导出审计 |
 | GET/POST /security/requests | 列表或资产/范围/理由；X-Actor-Id | 创建PENDING临时访问申请，不立即授权 |
 | POST /security/requests/:id/review | 决定/时长/意见；DATA_OWNER身份头 | 审批并按需创建1—168小时授权 |
 | GET /security/audits | 无 | 允许/拒绝/申请/审批审计，不含业务行 |

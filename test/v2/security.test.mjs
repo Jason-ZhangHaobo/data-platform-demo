@@ -13,6 +13,7 @@ import { StreamStateStore } from "../../src/v2/realtime.mjs";
 import { BusinessQueryStore, DataServiceManager } from "../../src/v2/data-services.mjs";
 import { AssetCatalogManager } from "../../src/v2/assets.mjs";
 import { SecurityManager } from "../../src/v2/security.mjs";
+import { encodeSpreadsheetSafeCsv } from "../../src/v2/report-csv.mjs";
 import { generateSecurityPlan } from "../../src/v2/model.mjs";
 import { PROJECT } from "../../src/v2/server.mjs";
 
@@ -75,6 +76,9 @@ function setup() {
     stateStore,
     businessStore,
     assets,
+    ingestion,
+    source,
+    fixtureRoot,
     security,
     close() {
       businessStore.close();
@@ -103,6 +107,41 @@ const advisorPolicy = {
   },
   description: "财富顾问只看名下虚构客户，客户和持仓标识脱敏",
 };
+
+test("secure CSV compares the visible result and ignores unrelated customer changes", () => {
+  const app=setup();
+  const actorId="user-wealth-advisor", assetId="landing:secure_positions";
+  try {
+    app.security.createPolicy(advisorPolicy);
+    const preview=app.security.query(actorId,assetId);
+    const signature=app.security.exportCsv(actorId,assetId,preview.auditId).sha256;
+    const land=(filename,data)=>{
+      writeFileSync(join(app.fixtureRoot,filename),data);
+      app.ingestion.createSourceRevision(app.source.id,{fileName:filename});
+      app.ingestion.testConnection(app.source.id);
+      app.ingestion.collectMetadata(app.source.id);
+      const task=app.ingestion.createTask({name:"安全来源变化",sourceId:app.source.id,targetTable:"secure_positions",
+        mode:"FULL",mapping:identityPositionMapping,keyFields:["position_id"]});
+      app.ingestion.runTask(task.id);
+    };
+    const updatedOutsideScope=csv.replace("9000.00","12345.67");
+    land("outside_scope.csv",updatedOutsideScope);
+    assert.equal(app.security.exportCsv(actorId,assetId,preview.auditId).sha256,signature);
+    land("inside_scope.csv",updatedOutsideScope.replace("1000.00","1200.00"));
+    assert.throws(()=>app.security.exportCsv(actorId,assetId,preview.auditId),{code:"SECURITY_EXPORT_PREVIEW_CHANGED"});
+    const fresh=app.security.query(actorId,assetId);
+    const current=app.security.exportCsv(actorId,assetId,fresh.auditId);
+    assert.match(current.csv,/1200\.00/);
+    assert.doesNotMatch(current.csv,/12345\.67/);
+  } finally {
+    app.close();
+  }
+});
+
+test("secure CSV keeps literal text and preserves plain numeric and escaped fields", () => {
+  assert.equal(encodeSpreadsheetSafeCsv([["=label"," -text","-123.45","a\rb","株,券"]]),
+    `'=label,' -text,-123.45,"a\rb","株,券"\n`);
+});
 
 test("versioned policy enforces advisor row scope and column masking on actual rows", () => {
   const app = setup();

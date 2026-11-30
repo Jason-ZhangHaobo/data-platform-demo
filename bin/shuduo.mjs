@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {readNativeSyncPublication,submitNativeSyncPublication} from '../src/v2/native-sync-publication-client.mjs';
+import {exportSecureQueryCsv} from '../src/v2/security-export-client.mjs';
 import {prepareAgentCalendar,agentDeliveryWorkflowPath,agentCalendarRequestWorkflowPath} from '../src/v2/agent-calendar-client.mjs';
 import {readPackageInputCheck} from '../src/v2/package-input-check-client.mjs';
 import {readNativeSyncReview} from '../src/v2/native-sync-review-client.mjs';
@@ -308,6 +309,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo security create-policy --name 名称 --code advisor_positions --asset-id landing:raw_positions --roles WEALTH_ADVISOR --row-scope ADVISOR_CLIENTS --actions position_id:MASK_FULL,client_id:MASK_PARTIAL,security_code:ALLOW,market_value:ALLOW --description "顾问最小权限"
   shuduo security version --id POLICY_ID --roles WEALTH_ADVISOR --row-scope ADVISOR_CLIENTS --actions client_id:HASH,security_code:ALLOW --description "策略V2"
   shuduo security query --asset-id landing:raw_positions --actor-id user-wealth-advisor
+  shuduo security export --asset-id ASSET --actor-id PERSONA --preview-audit-id ID --out-file PATH
   shuduo security request --asset-id landing:raw_positions --scope READ_MASKED --reason "安全验收" --actor-id user-auditor
   shuduo security review --id REQUEST_ID --decision APPROVE --duration-hours 24 --note "仅限合成数据" --actor-id user-data-owner
   shuduo security plan --message "为财富顾问生成持仓最小权限策略"
@@ -1751,6 +1753,16 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       );
     else if (resource === "security" && action === "requests")
       result = await client.request("/security/requests");
+    else if (resource === "security" && action === "export") {
+      const outFile = required(parsed.options,"out_file");
+      if (lstatSync(outFile,{throwIfNoEntry:false})) throw Error("目标文件已存在，原文件未覆盖");
+      const {csv,...receipt} = await exportSecureQueryCsv(client,{
+        actorId:required(parsed.options,"actor_id"),assetId:required(parsed.options,"asset_id"),
+        previewAuditId:required(parsed.options,"preview_audit_id"),
+      });
+      saveNewAttachment(outFile,csv);
+      result = { ...receipt, saved:true };
+    }
     else if (resource === "security" && action === "request")
       result = await client.request("/security/requests", {
         method: "POST",
