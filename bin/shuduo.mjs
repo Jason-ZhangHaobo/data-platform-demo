@@ -19,6 +19,7 @@ import { readDeliveryAdvance, readDeliveryPreparationSource } from "../src/v2/de
 import { submitFundPreparation, readFundPreparation, executeFundPreparation, readFundExecutionPreflight } from "../src/v2/fund-preparation-client.mjs";
 import { recheckFundRehearsal } from "../src/v2/fund-rehearsal-recheck.mjs";
 import { assetResourcePath } from "../src/v2/asset-resource-path.mjs";
+import { assetAgentRequestPath } from "../src/v2/asset-agent-request.mjs";
 import { readFrozenAssetQuality } from "../src/v2/frozen-asset-quality-client.mjs";
 import { submitAssetAnnotation, readAssetAnnotationRequest } from "../src/v2/asset-annotation-client.mjs";
 import { fileURLToPath } from "node:url";
@@ -289,7 +290,8 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo assets annotate --id ASSET_ID --business-name 名称 --description 说明 --domain 财富管理 --owner 负责人 [--tags 持仓,T+1]
   shuduo assets annotation-submit --id ASSET_ID --file 完整标注请求.json
   shuduo assets annotation-request --id ASSET_ID --request-id UUID
-  shuduo assets agent --message "找出持仓市值资产并解释来源"
+  shuduo assets agent --message "找出持仓市值资产并解释来源" [--request-id UUID]
+  shuduo assets agent-request --request-id UUID
   shuduo assets agents
   shuduo contracts list
   shuduo contracts show --id CONTRACT_ID
@@ -1601,11 +1603,17 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
           },
         },
       );
-    else if (resource === "assets" && action === "agent")
+    else if (resource === "assets" && action === "agent") {
+      const requestId = parsed.options.request_id;
+      if (requestId !== undefined) assetAgentRequestPath(requestId);
       result = await client.request("/assets/agent/tasks", {
         method: "POST",
         body: { message: required(parsed.options, "message") },
+        ...(requestId && { idempotencyKey: requestId }),
       });
+    }
+    else if (resource === "assets" && action === "agent-request")
+      result = await client.request(assetAgentRequestPath(required(parsed.options, "request_id")));
     else if (resource === "assets" && action === "agents")
       result = await client.request("/assets/agent/tasks");
     else if(resource==='contracts'&&action==='service-gates')result=await client.request(`/data-services/${encodeURIComponent(required(parsed.options,'service_id'))}/contract-gates${parsed.options.version_id?'?version_id='+encodeURIComponent(parsed.options.version_id):''}`);

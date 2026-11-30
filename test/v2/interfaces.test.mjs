@@ -787,6 +787,7 @@ test("MCP advertises the full V2 data-service surface with explicit credential c
     "standard_check",
     "asset_agent_list",
     "asset_agent_create",
+    "asset_agent_request",
     "contract_list",
     "contract_detail",
     "contract_create",

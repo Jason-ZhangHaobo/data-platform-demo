@@ -222,6 +222,7 @@ import { verifyLifecycleReport } from "./lifecycle-evaluation.mjs";
 import {liveLifecycleOverview} from "./live-lifecycle-overview.mjs";
 import {invitedCloudEvaluationOverview} from "./invited-cloud-evaluation-overview.mjs";
 import {rollbackWriteRecords} from "./rollback-write-records.mjs";
+import {isAssetAgentRequestId} from "./asset-agent-request.mjs";
 import {liveExecutionSnapshot} from "./live-lifecycle-execution.mjs";
 import {createDeliveryEvidenceAccess} from "./delivery-evidence-access.mjs";
 import {
@@ -248,6 +249,8 @@ const validationFamily = contextId => {
   return family;
 };
 const validationContextsFor = contextId => validationFamily(contextId).contextIds.map(getContext);
+const publicAssetQuestion = ({ submittedBy, ...task }) => task;
+const assetQuestionError = (status, message, code) => Object.assign(fail(status, message), { code });
 const text = (value, min = 1, max = 20000) => {
   if (
     typeof value !== "string" ||
@@ -3014,19 +3017,39 @@ export function createV2Server(options = {}) {
         );
       }
       if (path === "/api/v2/assets/agent/tasks" && method === "GET")
-        return json(res, 200, store.list("asset_agent_task", PROJECT));
+        return json(res, 200, store.list("asset_agent_task", PROJECT).map(publicAssetQuestion));
+      const assetQuestionRequest = path.match(/^\/api\/v2\/assets\/agent\/requests\/([^/]+)$/);
+      if (assetQuestionRequest && method === "GET") {
+        const requestId = assetQuestionRequest[1], actorId = workspaceReadActor(req);
+        if (!actorId) throw assetQuestionError(401, "请使用原问答账号登录", "AUTHENTICATION_REQUIRED");
+        if (!isAssetAgentRequestId(requestId) || url.search) throw assetQuestionError(422, "资产问答恢复编号不合法", "ASSET_AGENT_REQUEST_INVALID");
+        const id = store.deduplicatedId(`${PROJECT}:asset-agent-task:${requestId}`);
+        if (!id) throw assetQuestionError(404, "未找到原资产问答请求", "ASSET_AGENT_REQUEST_MISSING");
+        const task = store.get("asset_agent_task", id, PROJECT);
+        if (!task?.submittedBy) throw assetQuestionError(409, "原资产问答所属账号或回执尚未确认", "ASSET_AGENT_REQUEST_UNCONFIRMED");
+        if (task.submittedBy !== actorId) throw assetQuestionError(403, "请使用原问答账号核对回执", "ASSET_AGENT_REQUEST_OWNER_REQUIRED");
+        return json(res, 200, { ...publicAssetQuestion(task), requestId }, { "Cache-Control": "no-store" });
+      }
       if (path === "/api/v2/assets/agent/tasks" && method === "POST") {
+        const actorId = workspaceReadActor(req);
+        if (!actorId) throw assetQuestionError(401, "请使用原问答账号登录", "AUTHENTICATION_REQUIRED");
         const body = await readBody(req),
           message = text(body.message, 4, 2000);
         if (!options.assetPlanner && !modelSettings(env).configured)
           throw new ModelUnavailable();
         const key = text(req.headers["idempotency-key"], 1, 100),
-          dedup = store.deduplicate(
-            `${PROJECT}:asset-agent-task:${key}`,
+          ledgerKey = `${PROJECT}:asset-agent-task:${key}`,
+          priorId = store.deduplicatedId(ledgerKey),
+          prior = priorId && store.get("asset_agent_task", priorId, PROJECT);
+        if (prior?.submittedBy && prior.submittedBy !== actorId)
+          throw assetQuestionError(403, "请使用原问答账号核对回执", "ASSET_AGENT_REQUEST_OWNER_REQUIRED");
+        const dedup = store.deduplicate(
+            ledgerKey,
             hash(JSON.stringify({ message })),
             () =>
               store.create("asset_agent_task", PROJECT, {
                 message,
+                submittedBy: actorId,
                 status: "QUEUED",
                 mode: "LIVE_MODEL",
                 completionScope: "ASSET_DISCOVERY",
@@ -3051,7 +3074,7 @@ export function createV2Server(options = {}) {
               finishedAt: new Date().toISOString(),
             });
           });
-        return json(res, 202, task);
+        return json(res, 202, { ...publicAssetQuestion(task), ...(isAssetAgentRequestId(key) && task.submittedBy === actorId && { requestId: key }) });
       }
       const assetAgentTask = path.match(
         /^\/api\/v2\/assets\/agent\/tasks\/([a-f0-9-]+)(?:\/(cancel))?$/,
@@ -3059,7 +3082,7 @@ export function createV2Server(options = {}) {
       if (assetAgentTask) {
         const task = get("asset_agent_task", assetAgentTask[1]),
           action = assetAgentTask[2];
-        if (method === "GET" && !action) return json(res, 200, task);
+        if (method === "GET" && !action) return json(res, 200, publicAssetQuestion(task));
         if (method === "POST" && action === "cancel") {
           await readBody(req);
           if (!terminal.has(task.status)) {
@@ -3069,7 +3092,7 @@ export function createV2Server(options = {}) {
             });
             controls.get(task.id)?.abort();
           }
-          return json(res, 200, get("asset_agent_task", task.id));
+          return json(res, 200, publicAssetQuestion(get("asset_agent_task", task.id)));
         }
       }
       const annotationRequest = path.match(/^\/api\/v2\/assets\/([^/]+)\/annotation-requests(?:\/([a-f0-9-]+))?$/i);
