@@ -30,7 +30,7 @@ const canonical = (value) =>
       : value,
   );
 const stableHash = (value) => hash(canonical(value));
-const windowCitation = asset => asset?.streamWindow && ({
+export const windowCitation = asset => asset?.streamWindow && ({
   assetId: asset.id, runId: asset.streamWindow.runId, savepointDigest: asset.streamWindow.savepointDigest,
   evidenceHash: asset.evidenceHash, rowCount: asset.rowCount,
 });
@@ -492,6 +492,16 @@ export class AssetCatalogManager {
       return { asset, rows: structuredClone(run.rows) };
     }
     return { asset, rows: this.#rows(asset) };
+  }
+
+  readWindowCitation(id) {
+    const runId = /^stream-window:([a-f0-9-]+)$/.exec(id)?.[1];
+    if (!runId) return;
+    const snapshot = this.#liveWindowSnapshot(this.store.get("stream_run",runId,this.project));
+    if (!snapshot) return;
+    const {evidence,hash} = snapshot;
+    return windowCitation({id,streamWindow:{runId,savepointDigest:evidence.savepointDigest},
+      evidenceHash:hash,rowCount:evidence.committedWindowCount});
   }
 
   #inventory() {

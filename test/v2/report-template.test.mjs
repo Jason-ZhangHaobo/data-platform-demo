@@ -21,6 +21,13 @@ test('raw holdings produce only dimensions present in the selected dataset', () 
   assert(partial.notes.some(n=>/持仓市值不能替代总资产/.test(n)));
 });
 
+test('committed market windows propose volume and event counts without holdings metrics', () => {
+  const fields=['window_start_utc','event_count','total_volume'];
+  assert.deepEqual(securitiesReportTemplate(fields).widgets.map(widget=>widget.id),['window_volume','window_events']);
+  assert.deepEqual(securitiesReportTemplate([...fields,'security_code']).widgets.map(widget=>widget.id),
+    ['window_volume','window_events','window_security_volume']);
+});
+
 test('empty, partial and combined schemas never reference absent fields or exceed eight widgets', () => {
   const fields=['client_id','holding_market_value','market_value','available_cash','total_assets','security_count','security_code','asset_class','industry'];
   for(let mask=0;mask<2**fields.length;mask++){
