@@ -17,9 +17,10 @@ import {serviceAgentMonth} from '../../../src/v2/private-service-agent-policy.mj
 // Actual HTTP/CSRF/auth/SQLite/budget/manager with synthetic model and release
 // receipts. Public ingress is read-only; tests use the trusted loopback hop.
 export async function durableServiceFixture(t,{profilePatch={},modelLeaseMs=90000,manual=false,eventMode=false,initialClock=Date.now()}={}){
- const root=mkdtempSync(join(tmpdir(),'shuduo-durable-service-')),store=new MetadataStore(join(root,'platform.sqlite')),businessStore=new BusinessQueryStore(join(root,'business.sqlite'));
  let clock=initialClock,calls=0,compute=0,flushes=0,failFlush=false,failAtFlush=0;
- const now=()=>clock,password='SyntheticService!2026',auth=new AuthManager({store,project:PROJECT,env:{},now});
+ const root=mkdtempSync(join(tmpdir(),'shuduo-durable-service-')),now=()=>clock,
+  store=new MetadataStore(join(root,'platform.sqlite'),{now}),businessStore=new BusinessQueryStore(join(root,'business.sqlite'));
+ const password='SyntheticService!2026',auth=new AuthManager({store,project:PROJECT,env:{},now});
  const owner=auth.bootstrapAdmin({email:'service-owner@example.invalid',password,displayName:'合成服务工程师'}),other=auth.bootstrapAdmin({email:'service-other@example.invalid',password,displayName:'合成另一工程师'});
  for(const value of [owner,other])store.update('auth_user',value.id,PROJECT,{memberships:[{projectId:PROJECT,role:'ENGINEER'}]});
  const agent=store.create('agent',PROJECT,{submittedBy:owner.id,contextId:'stock-cash-t1',status:'FAILED'}),contextId='stock-cash-t1',family=validationFamilyForContext(contextId),sql=referenceSqlForContext(contextId);
