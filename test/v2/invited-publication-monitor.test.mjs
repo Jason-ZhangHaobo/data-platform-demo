@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {invitedBatchAssertions,invitedPublicationMonitor} from '../../web/src/invited-publication-monitor.ts';
+import {invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from '../../web/src/invited-publication-monitor.ts';
 import {validationFamilyForContextId} from '../../web/src/validation-family.ts';
 
 test('registered, scheduled and independently monitored invited test releases remain distinct',()=>{
@@ -18,6 +18,13 @@ test('registered, scheduled and independently monitored invited test releases re
     assert.equal(invitedPublicationMonitor({...history,...patch}).complete,false);
   const waiting=invitedPublicationMonitor({...history,runs:runs.map(r=>({...r,status:'SCHEDULED',schedulerTriggered:false})),events:[],monitoringVerified:false});
   assert.equal(waiting.pair.triggered,0);assert.equal(waiting.complete,false);
+  for(const status of ['WAITING_SCHEDULER','RUNNING_CLOUD_TEST','ACTIVE_CLOUD_TEST'])
+    assert.equal(shouldObserveInvitedPublication({...history,release:{...release,status}},false),true);
+  for(const status of ['COMPLETED_CLOUD_TEST','FAILED_CLOUD_TEST','CANCELLED'])
+    assert.equal(shouldObserveInvitedPublication({...history,release:{...release,status}},true),false);
+  assert.equal(shouldObserveInvitedPublication({...history,release:{...release,status:'RUNNING_CLOUD_TEST'},runs:runs.slice(0,1)},false),false);
+  assert.equal(shouldObserveInvitedPublication(undefined,true),true);
+  assert.equal(shouldObserveInvitedPublication(undefined,false),false);
 });
 
 test('only a triggered Spark batch supplies its own complete registered assertion count',()=>{

@@ -1,6 +1,12 @@
 import {reviewedBatchPair,type Publication} from './agent-delivery-evidence-read.ts';
 import {validationFamilyForContextId} from './validation-family.ts';
 
+export function shouldObserveInvitedPublication(history:Publication|undefined,approvalQueued:boolean) {
+  if(!history?.release)return approvalQueued;
+  return ['WAITING_SCHEDULER','RUNNING_CLOUD_TEST','ACTIVE_CLOUD_TEST'].includes(history.release.status) &&
+    Boolean(reviewedBatchPair(history.release,history.runs));
+}
+
 export function invitedPublicationMonitor(history:Publication){
   const {release,runs,events,alerts}=history;
   const pair=reviewedBatchPair(release,runs);
