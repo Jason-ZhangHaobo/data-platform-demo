@@ -9,6 +9,29 @@ import { readNativeSyncPublication } from "../src/v2/native-sync-publication-cli
 
 const fixtureFile = fileURLToPath(import.meta.url);
 
+export async function openMysqlColdControlPlane(root, port = 0) {
+  const child = fork(fixtureFile, [root, String(port)], { env: {}, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(child, "exit");
+  const stop = async () => { child.kill(); await exited; };
+  try {
+    const [ready] = await once(child, "message", { signal: AbortSignal.timeout(15000) });
+    assert.ok(Number.isInteger(ready.port) && ready.port > 0);
+    if (port) assert.equal(ready.port, port);
+    assert.equal(ready.pid, child.pid);
+    assert.notEqual(ready.pid, process.pid);
+    return { ...ready, stop, async activity() {
+      const [[value]] = await Promise.all([
+        once(child, "message", { signal: AbortSignal.timeout(10000) }),
+        new Promise((ok, reject) => child.send("activity", error => error ? reject(error) : ok())),
+      ]);
+      return value;
+    } };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
 async function readLifecycle(client, publishRequest, expected, probeId) {
   const read = path => client.request(path);
   const [publication, batches, monitoring, calls, applications, overview] = await Promise.all([
@@ -80,14 +103,9 @@ export async function verifyMysqlLifecycleRestart({ root, client, stop, publishR
   assert.deepEqual(probe.versionGrants, Object.fromEntries(probeServices.map(item => [item.serviceId, item.versionId])));
   await stop();
   // A new process gets the same fixture stores and no upstream credentials.
-  const child = fork(fixtureFile, [root], { env: {}, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
-  const exited = once(child, "exit");
+  const cold = await openMysqlColdControlPlane(root);
   try {
-    const [{ port, pid }] = await once(child, "message", { signal: AbortSignal.timeout(15000) });
-    assert.ok(Number.isInteger(port) && port > 0);
-    assert.equal(pid, child.pid);
-    assert.notEqual(pid, process.pid);
-    const base = "http://127.0.0.1:" + port + "/api/v2";
+    const base = "http://127.0.0.1:" + cold.port + "/api/v2";
     const recovered = new V2Client({ baseUrl: base });
     const request = (path, options) => {
       assert.equal(options?.method ?? "GET", "GET");
@@ -116,10 +134,7 @@ export async function verifyMysqlLifecycleRestart({ root, client, stop, publishR
     const saved = (await request("/data-services/calls")).filter(call => call.applicationId === probe.id);
     assert.deepEqual(saved.map(call => call.id).sort(), endPoints.map(item => item.callId).sort());
     assert.ok(saved.every(call => call.outcome === "SUCCEEDED"));
-    const [activity] = await Promise.all([
-      once(child, "message", { signal: AbortSignal.timeout(10000) }).then(([value]) => value),
-      new Promise((ok, reject) => child.send("activity", error => error ? reject(error) : ok())),
-    ]);
+    const activity = await cold.activity();
     assert.deepEqual(activity, { sparkStarts: 0, modelStarts: 0, writes: 0 });
     const revoked = await recovered.request("/data-services/applications/" + probe.id + "/revoke", { method: "POST",
       body: {}, idempotencyKey: randomUUID() });
@@ -132,8 +147,7 @@ export async function verifyMysqlLifecycleRestart({ root, client, stop, publishR
       postRestartAuthorizedQueries: saved.length, postRestartProbeRevoked: true,
       newSparkStarts: 0, newModelStarts: 0, newBusinessWrites: 0 };
   } finally {
-    child.kill();
-    await exited;
+    await cold.stop();
   }
 }
 
@@ -149,5 +163,5 @@ if (process.argv[1] === fixtureFile) {
   app.server.on("request", request => { if (request.method !== "GET") activity.writes++; });
   process.on("message", message => { if (message === "activity") process.send(activity); });
   process.once("disconnect", () => process.exit());
-  app.server.listen(0, "127.0.0.1", () => process.send({ port: app.server.address().port, pid: process.pid }));
+  app.server.listen(Number(process.argv[3] ?? 0), "127.0.0.1", () => process.send({ port: app.server.address().port, pid: process.pid }));
 }
