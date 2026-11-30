@@ -100,6 +100,7 @@ test("HTTP overview preserves waiting stages and binds navigation to one origina
   const current = await response.json();
   assert.equal(current.selectedId, latest.evaluationRunId);
   assert.equal(current.cases[0].status, "NOT_RUN");
+  assert.equal(current.invitedCloud,undefined);
   const selected = await (await fetch(url + "?run_id=" + older.evaluationRunId)).json();
   assert.equal(selected.selectedId, older.evaluationRunId);
   assert.deepEqual(selected.cases.slice(0,5).map(row => row.status), [
@@ -147,6 +148,31 @@ test("HTTP overview preserves waiting stages and binds navigation to one origina
   assert.equal(conflicted.cases[0].status, "SUBMISSION_UNKNOWN");
   assert.equal(conflicted.cases[0].taskUrl, undefined);
   assert.equal(conflicted.cases.find(item => item.caseId === dependent.caseId).sourceStatus, "SUBMISSION_UNKNOWN");
+});
+
+test("an unavailable offline invited-cloud receipt does not change local counts or escape the loopback workspace",async t=>{
+  const root=rootFor(t), store=new MetadataStore(":memory:"), manifest=join(root,"test-manifest.json");
+  writeFileSync(manifest,JSON.stringify({checkpoint:join(root,"missing-receipt.json")}),{mode:0o600});
+  const env={V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"DISABLED",V2_INVITED_CLOUD_EVALUATION_MANIFEST:manifest};
+  const app=createV2Server({root,store,env});
+  await new Promise(resolve=>app.server.listen(0,"127.0.0.1",resolve));
+  t.after(async()=>{
+    app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));store.close();
+  });
+  const url=`http://127.0.0.1:${app.server.address().port}/api/v2/evaluations/live-lifecycle/overview`;
+  const local=await fetch(url);
+  assert.equal(local.headers.get("cache-control"),"no-store");
+  const overview=await local.json();
+  assert.equal(overview.verifiedCaseCount,0);
+  assert.equal(overview.caseCount,20);
+  assert.deepEqual(overview.invitedCloud,{status:"UNCONFIRMED"});
+  assert.equal(JSON.stringify(overview).includes(manifest),false);
+  const attempted=await fetch(url,{headers:{Cookie:"shuduo_session=expired-test-session"}});
+  assert.equal((await attempted.json()).invitedCloud,undefined);
+  const outside=await new Promise((resolve,reject)=>{
+    get(url,{headers:{host:"public.example"}},response=>{response.resume();resolve(response.statusCode);}).on("error",reject);
+  });
+  assert.equal(outside,403);
 });
 
 test("reported success with synthetic or incomplete evidence never becomes a recorded pass", t => {

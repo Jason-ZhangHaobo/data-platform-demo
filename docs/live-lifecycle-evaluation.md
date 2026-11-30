@@ -24,6 +24,24 @@ v3 沿用完整开发、文件、独立审阅、发布、监控和 `CONSUMPTION`
 
 目标默认`http://127.0.0.1:3100`，可用`V2_LIVE_EVALUATION_ORIGIN`选择其他固定回环端口；拒绝非回环地址。执行前读取状态，要求真实模型、Spark、本机审阅发布可用，SQL最多3次修正、Token上限不超过32000。当前未提供云端执行、真实浏览器或多网络验收，不能用本机执行器冒充这些能力。
 
+### 在本机运维核对正式受邀回执
+
+本机工作台可通过启动环境变量 `V2_INVITED_CLOUD_EVALUATION_MANIFEST` 启用离线正式回执视图。该变量指向当前系统用户所有、单链接、权限为 `0600` 的 JSON 文件，使用原证据文件的绝对路径。示例结构如下。
+
+```json
+{
+  "checkpoint": "/private/acceptance/original-first-checkpoint.json",
+  "completionPath": "/private/acceptance/original-first-completion.json",
+  "nextPath": "/private/acceptance/original-next-checkpoint.json"
+}
+```
+
+首例检查点必填，首例和第二例完成回执按实际留存情况填写。多个续接案例使用 `recordsPath` 引用同一评测的原有续接清单，沿用 CLI `agent v3-run` 的回执核验器。打开运维监控的「新任务端到端验收」，使用「读取评测记录」重新核对。
+
+页面按固定 20 例展示正式链路通过数、已证实自主数、完成率和原续接阶段，并保留独立的本机计数。回执不一致或不可读时，正式范围显示待核验。回环工作台的 `GET /api/v2/evaluations/live-lifecycle/overview` 返回脱敏状态，不包含正式地址、原任务编号、账号、文件路径或原始摘要。原文件保持原样。生产、私有预览与回环外入口没有正式回执视图。
+
+以留存的正式回执进行本机桌面、390 像素浏览器及 HTTP 验收。首例通过、第二例原批次监控待核对，本机计数独立。隔离回执破坏和恢复覆盖隐藏失效计数、重新核对以及回环外拒绝。
+
 ## 实际流程
 
 1. 写入原案例、请求摘要和幂等编号后创建Agent任务；直接使用模型产出与独立结果核验，不导入冻结SQL。
