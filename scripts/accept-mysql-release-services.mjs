@@ -15,12 +15,15 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
   assert.notEqual(allowed.client_id, forbidden.client_id);
   assert.notEqual(allowed.holding_market_value, forbidden.holding_market_value);
   const evidencePath = "/data-services/task-evidence?" + selector;
+  const requestId = randomUUID();
+  const expectedVersionGrants = {[holdings.id]: holdings.versionId, [combined.id]: combined.versionId};
   const {application, token} = await api("/data-services/applications", 201, {
     name: "虚构单客户授权验收",
     serviceIds: [holdings.id, combined.id],
+    expectedVersionGrants,
     customerAccess: {clientId: allowed.client_id, maskedFields: ["client_id", "security_count", "total_assets"]},
     ttlSeconds: 300,
-  }, randomUUID());
+  }, requestId);
   const invoke = async (path, status) => {
     const response = await fetch(base + "/open/" + path, {
       headers: {Authorization: "Bearer " + token}, signal: AbortSignal.timeout(5000),
@@ -39,7 +42,7 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
     }},
   ];
   try {
-    assert.deepEqual(application.versionGrants, {[holdings.id]: holdings.versionId, [combined.id]: combined.versionId});
+    assert.deepEqual(application.versionGrants, expectedVersionGrants);
     const lifetime = Date.parse(application.expiresAt) - Date.parse(application.createdAt);
     assert.ok(lifetime > 0 && lifetime <= 300000);
     for (const {path, versionId, expected} of services) {
@@ -62,6 +65,11 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
     assert.equal(revoked.status, "REVOKED");
   }
   for (const {path} of services) assert.equal((await invoke(path, 401)).code, "TOKEN_INVALID");
+  const receipt = await api("/data-services/applications/requests/" + requestId, 200);
+  assert.equal(receipt.application.id, application.id);
+  assert.equal(receipt.application.status, "REVOKED");
+  assert.deepEqual(receipt.application.versionGrants, expectedVersionGrants);
+  assert.equal(receipt.token, null);
   for (const {callId, versionId} of receiptIds) {
     const digest = createHash("sha256").update(callId).digest("hex");
     const evidence = await api(evidencePath + "&call_id_digest=" + digest, 200);
@@ -81,7 +89,7 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
     assert.equal(entry.call.parameters, undefined);
     assert.equal(JSON.stringify(evidence).includes(allowed.client_id), false);
   }
-  return {customerScopedServicesVerified: receiptIds.length, scopedApplicationRevoked: true};
+  return {customerScopedServicesVerified: receiptIds.length, scopedApplicationRevoked: true, reviewedMultiServiceReceipt: true};
 }
 
 // The caller owns the disposable local project. Use its public product routes
