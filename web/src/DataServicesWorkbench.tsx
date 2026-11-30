@@ -4,6 +4,7 @@ const ServiceContractGatesPanel=lazy(async()=>({default:(await import('./Service
 import { EvidenceDownload, requestTextDownload } from "./EvidenceDownload";
 import { customerGrantBatch, loadPendingRevocation, loadPendingServiceDraft, loadReviewedGrant, matchesReviewedGrant, readReviewedGrant,
   readServiceDraftRequest, savePendingServiceDraft, type PendingServiceDraft, type ServiceDraftReceipt,
+  loadServiceSwitchRequest, readServiceSwitchRequest, saveServiceSwitchRequest, type ServiceSwitchRequest, type ServiceSwitchReadReceipt,
   readServiceApplicationStatus, reviewedGrantVersions, revokeServiceApplication, savePendingRevocation,
   saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
 import {agentConsumptionTarget} from "./agent-consumption-view";
@@ -288,6 +289,10 @@ export function DataServicesWorkbench({
   const draftStorageKey = grantStorageKey + ":draft";
   const [pendingDraft,setPendingDraft]=useState(()=>loadPendingServiceDraft(draftStorageKey));
   const [draftAbsent,setDraftAbsent]=useState(false);
+  const switchStorageKey=grantStorageKey+":switch";
+  const [pendingSwitch,setPendingSwitch]=useState(()=>loadServiceSwitchRequest(switchStorageKey));
+  const [missingSwitchCurrent,setMissingSwitchCurrent]=useState<string|null>();
+  const switchAbsent=missingSwitchCurrent!==undefined;
   const [grantNotFound,setGrantNotFound]=useState(false);
   function rememberGrant(value?:ReviewedGrantRequest) {
     saveReviewedGrant(grantStorageKey,value);setPendingGrant(value);setGrantNotFound(false);
@@ -297,6 +302,9 @@ export function DataServicesWorkbench({
   }
   function rememberDraft(value?:PendingServiceDraft) {
     savePendingServiceDraft(draftStorageKey,value);setPendingDraft(value);setDraftAbsent(false);
+  }
+  function rememberSwitch(value?:ServiceSwitchRequest) {
+    saveServiceSwitchRequest(switchStorageKey,value);setPendingSwitch(value);setMissingSwitchCurrent(undefined);
   }
   const [plannedDapiIndex,setPlannedDapiIndex]=useState(0);
   const [dapiName, setDapiName] = useState(scopePlan?.dapis[0]?.name??"客户持仓查询"),
@@ -911,14 +919,42 @@ export function DataServicesWorkbench({
     try{const rows=await api<VersionSwitchReceipt[]>(`/data-services/${resource.serviceType.toLowerCase()}s/${resource.id}/history`);if(activeVersionRef.current===version)setSwitchHistory(bindingDeclared?sourceBoundSwitches(rows,resource):rows);}
     catch(cause){setError((cause as Error).message);}finally{setBusy("");}
   };
-  const activateVersion = async () => {
-    if(!versionReview?.accepted||!canWrite||consumptionScope)return;const review=versionReview;
-    setBusy("activate");setError("");
+  async function acceptSwitch(result:ServiceSwitchReadReceipt) {
+    if(result.state==="NOT_FOUND"){setMissingSwitchCurrent(result.publishedVersionId);return;}
+    rememberSwitch();setVersionReview(undefined);
+    await reload().catch(()=>{});
+    setNotice("原切换已记录 · "+result.receipt.id.slice(0,8)+"。"+
+      (result.publishedVersionId===result.request.versionId?"目标版本仍在线上。":
+        "当前线上版本 "+(result.publishedVersionId?.slice(0,8)??"无")+"。"));
+  }
+  async function recoverSwitch() {
+    if(!pendingSwitch||busy)return;
+    setBusy("switch-receipt");setError("");setNotice("");setMissingSwitchCurrent(undefined);
     try{
-      const body={versionId:review.versionId,expectedPublishedVersionId:review.expectedPublishedVersionId,configHash:review.configHash};
-      const result=await api<{receipt:VersionSwitchReceipt;targetStillActive:boolean}>(`/data-services/${review.type.toLowerCase()}s/${review.serviceId}/activate`,body,{idempotencyKey:keyFor("activate:"+review.serviceId,body)});
-      await reload();setVersionReview(undefined);
-      setNotice(result.targetStillActive?`版本切换已记录回执 ${result.receipt.id.slice(0,8)}；没有重新运行模型或Spark` : "原切换请求已处理，但线上版本后来已改变；请查看版本历史，不会重复回滚");
+      await acceptSwitch(await readServiceSwitchRequest({request:path=>api(path)},pendingSwitch));
+    }catch(cause){setError((cause as Error).message);}finally{setBusy("");}
+  }
+  async function prepareFreshReview() {
+    if(!switchAbsent||busy)return;
+    setBusy("switch-review");setError("");
+    try {
+      await reload();
+      setVersionReview(undefined);rememberSwitch();
+      setNotice("请根据当前线上版本重新选择并审阅目标版本。");
+    }catch(cause){setError((cause as Error).message);}finally{setBusy("");}
+  }
+  const activateVersion = async () => {
+    if(!versionReview?.accepted||!canWrite||consumptionScope||busy||pendingSwitch)return;
+    const {type,serviceId,versionId,expectedPublishedVersionId,configHash}=versionReview;
+    const request:ServiceSwitchRequest={type:type==="DAPI"?"dapi":"xapi",serviceId,requestId:crypto.randomUUID(),
+      versionId,expectedPublishedVersionId,configHash};
+    setBusy("activate");setError("");setNotice("");rememberSwitch(request);
+    try {
+      await api(`/data-services/${request.type}s/${serviceId}/activate`,{versionId,expectedPublishedVersionId,configHash},
+        {idempotencyKey:request.requestId});
+      const result=await readServiceSwitchRequest({request:path=>api(path)},request);
+      if(result.state!=="APPLIED")throw Error("已收到切换响应，原回执仍待核对");
+      await acceptSwitch(result);
     }catch(cause){setError((cause as Error).message);}finally{setBusy("");}
   };
 
@@ -980,6 +1016,18 @@ export function DataServicesWorkbench({
               <button className="button" disabled={!canWrite||!!busy} onClick={()=>void submitDraft(pendingDraft,true)}>提交原请求</button>
               <button className="button" disabled={!!busy} onClick={()=>rememberDraft()}>放弃待提交草稿</button>
             </>}
+          </div>
+        </div>
+      </section>}
+      {pendingSwitch&&<section className="service-feedback service-source-feedback" role="status" aria-label="原版本切换">
+        <div>
+          <strong>{switchAbsent?"尚无已保存的切换回执":"版本切换待核对"}</strong>
+          <p>线上 {pendingSwitch.expectedPublishedVersionId.slice(0,8)} → 目标 {pendingSwitch.versionId.slice(0,8)}</p>
+          {switchAbsent&&<p>当前线上版本 {missingSwitchCurrent?.slice(0,8)??"无"}</p>}
+          <p className="service-source-ids"><code>{pendingSwitch.requestId}</code></p>
+          <div className="service-actions">
+            <button className="button" disabled={!!busy} onClick={recoverSwitch}>核对原切换</button>
+            {switchAbsent&&<button className="button" disabled={!canWrite||!!busy} onClick={prepareFreshReview}>返回重新审阅</button>}
           </div>
         </div>
       </section>}
@@ -1433,7 +1481,7 @@ LIMIT :limit OFFSET :offset`}</pre>
                   <code>目标摘要 {versionReview.configHash.slice(0,16)}</code>
                   <small>切换影响本服务查询端点；固定引用它的XAPI仍使用原子版本。线上版本变化后旧审阅将被拒绝。</small>
                   <label><input type="checkbox" checked={versionReview.accepted} onChange={e=>setVersionReview({...versionReview,accepted:e.target.checked})}/>我已核对线上版本、目标摘要及查询影响</label>
-                  <button className="button primary" disabled={!canWrite||!versionReview.accepted||!!busy} onClick={activateVersion}>确认切换版本</button>
+                  <button className="button primary" disabled={!canWrite||!versionReview.accepted||!!busy||!!pendingSwitch} onClick={activateVersion}>确认切换版本</button>
                   <button className="button" disabled={!!busy} onClick={()=>setVersionReview(undefined)}>取消审阅</button>
                 </div>}
                 <button className="button" disabled={!!busy} onClick={loadSwitchHistory}>查看切换回执</button>

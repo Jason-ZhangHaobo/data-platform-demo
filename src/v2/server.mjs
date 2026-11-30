@@ -77,7 +77,8 @@ import {privateServiceAgentProfile,assertServiceAgentMutation,assertServiceAgent
 import { privateServiceSourceSelection } from "./private-service-routes.mjs";
 import { isServiceGrantRequestId, serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
 import { matchServiceDraftRequest, serviceDraftReceipt } from "./service-draft-request.mjs";
-import { publishServiceReviewed, activateServiceReviewed } from "./service-version-governance.mjs";
+import { publishServiceReviewed, activateServiceReviewed, readReviewedServiceSwitch } from "./service-version-governance.mjs";
+import { matchServiceSwitchRequest, parseServiceSwitchRequest } from "./service-switch-request.mjs";
 import { privateReleaseConfig, validatePrivateReleaseTimer } from "./private-release-timer.mjs";
 import { createAgentDispatcher } from "./agent-dispatcher.mjs";
 import {createServiceAgentEvents} from './service-agent-events.mjs';
@@ -2504,6 +2505,9 @@ export function createV2Server(options = {}) {
         const draftRequest = method === "GET" && !url.search && matchServiceDraftRequest(path);
         if (!privateServices && publicReadOnly && savedServiceEvidenceEnabled && draftRequest)
           return json(res,200,privateServiceRoutes.readDraftRequest(req,draftRequest));
+        const switchRequest = method === "GET" && matchServiceSwitchRequest(path);
+        if (!privateServices && publicReadOnly && savedServiceEvidenceEnabled && switchRequest)
+          return json(res,200,privateServiceRoutes.readSwitchRequest(req,switchRequest,url.searchParams));
         if(!privateServices&&publicReadOnly&&method==='GET'&&path.startsWith('/api/v2'+agentConsumptionPath+'/')) {
           const requestId=path.slice(('/api/v2'+agentConsumptionPath+'/').length);
           if(url.searchParams.size||path!=='/api/v2'+agentConsumptionReceiptPath(requestId))throw fail(422,'委托回执只接受原请求编号');
@@ -5727,6 +5731,17 @@ export function createV2Server(options = {}) {
           dedup.replayed ? 200 : 201,
           detail,
         );
+      }
+      const switchRequest = method === "GET" && matchServiceSwitchRequest(path);
+      if(local&&switchRequest) {
+        const actor=workspaceReadActor(req);
+        if(!actor)throw Object.assign(fail(401,"请使用原审阅账号"),{code:"AUTHENTICATION_REQUIRED"});
+        const request=parseServiceSwitchRequest(switchRequest,url.searchParams), detail=dataServices.detail(request.serviceId);
+        assertFundServiceAccess(detail);
+        for(const version of detail.versions)
+          if(version.id===request.versionId||version.id===request.expectedPublishedVersionId)
+            assertFundServiceInputAccess(detail.serviceType,version);
+        return json(res,200,readReviewedServiceSwitch({manager:dataServices,store,project:PROJECT,actorId:actor,request}));
       }
       const dataServiceRecord = path.match(
         /^\/api\/v2\/data-services\/(dapis|xapis)\/([a-f0-9-]+)(?:\/(versions|test|publish|activate|openapi|calls|history))?$/,

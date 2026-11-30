@@ -47,6 +47,7 @@ import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {isServiceGrantRequestId,serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
+import {readServiceSwitchRequest} from "../src/v2/service-switch-request.mjs";
 import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 import {agentConsumptionPath,agentConsumptionReceiptPath,readAgentConsumption} from '../src/v2/agent-consumption-request.mjs';
 import {createContextDerivedTask,readChatScopeChanges,submitChatScopeChange} from "../src/v2/agent-derivation-client.mjs";
@@ -242,7 +243,8 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo services recovery --type dapi|xapi --id ID
   shuduo services show|history --type dapi|xapi --id ID
   shuduo services new-version --type dapi|xapi --id ID [--source-run-id ID] [--fields client_id,total_assets] [--rate-limit 60] [--timeout 1500]
-  shuduo services activate --type dapi|xapi --id ID --version-id VERSION --expected-version LIVE_VERSION --config-hash SHA256 --request-id KEY --confirm
+  shuduo services activate --type dapi|xapi --id ID --version-id VERSION --expected-version LIVE_VERSION --config-hash SHA256 --request-id UUID --confirm
+  shuduo services switch-request --type dapi|xapi --id ID --version-id VERSION --expected-version LIVE_VERSION --config-hash SHA256 --request-id UUID
   shuduo services calls [--id ID]
   shuduo services invoke --type dapi|xapi --slug path [--client-id CLIENT-001 | --portfolio-id ID --trade-date YYYY-MM-DD --asset-class 类别] [--page N --page-size N]
   shuduo apps list
@@ -1288,6 +1290,10 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         ...(parsed.options.rate_limit?{rateLimitPerMinute:Number(parsed.options.rate_limit)}:{}),
         ...(parsed.options.timeout?{timeoutMs:Number(parsed.options.timeout)}:{})};
       result=await client.request(`/data-services/${typePath(type)}/${encodeURIComponent(required(parsed.options,"id"))}/versions`,{method:"POST",body});
+    } else if(resource === "services" && action==="switch-request"){
+      result=await readServiceSwitchRequest(client,{type:required(parsed.options,"type"),serviceId:required(parsed.options,"id"),
+        requestId:required(parsed.options,"request_id"),versionId:required(parsed.options,"version_id"),
+        expectedPublishedVersionId:required(parsed.options,"expected_version"),configHash:required(parsed.options,"config_hash")});
     } else if(resource === "services" && action==="activate"){
       if(parsed.options.confirm!==true)throw new Error("切换/回滚会影响查询端点，需审阅线上版本与目标摘要并提供--confirm");
       result=await client.request(`/data-services/${typePath(required(parsed.options,"type"))}/${encodeURIComponent(required(parsed.options,"id"))}/activate`,{method:"POST",idempotencyKey:required(parsed.options,"request_id"),body:{

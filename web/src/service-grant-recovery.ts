@@ -1,5 +1,7 @@
 import { isServiceGrantRequestId, serviceGrantRequestPath } from "../../src/v2/service-grant-request.mjs";
 import type { ServiceDraftType } from "../../src/v2/service-draft-request.mjs";
+import { validServiceSwitchRequest, type ServiceSwitchRequest } from "../../src/v2/service-switch-request.mjs";
+export { readServiceSwitchRequest, type ServiceSwitchRequest, type ServiceSwitchReadReceipt } from "../../src/v2/service-switch-request.mjs";
 export { readServiceDraftRequest, serviceDraftRequestPath, type ServiceDraftReceipt } from "../../src/v2/service-draft-request.mjs";
 export { readServiceApplicationStatus, revokeServiceApplication } from "../../src/v2/service-revocation-client.mjs";
 
@@ -79,6 +81,20 @@ export function savePendingServiceDraft(storageKey:string,value?:PendingServiceD
     if(value)sessionStorage.setItem(storageKey,JSON.stringify(value));
     else sessionStorage.removeItem(storageKey);
   } catch { /* The current page still retains its pending request. */ }
+}
+
+export function loadServiceSwitchRequest(storageKey:string) {
+  try {
+    const request=JSON.parse(sessionStorage.getItem(storageKey)??"null");
+    if (validServiceSwitchRequest(request)) return request;
+  } catch { /* The current page can still read back the original request. */ }
+}
+
+export function saveServiceSwitchRequest(storageKey:string,request?:ServiceSwitchRequest) {
+  try {
+    if(request)sessionStorage.setItem(storageKey,JSON.stringify(request));
+    else sessionStorage.removeItem(storageKey);
+  } catch { /* The same-page fallback uses the pending state. */ }
 }
 
 export async function readReviewedGrant(api:<T>(path:string)=>Promise<T>, request:ReviewedGrantRequest) {

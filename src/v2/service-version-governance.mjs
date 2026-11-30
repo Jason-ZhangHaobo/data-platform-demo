@@ -1,5 +1,7 @@
-import { serviceHash } from './data-services.mjs';
+import { serviceHash, serviceVersionConfigValid } from './data-services.mjs';
+import { serviceSwitchReadReceipt } from './service-switch-request.mjs';
 const fail=(status,message,code)=>Object.assign(new Error(message),{status,code});
+const switchKey = (project,scope,actorId,serviceId,key) => [project,"service-switch",scope,actorId,serviceId,key].join(":");
 const only=(body,keys)=>{
   if(!body || typeof body!=='object' || Array.isArray(body) || Object.keys(body).some(k=>!keys.includes(k)))
     throw fail(422,'服务版本请求包含未支持字段','INVALID_SERVICE_VERSION_INPUT');
@@ -18,7 +20,7 @@ export function activateServiceReviewed({manager,store,project,serviceId,actorId
   only(body,['versionId','expectedPublishedVersionId','configHash']);
   if(typeof key!=='string'||key.length<1||key.length>100)
     throw fail(422,'缺少版本切换幂等键','IDEMPOTENCY_KEY_REQUIRED');
-  const namespace=`${project}:service-switch:${manager.scope}:${actorId}:${serviceId}:${key}`;
+  const namespace=switchKey(project,manager.scope,actorId,serviceId,key);
   let preparedGate;
   if(!store.deduplicatedId(namespace)){
     const current=manager.detail(serviceId),target=current.versions.find(v=>v.id===body.versionId);
@@ -37,4 +39,22 @@ export function activateServiceReviewed({manager,store,project,serviceId,actorId
   const receipt=store.get('service_version_switch',record.id,project),service=manager.detail(serviceId);
   return{receipt,service,replayed:Boolean(record.replayed),
     targetStillActive:service.publishedVersionId===receipt.toVersionId};
+}
+
+export function readReviewedServiceSwitch({ manager, store, project, actorId, request }) {
+  const {type,serviceId,requestId,versionId,expectedPublishedVersionId,configHash}=request;
+  const service=manager.detail(serviceId);
+  if(service.serviceType!==type.toUpperCase()) throw fail(404,"未找到当前类型的数据服务","SERVICE_NOT_FOUND");
+  const namespace=switchKey(project,manager.scope,actorId,serviceId,requestId);
+  const id=store.deduplicatedId(namespace);
+  if(!id) return serviceSwitchReadReceipt(request,service);
+  if(id!==store.deduplicatedId(namespace,serviceHash({versionId,expectedPublishedVersionId,configHash})))
+    throw fail(409,"原请求号已绑定其他版本或审阅摘要","SERVICE_SWITCH_REQUEST_MISMATCH");
+  const receipt=store.get("service_version_switch",id,project), target=service.versions.find(item=>item.id===versionId);
+  if(receipt?.serviceId!==serviceId || receipt.serviceType!==service.serviceType || receipt.performedBy!==actorId ||
+      receipt.scope!==manager.scope || receipt.status!=="APPLIED" || receipt.fromVersionId!==expectedPublishedVersionId ||
+      receipt.toVersionId!==versionId || receipt.targetConfigHash!==configHash ||
+      target?.configHash!==configHash || !serviceVersionConfigValid(target))
+    throw fail(409,"原切换回执与保存的版本不一致","SERVICE_SWITCH_RECEIPT_UNCONFIRMED");
+  return serviceSwitchReadReceipt(request,service,receipt);
 }
