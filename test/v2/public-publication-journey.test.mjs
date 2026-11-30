@@ -3,6 +3,7 @@
 // evidence of a real model, Spark execution, cloud recovery or public E2E.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -261,8 +262,9 @@ test('the owner can recheck DAPI and XAPI receipts for the same saved publicatio
     applicationName: '虚构历史消费验收',
   };
   await f.restartConsumption(plan);
-  const create = async (kind, input) => {
-    const draft = await f.call('/data-services/' + kind, input, { key: input.slug });
+  const dapiRequestId=randomUUID(), xapiRequestId=randomUUID();
+  const create = async (kind, input, key=input.slug) => {
+    const draft = await f.call('/data-services/' + kind, input, { key });
     assert.equal(draft.status, 201);
     const path = '/data-services/' + kind + '/' + draft.body.id;
     assert.equal((await f.call(path + '/test', {})).status, 200);
@@ -270,13 +272,13 @@ test('the owner can recheck DAPI and XAPI receipts for the same saved publicatio
     assert.equal(result.status, 200);
     return result.body.service;
   };
-  const holdings = await create('dapis', { ...plan.dapis[0], sourceReleaseRunId: batchId });
+  const holdings = await create('dapis', { ...plan.dapis[0], sourceReleaseRunId: batchId }, dapiRequestId);
   const cash = await create('dapis', { ...plan.dapis[1], sourceReleaseRunId: batchId });
   const { steps, ...xapi } = plan.xapi;
   const assets = await create('xapis', { ...xapi, steps: steps.map(({ alias }, index) => {
     const dapi = [holdings, cash][index];
     return { alias, dapiId: dapi.id, dapiVersionId: dapi.publishedVersionId };
-  }) });
+  }) }, xapiRequestId);
   const proofPath = '/data-services/task-evidence?' + new URLSearchParams({
     agent_task_id: f.agent.id, package_digest: f.item.digest, release_id: releaseId,
   });
@@ -318,6 +320,17 @@ test('the owner can recheck DAPI and XAPI receipts for the same saved publicatio
   const savedRecords = () => Object.fromEntries(['release', 'release_run', 'monitor_event', 'monitor_alert',
     'data_service', 'data_service_version', 'service_call', 'service_app'].map(kind => [kind, f.store.list(kind, PROJECT)]));
   const before = savedRecords(), counts = f.counts();
+  for(const [type,id,item] of [["dapi",dapiRequestId,holdings],["xapi",xapiRequestId,assets]]) {
+    const path="/data-services/"+type+"s/requests/"+id;
+    const draft=await f.call(path);
+    assert.equal(draft.status,200);
+    assert.equal(draft.cacheControl,"no-store");
+    assert.equal(draft.body.state,"SAVED");
+    assert.equal(draft.body.draft.serviceId,item.id);
+    assert.equal(draft.body.draft.versionId,item.publishedVersionId);
+    assert.equal((await f.call(path,undefined,{identity:"other"})).body.state,"NOT_FOUND");
+    assert.equal((await f.call(path,undefined,{identity:null})).status,401);
+  }
   const history = await f.call(publicationPath);
   assert.deepEqual(history.body, { ...originalPublication, readMode: 'SAVED_HISTORY' });
   const proof = await f.call(proofPath);

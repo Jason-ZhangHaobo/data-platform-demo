@@ -4,6 +4,7 @@ import {servicePlanSourceBinding,servicePlanSourceQuery} from './service-plan-re
 import {getContext,validationFamilyForContext} from './context.mjs';
 import { privateServiceRoute, privateServiceSourceSelection } from "./private-service-routes.mjs";
 import { serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
+import { matchServiceDraftRequest, serviceDraftReceipt } from "./service-draft-request.mjs";
 import { privateServiceRecovery } from "./private-service-recovery.mjs";
 import { publishServiceReviewed, activateServiceReviewed } from "./service-version-governance.mjs";
 import { fundDapiContract } from "./fund-dapi-contract.mjs";
@@ -140,6 +141,16 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
   };
   const bodyKeys=(b,keys)=>{if(!b || Array.isArray(b)||Object.keys(b).some(k=>!keys.includes(k)))throw fail(422,"请求包含未支持字段","INVALID_PRIVATE_SERVICE_INPUT");return b;};
   const service=(a,id)=>requireOwned(a,manager.detail(id));
+  const readDraftRequest = (req, lookup) => {
+    if(req.headers.authorization!==undefined)throw fail(401,"请使用原草稿账号登录","AUTHENTICATION_REQUIRED");
+    const a=actor(req), type=lookup.type.toUpperCase();
+    const id=store.deduplicatedId(`${project}:private-service:${a.user.id}:${type}:${lookup.requestId}`);
+    const item=id&&get("data_service",id);
+    if (!item || item.createdBy!==a.user.id) return serviceDraftReceipt(lookup);
+    const ownedService=service(a,id);
+    pilot?.assertService(ownedService);
+    return serviceDraftReceipt(lookup,ownedService);
+  };
   const callOwned=(a,call)=>{
     const version=get("data_service_version",call.serviceVersionId);
     return version?.serviceId===call.serviceId&&versionOwned(a,version);
@@ -356,6 +367,8 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(method==="GET" && path.endsWith("/task-evidence"))
       return {status:200,body:await readTaskEvidence(req,url.searchParams)};
     if(path.endsWith("/sources"))return {status:200,body:readReleaseSources(req,url.searchParams)};
+    const draftRequest=method==="GET" && matchServiceDraftRequest(path);
+    if(draftRequest)return {status:200,body:readDraftRequest(req,draftRequest)};
     if(method==="GET" && /\/data-services\/(dapis|xapis)$/.test(path))return {status:200,body:manager.list(path.endsWith("dapis")?"DAPI":"XAPI").filter(s=>owned(a,s))};
     if(method==="GET" && path.endsWith("/applications"))return {status:200,body:manager.listApplications().filter(s=>owned(a,s))};
     if(method==="GET" && path.endsWith("/calls") && !path.match(new RegExp(`/${uuid}/calls$`))){const id=url.searchParams.get("service_id");if(id)service(a,id);return {status:200,body:manager.listCalls(id??undefined).filter(c=>owned(a,get("data_service",c.serviceId))&&callOwned(a,c))};}
@@ -418,5 +431,5 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     }
     throw fail(404,"接口不存在");
   }
-  return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob};
+  return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob,readDraftRequest};
 }
