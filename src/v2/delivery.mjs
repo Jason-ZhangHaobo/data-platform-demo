@@ -370,7 +370,8 @@ export function validateDeliveryPackage(bundle, expectedDigest) {
     throw fail("交付清单包含未定义字段");
   const fundAgent = source.attribution?.kind === fundAgentAttributionKind;
   if (source.attribution !== undefined && (!keysExactly(source.attribution, ["kind", ...(source.attribution?.kind==='ENGINEER_AUTHORED'?[]:['originAgentTaskId']), "actorId", "agentIndependentE2E",
-        ...(fundAgent ? ["modelMode", "preparation"] : source.attribution?.developmentReference === undefined ? [] : ["developmentReference"])]) ||
+        ...(fundAgent ? ["modelMode", "preparation", ...(source.attribution.compilation === undefined ? [] : ["compilation"])]
+          : source.attribution?.developmentReference === undefined ? [] : ["developmentReference"])]) ||
       !['ENGINEER_ASSISTED','ENGINEER_AUTHORED',fundAgentAttributionKind].includes(source.attribution.kind) || source.attribution.agentIndependentE2E !== false ||
       source.attribution.kind!=='ENGINEER_AUTHORED'&&!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(source.attribution.originAgentTaskId ?? "") ||
       fundAgent && (!fund || !["LIVE_MODEL", "SYNTHETIC_MODEL"].includes(source.attribution.modelMode)) ||

@@ -517,6 +517,7 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
                 disabled={!canWrite||!verified||working||preparationUnknown} onClick={()=>void queueRehearsal()}>
                 {delivery.rehearsalBackground?'重投原演练委托':'委托一次后台 Spark 演练'}</button>}
             </> : <button className="button primary" disabled={!canWrite || !verified || working || preparationUnknown || workerResult==="PENDING"} onClick={() => void drive(delivery)}>继续交付准备</button>}<button className="button" disabled={!canWrite || busy} onClick={() => void stop()}><Square size={13} />停止</button></>}
+            {workflow.localFundRehearsalResume && canWrite && !publicationTarget && <button className="button" disabled={!current || !canPrepare || working} onClick={() => void prepare()}>继续原包演练</button>}
             {!fund && ["FAILED","CANCELLED"].includes(delivery.status) && <button className="button" disabled={!canWrite || !canPrepare || working || preparationUnknown || workerResult==="PENDING"} onClick={() => { if(preparationUnknown)return;requestKey.current=crypto.randomUUID(); void prepare(); }}>重新准备并演练</button>}
             {workflow.package && <button className="button" onClick={() => download("shuduo-delivery-package.json", workflow.package)}><Download size={14} />下载版本化交付包</button>}
           </div></>}

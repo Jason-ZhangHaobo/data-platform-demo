@@ -25,6 +25,7 @@ export type Workflow = {
  calendarPreparation?:{scope:"LOCAL_NATIVE_SQL";source:CalendarSource;businessDate:string};
  preparationSource?:PreparationSource;
  eventDrivenRehearsal?:true;
+ localFundRehearsalResume?:true;
  invitedRehearsalEvidence?:'VERIFIED'|'FAILED'|'PENDING'|'UNCONFIRMED';
  backgroundRehearsalAvailable?:true;
  fileReview?:FileReview;
@@ -146,6 +147,9 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
   try{checkedAgentCalendarSource(r.taskId as string,cp.source as CalendarSource);}catch{throw bad();}
  }
  const d=value.delivery,b=value.package,v=value.verification;
+ if(value.localFundRehearsalResume!==undefined&&(value.localFundRehearsalResume!==true||!selection.fundPreparation||
+  p.scope!=="LOCAL_TEST_RELEASE"||r.status!=="PASSED"||!record(d)||!record(b)||
+  d.status!=="FAILED"||d.stage!=="PACKAGE_READY"||d.packageId!==b.id||d.packageDigest!==b.digest||d.verificationId!==undefined||v!==undefined))throw bad();
  const pending=value.preparationRequest;
  if(pending!==undefined){if(!record(pending)||!id(pending.requestId)||!['FOUND','NOT_FOUND'].includes(String(pending.status))||p.scope!=='LOCAL_TEST_RELEASE'||(pending.status==='NOT_FOUND'?(d!==undefined||b!==undefined||v!==undefined||pending.deliveryId!==undefined||p.available!==false):!record(d)||pending.deliveryId!==d.id))throw bad();}
  if(selection.preparationRequestId!==undefined&&(!record(pending)||pending.requestId!==selection.preparationRequestId))throw bad();
