@@ -5,6 +5,7 @@ import ts from 'typescript';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {agentResumeDecision,modelRecoveryNeedsAction,pauseModelRecovery,submitAgentResume} from '../../web/src/agent-model-recovery.ts';
+import {agentWaitProgress,observesModelStart} from '../../web/src/agent-task-progress.ts';
 
 let source=ts.transpileModule(readFileSync('web/src/AgentModelRecovery.tsx','utf8'),{
   compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022},
@@ -15,6 +16,32 @@ const input=(stage='MODEL_NOT_SENT')=>({
   task:{id:'original-task',status:'INTERRUPTED',stage,version:7,usedTokens:24000,
     attempts:[{status:'MODEL_OUTCOME_UNKNOWN',usageEstimated:true},{status:'MODEL_NOT_SENT',usageEstimated:true}]},
   canWrite:true,working:false,dirty:false,pendingResult:false,retryConsent:false,
+});
+
+test('waiting feedback uses the stored attempt start and stops reporting elapsed time at the lease boundary',()=>{
+  const now = Date.parse('2026-12-01T10:00:00Z');
+  const startedAt = new Date(now - 61646).toISOString();
+  const task = {...input('MODEL_IN_FLIGHT').task, contextId:'cash-change',
+    recovery:{modelLeaseExpiresAt:new Date(now+2000).toISOString()},
+    attempts:[{status:'MODEL_IN_FLIGHT',startedAt}]};
+  assert.equal(agentWaitProgress(task,undefined,now).seconds,61);
+  assert.match(agentWaitProgress(task,undefined,now+2000).description,/刷新原任务/);
+  assert.equal(agentWaitProgress(task,undefined,now+2000).seconds,undefined);
+  assert.equal(agentWaitProgress({...task,stage:'MODEL_OUTCOME_UNKNOWN'},undefined,now),undefined);
+  assert.equal(agentWaitProgress({...task,attempts:[{status:'FAILED',startedAt}]},undefined,now).seconds,undefined);
+  const running={...task,stage:'WAITING_FOR_RUN',runId:'original-batch'};
+  assert.equal(agentWaitProgress(running,{id:'original-batch',status:'RUNNING',startedAt},now).seconds,61);
+  assert.equal(agentWaitProgress(running,{id:'other-batch',status:'RUNNING',startedAt},now).seconds,undefined);
+  assert.equal(agentWaitProgress(running,{id:'original-batch',status:'SUCCEEDED',startedAt},now).seconds,undefined);
+});
+
+test('a displayed model start must come from a newer receipt for the same task and context',()=>{
+  const original={...input('READY_FOR_MODEL').task,contextId:'cash-change',executionMode:'DURABLE_SQL_AGENT_V1'};
+  const observed={...original,stage:'MODEL_IN_FLIGHT',version:original.version+1};
+  assert.equal(observesModelStart(original,observed),true);
+  for (const patch of [{id:'another-task'},{contextId:'holdings-t1'},{version:original.version},
+    {stage:'SUCCEEDED'},{executionMode:undefined}])
+    assert.equal(observesModelStart(original,{...observed,...patch}),false);
 });
 
 test('actual not-sent notice has no unknown-billing checkbox and never performs work on render',()=>{

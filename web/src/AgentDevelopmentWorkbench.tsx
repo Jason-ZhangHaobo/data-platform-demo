@@ -44,6 +44,8 @@ import type {ValidationDetailsReport} from "./validation-details";
 import type {ServiceSourceBinding} from "./service-source-binding";
 import {validServiceSourceBinding,sourceBindingEnvironmentMatches,agentReturnSourceMatches,serviceSourcesPath,currentAgentTaskLocation} from "./service-source-binding";
 import {agentResumeDecision,modelRecoveryNeedsAction,pauseModelRecovery,submitAgentResume} from "./agent-model-recovery";
+import {AgentExecutionWait} from "./AgentExecutionWait";
+import {observesModelStart} from "./agent-task-progress";
 import {clearAgentArchivePin} from "./agent-archive-location";
 import {agentCallHistoryTarget} from "./agent-call-history";
 import {AgentCallHistory} from "./AgentCallHistory";
@@ -62,8 +64,8 @@ type Context = { id: string; name: string; definition: string; businessDate?:str
 type SyncSelection = import('../../src/v2/sync-sql-selection.mjs').SyncSqlSelection;
 type SyncInput = SyncSelection & {metadataVersionId:string;sourceRevisionId:string;rowCount:number;snapshotId:string;snapshotHash:string};
 type DevelopmentDriver = { attempt: number; modelTrigger: string; spark?: { runId: string; submissionTriggers: string[] } };
-type Task = { requestBound?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; code?: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; explanation?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
-type Run = { syncInput?: SyncInput; id: string; status: string; agentTaskId?:string; contextId?:string; createdAt?: string; validationContractId?: string; validationDetails?:ValidationDetailsReport; syncOutputSchema?:unknown; revisionId?: string; revisionHash?: string; engine?: string; engineVersion?: string; mainSqlExecuted?:boolean;columnLineage?:unknown;testDouble?:boolean;sourceKind?:string;sourceAttribution?:unknown; rows?: Record<string, unknown>[]; columns?: { name: string; type: string }[]; error?: string; log?: string; stage?: string; validation?: { passed: boolean; contractId?:string; issues?: string[]; regressions?: { contextId: string; name: string; passed: boolean }[] } };
+type Task = { requestBound?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; startedAt?: string; code?: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; explanation?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
+type Run = { syncInput?: SyncInput; id: string; status: string; agentTaskId?:string; contextId?:string; createdAt?: string; startedAt?: string; validationContractId?: string; validationDetails?:ValidationDetailsReport; syncOutputSchema?:unknown; revisionId?: string; revisionHash?: string; engine?: string; engineVersion?: string; mainSqlExecuted?:boolean;columnLineage?:unknown;testDouble?:boolean;sourceKind?:string;sourceAttribution?:unknown; rows?: Record<string, unknown>[]; columns?: { name: string; type: string }[]; error?: string; log?: string; stage?: string; validation?: { passed: boolean; contractId?:string; issues?: string[]; regressions?: { contextId: string; name: string; passed: boolean }[] } };
 type Api = <T>(path: string, body?: unknown, options?: { idempotencyKey?: string }) => Promise<T>;
 type FundTakeoverSource = { runId: string; revisionId: string; revisionHash: string };
 type SavedRevision = {syncInput?:SyncInput;id:string;sql:string;hash?:string;contextId:string;source?:string;manualProvenance?:{originAgentTaskId?:string;kind:string;agentIndependentE2E:boolean;fundTakeover?:FundTakeoverSource & { preparation:FundExecutionBinding }}};
@@ -79,7 +81,7 @@ const driverLabels: Record<string, string> = {
   PRIVATE_TICK: "私有调度调用",
 };
 const driverLabel = (trigger: string) => Object.hasOwn(driverLabels,trigger) ? driverLabels[trigger] : "未记录";
-const stageText: Record<string, string> = { READY_FOR_MODEL: "准备生成 / 修正", MODEL_IN_FLIGHT: "正在编写代码", MODEL_OUTCOME_UNKNOWN: "模型结果待确认", MODEL_NOT_SENT:"模型请求未发送，等待修复后重试", READY_FOR_RUN: "代码已保存，待执行", WAITING_FOR_RUN: "Spark 执行与校验中", CANCELLING: "正在停止", SUCCEEDED: "SQL 验证通过", FAILED: "需要处理", CANCELLED: "已停止", QUEUED: "等待执行", RUNNING: "执行中", INTERRUPTED: "执行中断，记录保留", VALIDATION_FAILED: "业务断言未通过", NO_SQL_CHANGE:"模型未修改代码（未重复执行）", FUND_REPAIR_SQL_UNCHANGED:"模型未修改代码（保留原失败运行）" };
+const stageText: Record<string, string> = { READY_FOR_MODEL: "准备生成 / 修正", MODEL_IN_FLIGHT: "等待模型回执", MODEL_OUTCOME_UNKNOWN: "模型结果待确认", MODEL_NOT_SENT:"模型请求未发送，等待修复后重试", READY_FOR_RUN: "代码已保存，待执行", WAITING_FOR_RUN: "Spark 执行与校验中", CANCELLING: "正在停止", SUCCEEDED: "SQL 验证通过", FAILED: "需要处理", CANCELLED: "已停止", QUEUED: "等待执行", RUNNING: "执行中", INTERRUPTED: "执行中断，记录保留", VALIDATION_FAILED: "业务断言未通过", NO_SQL_CHANGE:"模型未修改代码（未重复执行）", FUND_REPAIR_SQL_UNCHANGED:"模型未修改代码（保留原失败运行）" };
 const preExecutionAttemptText: Record<string, { status: string; action: string }> = {
   FUND_SQL_FIELD_UNRESOLVED: { status: "提交前字段检查未通过", action: "字段检查" },
   FUND_SQL_GROUPING_ANALYSIS_FAILED: { status: "Spark 分析未通过", action: "分析" },
@@ -121,6 +123,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   const sourceReturnActive=Boolean(expectedSourceBinding||expectedManualSource||expectedSourceError),readOnly=requestedReadOnly||sourceReturnActive;
   const [returnSourceError,setReturnSourceError]=useState("");
   const [tasks, setTasks] = useState<Task[]>([]), [task, setTask] = useState<Task>(), [contextId, setContextId] = useState(initialContextId ?? "holdings-t1");
+  const [modelObservation,setModelObservation] = useState<Task>();
   const [syncOffer,setSyncOffer]=useState<SyncedPositionsOffer>(),[syncOfferState,setSyncOfferState]=useState("");
   const syncChoiceSequence=useRef(0);
   const [syncRequested,setSyncRequested]=useState(false);
@@ -247,6 +250,31 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   }
   const runPending = Boolean(run && !terminal(run.status));
   const working = automatic || busy, durable = task?.executionMode === "DURABLE_SQL_AGENT_V1";
+  const displayedTask = task && automatic && modelObservation && observesModelStart(task,modelObservation) ? modelObservation : task;
+  useEffect(() => {
+    if (!automatic || !task || task.executionMode !== "DURABLE_SQL_AGENT_V1" ||
+        task.stage !== "READY_FOR_MODEL" || task.background?.status === "ACTIVE") return;
+    const original = task;
+    const token = epoch.current;
+    let stopped = false, reads = 0, timer:ReturnType<typeof setTimeout>;
+    const watching = () => !stopped && token === epoch.current;
+    async function readOriginal() {
+      if (!watching()) return;
+      reads++;
+      try {
+        const current = checkedAgentTask<Task>(await api<unknown>(`/agent/tasks/${original.id}`),original.id);
+        if (watching() && observesModelStart(original,current)) {
+          setModelObservation(current);
+          return;
+        }
+      } catch {
+        // The result of the original advance request still owns task state.
+      }
+      if (watching() && reads < 3) timer = setTimeout(readOriginal,4000);
+    }
+    timer = setTimeout(readOriginal,1200);
+    return () => { stopped = true; clearTimeout(timer); };
+  },[api,automatic,task]);
   const takeoverEligible = Boolean(fundTask && localManualDelivery && canWrite && !derivationActive &&
     task?.status === "FAILED" && run && ["FAILED", "VALIDATION_FAILED"].includes(run.status) &&
     task.runId === run.id && task.revisionId === run.revisionId && baselineRevisionId === run.revisionId && run.revisionHash && baseline.trim());
@@ -1002,7 +1030,8 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
                 parent={derivedParent} child={{taskId:task.id,revisionId:derivationReference.revisionId,revisionHash:derivationReference.revisionHash,
                   runId:derivationReference.runId,contextId:task.contextId,validationContractId:run.validationContractId}}/>
             </Suspense>}
-            <div className="agent-dev-message assistant"><strong>{automatic ? <LoaderCircle size={15} className="spin" /> : <Bot size={15} />}{automatic && task.stage === "READY_FOR_MODEL" ? "正在请求模型生成或修正…" : stageText[task.stage ?? task.status] ?? task.status}</strong><p>{task.explanation || "需求已记录，将使用上方已确认的上下文和口径。"}</p>
+            <div className="agent-dev-message assistant"><strong>{automatic ? <LoaderCircle size={15} className="spin" /> : <Bot size={15} />}{automatic && displayedTask?.stage === "READY_FOR_MODEL" ? "正在请求模型生成或修正…" : stageText[displayedTask?.stage ?? task.status] ?? task.status}</strong><p>{task.explanation || "需求已记录，将使用上方已确认的上下文和口径。"}</p>
+              {durable && displayedTask && <AgentExecutionWait task={displayedTask} run={run}/>}
               {task.error && <p className="agent-dev-error-text">{task.error}</p>}
               {task.attempts.filter(a=>a.diagnostic).map(a=><p key={`diagnostic-${a.attempt}`} className="agent-dev-error-text">第{a.attempt}次安全诊断：{a.diagnostic!.code} · 阶段 {a.diagnostic!.phase}{a.diagnostic!.httpStatus?` · HTTP ${a.diagnostic!.httpStatus}`:""} · {a.diagnostic!.elapsedMs}ms。{a.diagnostic!.requestMayHaveBeenSent?"请求可能已发送，不能据此确认是否计费。":"失败发生在请求发送前；原预算预留仍保留。"}</p>)}
               {task.sourceRunId && <button className="button" disabled={working} onClick={()=>void readAttemptRun(task.sourceRunId!,undefined,"这里是本次修正引用的原始失败批次。",true)}>查看修正依据 · {task.sourceRunId.slice(0,8)}</button>}
@@ -1011,7 +1040,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
                 const status = preExecution?.status ?? (a.status === "FAILED" ? "执行失败（记录保留）" : a.status === "GENERATED" ? "代码已生成" : stageText[a.status] ?? a.status);
                 return <li key={a.attempt}>
                   <span>第{a.attempt}次</span><strong>{status}</strong>
-                  {a.model && <small>{task.mode === "SYNTHETIC_MODEL" ? "模型替身" : `模型：${a.model}`}</small>}
+                  {a.model && a.model !== "unconfirmed" && <small>{task.mode === "SYNTHETIC_MODEL" ? "模型替身" : `模型：${a.model}`}</small>}
                   {a.status === "NO_SQL_CHANGE"
                     ? a.sourceRunId && <button disabled={working} onClick={() => void readAttemptRun(a.sourceRunId!, undefined, "本次模型未修改代码，正在查看原失败批次。", true, "校验")}>查看原失败批次 · {a.sourceRunId.slice(0,8)}</button>
                     : a.runId && <button disabled={working} onClick={() => void readAttemptRun(a.runId!, a.revisionId, "正在查看这次尝试的记录。")}>查看第{a.attempt}次{preExecution?.action ?? "执行"} · {a.runId.slice(0,8)}</button>}
@@ -1025,7 +1054,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
               {task.background&&<p role="status">云后台：{backgroundLabel} · 已处理 {task.background.consumedEvents}/{task.background.maxEvents} 个事件 · 截止 {new Date(task.background.expiresAt).toLocaleTimeString("zh-CN",{timeZone:"Asia/Shanghai"})}。{backgroundLabel==="已委托"?"可以关页，稍后返回同一任务查看结果。":""}{task.background.code&&` ${task.background.code}`}</p>}
             </div>
             <AgentModelRecovery stage={task.stage} consent={retryConsent} disabled={!canWrite||working} onConsent={setRetryConsent} />
-            <div className="agent-dev-task-actions"><button className="button" disabled={busy} onClick={() => void selectTask(task.id, false)}><RefreshCw size={14} />{backgroundUnconfirmed ? "核对原后台委托" : "刷新 / 恢复"}</button>
+            <div className="agent-dev-task-actions"><button className="button" disabled={busy} onClick={() => void selectTask(task.id, false)}><RefreshCw size={14} />{backgroundUnconfirmed ? "核对原后台委托" : durable ? "刷新原任务" : "刷新 / 恢复"}</button>
               {backgroundAction&&<button className="button primary" disabled={backgroundDisabled} onClick={()=>void delegateSavedTask()}>{backgroundAction==="REDRIVE"?"重新投递原唤醒":"委托后台继续"}</button>}
               {task.background?.status==="ACTIVE"&&<button className="button" disabled={!canWrite||busy||backgroundUnconfirmed} onClick={async()=>{epoch.current++;setAutomatic(false);setBusy(true);try{await api(`/agent/tasks/${task.id}/background/cancel`,{});setNotice("已停止后续后台推进；已提交步骤不会重复运行，待当前步骤确认后可人工接管。");await selectTask(task.id,false);}catch(e){setError((e as Error).message);}finally{setBusy(false);}}}><Square size={13}/>停止后台自动推进</button>}
               {task.background&&(["NEEDS_CONFIRMATION","EXPIRED","PAUSED","CANCELLED"].includes(task.background.status)||task.background.scopeBlocked||Date.now()>=task.background.expiresAt)&&(!agentTaskFinished(task.status)||filesPending)&&<button className="button primary" title={backgroundResumeReason} disabled={Boolean(backgroundResumeReason)} onClick={()=>backgroundResumeInput&&submitAgentResume(backgroundResumeInput,{explain:setNotice,submit:async confirmModelRetry=>{setBusy(true);try{await api(`/agent/tasks/${task.id}/background/resume`,{expectedVersion:task.version,confirmModelRetry});setRetryConsent(false);setNotice(filesPending?"已续接原交付包准备，完成后可回查文件。":"已审阅并在当前窗口内恢复原任务云后台，最多15分钟；原次数与预算不清零，不自动发布。");await selectTask(task.id,false);}catch(e){setError((e as Error).message);}finally{setBusy(false);}}})}>{filesPending?"恢复原交付包准备":modelNotSent?"修复后恢复后台":"审阅并恢复云后台"}</button>}
