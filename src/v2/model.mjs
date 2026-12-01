@@ -184,7 +184,7 @@ export async function generateSql(
     context: {
       name: context.name,
       definition: context.definition,
-      ...(outputColumns ? { resultColumns: outputColumns, resultColumnsRule: "SELECT 必须按所列顺序返回且类型完全一致。必要时显式 CAST。" } : {}),
+      ...(outputColumns ? { resultColumns: outputColumns, resultColumnsRule: "最外层 SELECT 按顺序返回五列。Spark 的 SUM 和加法会扩大精度；在所有聚合与加法完成后，对三个最终金额表达式显式 CAST(... AS DECIMAL(18,2))，再写列别名。证券数量为 BIGINT。" } : {}),
       ...(distribution?{outputContract:{id:distribution.id,grain:distribution.grain,keyFields:distribution.keyFields,fields:distribution.fields}}:{}),
       tables: context.tables.map((t) => ({ name: t.name, columns: t.columns })),
       parameters: stagedFundSql ? { trade_date: "{{trade_date}}" } : requirementBasis.parameters,

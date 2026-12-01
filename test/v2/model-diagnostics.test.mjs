@@ -3,8 +3,32 @@ import assert from "node:assert/strict";
 import { generateSql, generateAgentIntent, generateReportPlan, modelSettings } from "../../src/v2/model.mjs";
 import { safeModelDiagnostic } from "../../src/v2/model-diagnostics.mjs";
 import { getContext, referenceSql } from "../../src/v2/context.mjs";
+import { syncSqlOutputColumns, syncSqlOutputSchemaCode, syncSqlRepairMessage } from "../../src/v2/sync-sql-input.mjs";
 const input = { message: "虚构证券资产加工", context: getContext(), currentSql: referenceSql };
 const env = { DASHSCOPE_API_KEY: "SYNTHETIC_SECRET_NEVER_PERSIST" };
+
+test("frozen holdings repair gives Spark's observed precision and requires final-projection casts", async () => {
+  const columns = syncSqlOutputColumns.map(column => column.name === "total_assets"
+    ? { ...column, type: "decimal(29,2)" } : column);
+  const error = syncSqlRepairMessage({ columns, rows: [{ privateValue: "DO_NOT_SEND_SYNTHETIC_ROW" }] });
+  assert.match(error, /登记回归断言/);
+  assert.match(error, /total_assets 实际为 decimal\(29,2\)，要求 decimal\(18,2\)/);
+  const schemaOnly = syncSqlRepairMessage({ columns, code: syncSqlOutputSchemaCode });
+  assert.doesNotMatch(schemaOnly, /未通过冻结批次/);
+  const injected = syncSqlRepairMessage({ columns: [...columns, { name: "DO_NOT_SEND_EXTRA_NAME", type: "DO_NOT_SEND_INVALID_TYPE" }] });
+  assert.doesNotMatch(injected, /DO_NOT_SEND/);
+  const grouping = syncSqlRepairMessage({ status: "FAILED", error: "[MISSING_AGGREGATION] DO_NOT_SEND_SPARK_LOG" });
+  assert.match(grouping, /Spark MISSING_AGGREGATION.*现金单独按客户汇总/);
+  assert.doesNotMatch(grouping, /DO_NOT_SEND_SPARK_LOG/);
+  let prompt;
+  await generateSql({ ...input, error, outputColumns: syncSqlOutputColumns }, env, async (_url, options) => {
+    prompt = JSON.parse(JSON.parse(options.body).messages.at(-1).content);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ sql: referenceSql }) } }] });
+  });
+  assert.equal(prompt.error,error);
+  assert.match(prompt.context.resultColumnsRule, /所有聚合与加法完成后.*CAST/);
+  assert.doesNotMatch(JSON.stringify(prompt), /DO_NOT_SEND_SYNTHETIC_ROW/);
+});
 
 test("native report schema offers only the pinned source's metrics and a clarification alternative", async () => {
   const input = {

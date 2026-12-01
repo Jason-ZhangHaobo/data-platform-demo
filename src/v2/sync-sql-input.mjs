@@ -203,6 +203,22 @@ export function assertSyncSqlOutputSchema(columns) {
     throw fail(409, syncSqlOutputSchemaMessage, syncSqlOutputSchemaCode);
 }
 
+export function syncSqlRepairMessage(run) {
+  if (run.status === "FAILED" && typeof run.error === "string" && run.error.startsWith("[MISSING_AGGREGATION]"))
+    return "Spark MISSING_AGGREGATION：同一聚合层使用了未分组表达式。持仓先按客户和持仓编号去重，再按客户汇总。现金单独按客户汇总。最终 SELECT 只关联各客户唯一的汇总行并转换金额类型，不在这一层再次聚合。";
+  const { status, differences } = syncSqlColumnDifferences(run.columns);
+  const businessFailure = run.code === syncSqlOutputSchemaCode ? [] : [
+    "当前 SQL 未通过冻结批次或登记回归断言，请核对交易日、客户范围、持仓去重与金额聚合。",
+  ];
+  if (status !== "MISMATCH") return businessFailure[0] ?? syncSqlOutputSchemaMessage;
+  const types = differences
+    .filter(({ expected, actual, issues }) => expected && actual?.type && issues.includes("TYPE"))
+    .map(({ expected, actual }) => `${expected.name} 实际为 ${actual.type}，要求 ${expected.type}`);
+  return [...businessFailure, syncSqlOutputSchemaMessage, ...types,
+    "在最外层 SELECT 对最终金额表达式使用 CAST(... AS DECIMAL(18,2))；在 SUM 前转换仍会扩大精度。",
+  ].join(" ");
+}
+
 function readInputMetadata(resources, binding, actorId) {
   const { store, project, ingestion } = resources;
   try { readSyncSqlInput({ store, project, actorId, binding }); }
