@@ -23,6 +23,14 @@ test("fund repair names a registered unresolved field without returning Spark di
   const grouped = fundSqlRepairMessage({...run,error:"[MISSING_AGGREGATION] The expression PRIVATE_SQL is not grouped."},fundContextId);
   assert.match(grouped,/再关联每个组合当日唯一的基金持仓市值/);
   assert.doesNotMatch(grouped,/PRIVATE_SQL/);
+  const analysis = {...run,code:"FUND_SQL_GROUPING_ANALYSIS_FAILED",mainSqlExecuted:false,error:"Spark analysis failed",
+    sparkAnalysis:{errorClass:"MISSING_AGGREGATION",line:38,expression:"PRIVATE_EXPRESSION"}};
+  const analysisMessage = fundSqlRepairMessage(analysis,fundContextId);
+  assert.match(analysisMessage,/SQL 第 38 行/);
+  assert.match(analysisMessage,/先按组合、交易日和资产类别汇总敞口/);
+  assert.doesNotMatch(analysisMessage,/PRIVATE_EXPRESSION/);
+  assert.doesNotMatch(fundSqlRepairMessage({...analysis,mainSqlExecuted:true},fundContextId),/SQL 第 38 行/);
+  assert.doesNotMatch(fundSqlRepairMessage({...analysis,sparkAnalysis:{...analysis.sparkAnalysis,line:"PRIVATE_TEXT"}},fundContextId),/PRIVATE_TEXT|SQL 第/);
   const preflight = { ...run, code: "FUND_SQL_FIELD_UNRESOLVED", preflightField: "asset_class", mainSqlExecuted: false };
   assert.match(fundSqlRepairMessage(preflight, fundContextId), /提交前字段检查.*fund_allocations\.asset_class/);
   assert.doesNotMatch(fundSqlRepairMessage({...preflight, preflightField: "PRIVATE_FIELD"}, fundContextId), /PRIVATE_FIELD|asset_class/);

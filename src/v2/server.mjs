@@ -8254,7 +8254,8 @@ export function createV2Server(options = {}) {
                     runId: run.id,
                     revisionId: rev.id,
                     status: completed.status,
-                    ...(completed.code === "FUND_SQL_FIELD_UNRESOLVED" ? { code: completed.code } : {}),
+                    ...(["FUND_SQL_FIELD_UNRESOLVED", "FUND_SQL_GROUPING_ANALYSIS_FAILED"].includes(completed.code)
+                      ? { code: completed.code } : {}),
                     model: generated.model,
                     usage: generated.usage,
                     explanation: generated.explanation,

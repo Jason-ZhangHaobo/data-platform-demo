@@ -17,8 +17,13 @@ export function fundSqlRepairMessage(run, contextId) {
   if (!run || !scope || run.contextId !== contextId) return fallback;
   if (run.status === "VALIDATION_FAILED") return "基金独立断言未通过，请检查组合范围、同日权重和敞口计算。";
   if (run.status !== "FAILED" || typeof run.error !== "string") return fallback;
-  if (run.error.startsWith("[MISSING_AGGREGATION]"))
-    return "Spark 发现未分组的表达式。先按组合、交易日和资产类别汇总敞口，再关联每个组合当日唯一的基金持仓市值，最后计算占比。不要在同一层引用未分组的分母。";
+  const groupingAnalysis = run.code === "FUND_SQL_GROUPING_ANALYSIS_FAILED" && run.mainSqlExecuted === false &&
+    run.sparkAnalysis?.errorClass === "MISSING_AGGREGATION";
+  if (groupingAnalysis || run.error.startsWith("[MISSING_AGGREGATION]")) {
+    const line = groupingAnalysis ? run.sparkAnalysis.line : undefined;
+    const location = Number.isSafeInteger(line) && line > 0 && line <= 20000 ? `在 SQL 第 ${line} 行` : "";
+    return `Spark 分析${location}发现未分组的表达式。先按组合、交易日和资产类别汇总敞口，再关联每个组合当日唯一的基金持仓市值，最后计算占比。不要在同一层引用未分组的分母。`;
+  }
   const preflight = run.code === "FUND_SQL_FIELD_UNRESOLVED" && run.mainSqlExecuted === false;
   const unresolved = preflight ? undefined :
     /^\[UNRESOLVED_COLUMN(?:\.[A-Z_]+)?\][^\n]*?with name (?:`[A-Za-z_][A-Za-z0-9_]{0,63}`\.)?`([A-Za-z_][A-Za-z0-9_]{0,63})` cannot be resolved/.exec(run.error.slice(0, 512));
