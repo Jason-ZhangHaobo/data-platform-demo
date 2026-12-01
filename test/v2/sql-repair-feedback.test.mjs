@@ -115,6 +115,35 @@ test("holding and cash guidance follow exact failed fields in the original valid
     }
   }
 });
+
+test("cash grouping failures tell the model to sum cash in its own customer aggregation", async () => {
+  const context = getContext("stock-cash-duplicate-position");
+  for (const error of [
+    "[MISSING_AGGREGATION] The non-aggregating expression \"available_cash\" is based on columns not in GROUP BY.\nPRIVATE_DIAGNOSTIC",
+    "[MISSING_AGGREGATION] The expression \"market_value\" is not grouped.",
+    undefined,
+  ]) {
+    let body;
+    await generateSql({message:"核验虚构股票持仓和现金", context, currentSql:"SELECT client_id FROM accounts", error, remainingBudget:16000},
+      {DASHSCOPE_API_KEY:"sk-synthetic-test-only"}, async (_url, options) => {
+        body = JSON.parse(options.body);
+        return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
+          sql:referenceSqlForContext(context.id), explanation:"仅核对本次模型输入",
+        })}}], usage:{total_tokens:1000}}));
+      });
+    const prompt = JSON.parse(body.messages[1].content);
+    assert.ok(prompt.executionContract.grainReview.some(rule => /GROUP BY client_id.+SUM\(available_cash\)/.test(rule)));
+    if (error?.includes("available_cash")) {
+      assert.equal(prompt.cashGroupingRepairFocus.field, "available_cash");
+      assert.match(prompt.cashGroupingRepairFocus.instruction, /SUM\(available_cash\) AS available_cash/);
+      assert.doesNotMatch(prompt.error, /PRIVATE_DIAGNOSTIC/);
+      assert.match(body.messages[0].content, /按 cashGroupingRepairFocus/);
+    } else {
+      assert.equal(prompt.cashGroupingRepairFocus, undefined);
+      assert.equal(prompt.error, error);
+    }
+  }
+});
 test('current-code value dependencies are summarized without expressions, values or other input fields',async()=>{
  const currentSql=referenceSqlForContext(contextId),digest=createHash('sha256').update(currentSql).digest('hex'),run=receipt();run.engine='Apache Spark';run.mainSqlExecuted=true;run.revisionHash=digest;
  run.columnLineage={protocol:'shuduo-sql-value-lineage/v1',contextId,sourceSqlHash:digest,schemaHash:sqlLineageSchemaHash(getContext(contextId)),analysis:'STATIC_VALUE_DEPENDENCIES',rowSetImpactAnalyzed:false,status:'COMPLETE',fields:['client_id','holding_market_value','available_cash','total_assets','security_count'].map(target=>({target,status:'RESOLVED',sources:[{table:'accounts',column:'client_id',actual:'SYNTHETIC_SOURCE_VALUE'}],expression:'SYNTHETIC_LITERAL_EXPRESSION',expected:'SYNTHETIC_EXPECTED'}))};
