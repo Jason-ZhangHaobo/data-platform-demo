@@ -42,6 +42,18 @@
 
 分析读入口为 `GET /api/v2/reports/published/requests/:requestId/customer-analysis`。CLI 使用 `shuduo reports customer-analysis --request-id UUID`，可附 `--source-file published-source.json` 核对指定批次。MCP 的只读工具为 `report_customer_asset_analysis`。三者均按原创建者和原报表读取，返回金额与来源摘要。当前开放范围是本机项目内、已确认的 MySQL 原生 Agent 全量持仓发布；正式受邀云端的验收另计。
 
+### 真实模型复用原发布批次
+
+在独立 Agent 选择已核验的第二批，委托生成财富顾问五指标报表。使用真实本机 Qwen3.5-4B 时，首次报表回答缺少可解析的结构，平台保留失败记录和模型用量，没有创建报表。启用原生结构约束后，模型曾把汇总表缺少行业列误判为无法计算行业分布。修正后的规划依据明确区分汇总表与已核验的同批持仓明细。
+
+复验只规划一个报表步骤。两次本机模型调用共使用 2,226 Token，报表方案包含五项指标，审阅前没有生成报表。确认后创建一份报告，两个虚构客户复核为总资产 1,300 元、700 元，分别持有 1,000 元股票和 500 元债券，各一只证券。金融和公共事业分别占两位客户各自的当日持仓市值 100%。Chrome 桌面审阅与 390px 窄屏结果均可读。刷新沿用原报表，换用第一批的链接会拒绝展示第二批结果。
+
+重新启动控制面后，API、CLI 和 MCP 回读同一报表摘要。结果与原 Spark 3.5.9 批次的余额、现金和证券数量一致，两张分布按同批原明细的独立预期核对。原冻结数据库未改写，新增 Spark、MySQL 在线读取和云端调用均为零。本机复验中的审核为测试操作，正式端到端另计。
+
+在同批次另提资金加权收益率，要求期初市值和期间现金流。真实模型返回完整澄清问题，保留原批次，未生成报表或启动计算。
+
+支持原生 JSON Schema 的模型端点可在受保护的本机配置设置 `V2_REPORT_MODEL_USE_JSON_SCHEMA=true`。该选项适用于绑定原发布的报表规划，可选指标由已核验批次限定。产品仍在服务端核对来源、指标和审阅手续。普通报表保持已有提供方格式。
+
 ## 统一 API、CLI 与 MCP
 
 - `POST /api/v2/reports/published`：必须提供UUID格式的`Idempotency-Key`，正文为`name`及`source`。来源字段为`kind`（AGENT或MANUAL）、`releaseId`、`packageDigest`、`revisionId`、`runId`、`batchId`；只有AGENT还须提供`taskId`。身份由后端确定。

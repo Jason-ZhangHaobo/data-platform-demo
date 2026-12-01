@@ -1,10 +1,43 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { generateSql, generateAgentIntent, modelSettings } from "../../src/v2/model.mjs";
+import { generateSql, generateAgentIntent, generateReportPlan, modelSettings } from "../../src/v2/model.mjs";
 import { safeModelDiagnostic } from "../../src/v2/model-diagnostics.mjs";
 import { getContext, referenceSql } from "../../src/v2/context.mjs";
 const input = { message: "虚构证券资产加工", context: getContext(), currentSql: referenceSql };
 const env = { DASHSCOPE_API_KEY: "SYNTHETIC_SECRET_NEVER_PERSIST" };
+
+test("native report schema offers only the pinned source's metrics and a clarification alternative", async () => {
+  const input = {
+    message: "分析同一发布批次的资产和持仓类别",
+    publication: {
+      availableWidgets: [{ id: "total_assets" }, { id: "holding_value" }],
+      customerAnalysis: { metricIds: ["total_assets", "holding_value", "client_security_count", "asset_class_distribution", "industry_distribution"] },
+    },
+  };
+  const value = { kind: "CLARIFICATION_REQUIRED", question: "请确认是否按当前冻结批次继续？", explanation: "需要确认范围" };
+  const request = async (settings, inputWithSource) => {
+    let format;
+    const result = await generateReportPlan(inputWithSource, settings, async (_url, options) => {
+      format = JSON.parse(options.body).response_format;
+      return Response.json({ choices: [{ message: { content: JSON.stringify(value) } }], usage: { total_tokens: 10 } });
+    });
+    assert.deepEqual(result.plan, { kind: value.kind, question: value.question });
+    assert.equal(result.explanation, value.explanation);
+    return format;
+  };
+  const optIn = { ...env, V2_MODEL: "local-compatible-model", V2_REPORT_MODEL_USE_JSON_SCHEMA: "true" };
+  const format = await request(optIn, input);
+  assert.equal(format.type, "json_schema");
+  const [report, question] = format.schema.anyOf;
+  assert.deepEqual(report.properties.metricIds.items.enum, input.publication.customerAnalysis.metricIds);
+  assert.equal(report.properties.metricIds.maxItems, 5);
+  assert.equal(report.additionalProperties, false);
+  assert.equal(report.properties.source, undefined);
+  assert.match(value.question, new RegExp(question.properties.question.pattern, "u"));
+  assert.equal((await request(optIn, { ...input, publication: {} })).schema.anyOf.length, 1);
+  assert.deepEqual(await request(env, input), { type: "json_object" });
+  assert.deepEqual(await request({ ...env, V2_REPORT_MODEL_USE_JSON_SCHEMA: "true" }, { message: input.message }), { type: "json_object" });
+});
 test("intent generation validates its token bound before I/O and retains safe usage after a malformed reply", async()=>{
   const request={message:"解释虚构证券持仓字段",destinations:[{id:"assets",label:"数据资产",action:"解释字段",risk:"LOW"}]};
   let calls=0;
