@@ -249,7 +249,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   const working = automatic || busy, durable = task?.executionMode === "DURABLE_SQL_AGENT_V1";
   const takeoverEligible = Boolean(fundTask && localManualDelivery && canWrite && !derivationActive &&
     task?.status === "FAILED" && run && ["FAILED", "VALIDATION_FAILED"].includes(run.status) &&
-    task.runId === run.id && task.revisionId === run.revisionId && baselineRevisionId === run.revisionId && run.revisionHash && draft.trim());
+    task.runId === run.id && task.revisionId === run.revisionId && baselineRevisionId === run.revisionId && run.revisionHash && baseline.trim());
   const takeoverEditing = takeoverEligible && fundTakeoverRunId === run?.id;
   const savedFundTakeover = !task && baselineRevisionId ? confirmedManualRevision.current?.manualProvenance?.fundTakeover : undefined;
   const recoveringFundSave = Boolean(pendingSaveKey && new URLSearchParams(location.search).get("fund_takeover_save") === "1");
