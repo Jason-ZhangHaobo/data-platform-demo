@@ -129,6 +129,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent v3-inspect --checkpoint ABSOLUTE_PATH
   shuduo agent v3-inspect --checkpoint ABSOLUTE_PATH --workbench [--delivery-request-id ORIGINAL_UUID]
   shuduo agent v3-reconcile --checkpoint ABSOLUTE_PATH
+  shuduo agent v3-reconcile --checkpoint ABSOLUTE_PATH --first-plan ABSOLUTE_PATH --second-plan ABSOLUTE_PATH --out-file ABSOLUTE_PATH
   shuduo agent v3-prepare-delivery --checkpoint ABSOLUTE_PATH --bill-file ABSOLUTE_PATH --confirm
   shuduo agent v3-rehearse --checkpoint ABSOLUTE_PATH --bill-file ABSOLUTE_PATH --confirm
   shuduo agent v3-rehearse --checkpoint ABSOLUTE_PATH --settle
@@ -777,13 +778,17 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
     else if (resource === "agent" && action === "execution-evidence")
       result = await client.request(agentExecutionEvidencePath(required(parsed.options,"request_id")));
     else if (resource === "agent" && ["v3-review","v3-inspect","v3-reconcile"].includes(action)) {
-      const args=parsed.options, workbench=action==="v3-inspect" && args.workbench===true;
+      const args=parsed.options, workbench=action==="v3-inspect" && args.workbench===true, reconciling=action==="v3-reconcile";
       const flags=argv.filter(value=>value.startsWith("--")).map(value=>value.slice(2).replaceAll("-","_"));
-      const allowed=["checkpoint","base_url",...(workbench?["workbench","delivery_request_id"]:[])];
+      const completionFlags=["first_plan","second_plan","out_file"];
+      const allowed=["checkpoint","base_url",...(workbench?["workbench","delivery_request_id"]:[]),...(reconciling?completionFlags:[])];
       if(parsed.positionals.length!==2 || new Set(flags).size!==flags.length ||
          flags.some(flag=>!allowed.includes(flag)))throw Error("评测证据读取仅接受原检查点、原入口及明确的工作台来源");
       const checkpoint=required(args,"checkpoint");
-      result=action==="v3-reconcile"?await reconcileCloudV3ReadOnly(checkpoint,client)
+      const completion=reconciling&&completionFlags.some(flag=>Object.hasOwn(args,flag))?{
+        firstPlanPath:required(args,"first_plan"),secondPlanPath:required(args,"second_plan"),outFile:required(args,"out_file"),
+      }:undefined;
+      result=reconciling?await reconcileCloudV3ReadOnly(checkpoint,client,completion)
         :action==="v3-review"?await readCloudV3Review(checkpoint,client):await inspectCloudV3Execution(checkpoint,client,
         {workbench,deliveryRequestId:args.delivery_request_id===undefined?undefined:required(args,"delivery_request_id")});
     }
