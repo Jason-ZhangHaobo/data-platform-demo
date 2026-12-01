@@ -12,6 +12,7 @@ import type {SqlRequirementReport} from '../../src/v2/sql-requirement-contract.m
 import type {FundExecutionBinding} from '../../src/v2/fund-preparation-client.mjs';
 
 export type Delivery = {calendarSelection?:CalendarSelection;id:string;version:number;status:string;stage:string;mode?:string;sourceKind?:string;packageId?:string;packageDigest?:string;verificationId?:string;sourceRevisionId?:string;sourceRunId?:string;sourcePinned?:boolean;rehearsalPinned?:boolean;error?:string;
+ recoveredFromStoredVerification?:true;
  rehearsalBackground?:{wakeId:string;state:'DELIVERY_UNKNOWN'|'QUEUED'|'BATCH_RESERVED'}};
 type PreparationSource = {revisionId:string;revisionHash:string;runId:string;requirementBinding?:{protocol:string;taskId:string;basisDigest:string;reportDigest:string}};
 export type FundReviewBasis = {status:"READY";digest:string} | {status:"UNAVAILABLE"};
@@ -150,6 +151,9 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
  }
  const d=value.delivery,b=value.package,v=value.verification;
  if(value.fundSqlReview!==undefined&&!record(b))throw bad();
+ if(record(d)&&d.recoveredFromStoredVerification!==undefined&&
+  (d.recoveredFromStoredVerification!==true||p.scope!=="LOCAL_TEST_RELEASE"||selection.manual||
+   d.status!=="SUCCEEDED"||d.stage!=="AWAITING_ENGINEER_REVIEW"||!record(v)||v.status!=="SUCCEEDED"))throw bad();
  if(value.localFundRehearsalResume!==undefined&&(value.localFundRehearsalResume!==true||!selection.fundPreparation||
   p.scope!=="LOCAL_TEST_RELEASE"||r.status!=="PASSED"||!record(d)||!record(b)||
   d.status!=="FAILED"||d.stage!=="PACKAGE_READY"||d.packageId!==b.id||d.packageDigest!==b.digest||d.verificationId!==undefined||v!==undefined))throw bad();

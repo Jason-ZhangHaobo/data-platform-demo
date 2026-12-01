@@ -487,6 +487,8 @@ FC 公网入口启用时，`GET /contexts` 通过入口、来源和项目检查�
 
 本机 Spark 已给出业务断言失败时，模型若仅改变同一 SQL 的格式，本次修正记录为 `NO_SQL_CHANGE`。尝试保留模型用量及 `sourceRevisionId`、`sourceRunId`。工作流回读原失败版本与批次并将核验标为待处理，发布准备仍要求通过独立断言。
 
+本机 Agent 文件演练的成功回执与待审阅状态一并提交。旧持仓类交付重启后沿原演练回执恢复时，工作流的 `delivery.recoveredFromStoredVerification` 为 `true`，保留同一版本包及演练编号。已登记演练且原结果仍待核对时，重复准备请求返回原状态。
+
 当前代码 Agent 按语言返回 completionScope=SQL_DEVELOPMENT或PYTHON_DEVELOPMENT、fullLifecycleE2E=false；Python只到代码与独立断言，调度交付仍返回明确未实现边界；
 即使 SUCCEEDED 也只代表代码阶段通过。旧记录缺少范围字段同样不能被计为完整 E2E。
 完整 E2E 要求理解需求至上线后监控的全部证据，定义及分阶段门槛见 PRD.md。

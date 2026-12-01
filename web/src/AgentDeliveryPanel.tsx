@@ -527,6 +527,8 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
         {workflow.package && <Suspense fallback={<p role="status">正在读取原包调度说明…</p>}><FrozenSchedulePanel key={workflow.package.digest} api={api} packageId={workflow.package.id} packageDigest={workflow.package.digest} current={current}/></Suspense>}
         {workflow.package && packageInput && <Suspense fallback={<p role="status">正在加载原包输入证明…</p>}><InputEvidencePanel key={workflow.package.digest} api={api} packageId={workflow.package.id} packageDigest={workflow.package.digest} knownMysql={knownMysql} packageInput={packageInput} current={current} reviewTarget={!manual&&!assisted&&delivery&&workflow.verification?.status==="SUCCEEDED"?{taskId,deliveryId:delivery.id,verificationId:workflow.verification.id,enabled:canWrite&&current&&fileVerified&&!working,mayPublish:canPublish!==false}:undefined}/></Suspense>}
         {workflow.package && <DeliveryFilePreview key={workflow.package.digest} bundle={workflow.package} current={current} onDownload={download} />}
+        {evidenceRead==="READY" && fileVerified && delivery?.recoveredFromStoredVerification &&
+          <p role="status">已从保存的原演练回执恢复，交付版本和批次已核对。</p>}
         {evidenceRead==="READY" && workflow.fundSqlReview && <details className="delivery-version-details">
           <summary>原版本的模型 SQL 阶段</summary>
           <p>以下三段由模型生成。平台补充去重、独立市值分母、未穿透计算和占比，完整查询见同包 main.sql。</p>
