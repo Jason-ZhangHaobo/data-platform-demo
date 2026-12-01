@@ -10,31 +10,77 @@ import {pinInvitedBatch} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import {checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable,matchesInvitedConsumption,
   issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,type Api,type Original,type Source} from './invited-batch-services';
-import {invitedPagePlan,runInvitedConsumptionPages} from './invited-consumption-pages';
+import {invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages} from './invited-consumption-pages';
 
 type Props={api:Api;source:Source;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean};
 type History=ReturnType<typeof checkedBatchConsumption>;
 type Catalog=Awaited<ReturnType<typeof readInvitedServiceCatalog>>;
 type RecordState={proof:History;originals:Original[];truncated:boolean;applications:ReturnType<typeof checkedInvitedApplications>;appsTruncated:boolean;catalog?:Catalog};
 const active=(app:Catalog['target'])=>app&&serviceApplicationStatus(app.application)==='ACTIVE';
+type PaginationStatus=ReturnType<typeof invitedPaginationStatus>;
+const paginationLabels:Record<PaginationStatus,string>={
+  COMPLETE:'分页通过 · 应用已撤销',
+  REVOCATION_PENDING:'分页通过 · 撤销待核对',
+  PENDING:'等待 DAPI／XAPI 完整分页',
+  UNCONFIRMED:'记录暂未确认',
+};
 
 export default function InvitedBatchConsumption(props:Props){
-  const {source,batchIds}=props;
+  const {source,batchIds,api,fund}=props;
   const [batchId,setBatch]=useState(()=>new URL(location.href).searchParams.get('invited_batch')??batchIds[0]);
   const [working,setWorking]=useState(false);
+  const [checkingPair,setCheckingPair]=useState(false);
+  const [overview,setOverview]=useState<PaginationStatus[]>();
+  const alive=useRef(false),pairInFlight=useRef(false),overviewVersion=useRef(0);
+  useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
+  const clearOverview=useCallback(()=>{overviewVersion.current++;setOverview(undefined);},[]);
+  const trackWork=useCallback((value:boolean)=>{
+    setWorking(value);
+    if(value)clearOverview();
+  },[clearOverview]);
   function select(id:string){
     history.replaceState(history.state,'',pinInvitedBatch(location.href,source.releaseId,batchIds,id));setBatch(id);
   }
+  async function checkPair(){
+    if(fund||working||pairInFlight.current)return;
+    pairInFlight.current=true;
+    setCheckingPair(true);clearOverview();
+    const version=overviewVersion.current;
+    const result:PaginationStatus[]=[];
+    for(const id of batchIds){
+      if(!alive.current)return;
+      try{
+        const raw=await api(serviceEvidencePath(source)+'&release_batch_id='+id);
+        result.push(invitedPaginationStatus(checkedBatchConsumption(raw,source,id)));
+      }catch{
+        result.push('UNCONFIRMED');
+      }
+    }
+    pairInFlight.current=false;
+    if(alive.current){
+      if(version===overviewVersion.current)setOverview(result);
+      setCheckingPair(false);
+    }
+  }
   return <section className="invited-consumption" aria-label="本批次接口消费">
-    <header><h4>本批次接口消费</h4><div className="invited-delivery-actions" role="group" aria-label="选择发布批次">
-      {batchIds.map((id,index)=><button type="button" className="button" key={id} disabled={working} aria-pressed={batchId===id} onClick={()=>select(id)}>第 {index+1} 批</button>)}
-    </div></header>
-    {batchIds.includes(batchId)?<BatchRecord key={JSON.stringify([source.releaseId,batchId,props.access.consumptionScope??null])} {...props} batchId={batchId} onWorking={setWorking}/>:
+    <header><h4>本批次接口消费</h4>{!fund&&<button type="button" className="button" disabled={working||checkingPair} onClick={()=>void checkPair()}>
+      <RefreshCw size={14}/>{checkingPair?'正在核对两批…':'核对两批分页'}</button>}</header>
+    {overview&&<ol className="invited-consumption-overview" aria-label="两批消费核对结果" aria-live="polite">
+      {overview.map((status,index)=><li key={batchIds[index]} data-status={status}><span>第 {index+1} 批</span>
+        <strong>{paginationLabels[status]}</strong></li>)}
+    </ol>}
+    <div className="invited-delivery-actions" role="group" aria-label="选择发布批次">
+      {batchIds.map((id,index)=><button type="button" className="button" key={id} disabled={working||checkingPair} aria-pressed={batchId===id} onClick={()=>select(id)}>第 {index+1} 批</button>)}
+    </div>
+    {batchIds.includes(batchId)?<BatchRecord key={JSON.stringify([source.releaseId,batchId,props.access.consumptionScope??null])}
+      {...props} batchId={batchId} checkingPair={checkingPair} onWorking={trackWork} clearOverview={clearOverview}/>:
       <p role="alert">原链接中的批次不属于这项发布，请选择要核对的批次。</p>}
   </section>;
 }
 
-function BatchRecord({api,source,batchIds,batchId,access,verified,fund,onWorking}:Props & {batchId:string;onWorking:(value:boolean)=>void}){
+function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingPair,onWorking,clearOverview}:Props & {
+  batchId:string;checkingPair:boolean;onWorking:(value:boolean)=>void;clearOverview:()=>void
+}){
   const scope=access.consumptionScope;
   const [record,setRecord]=useState<RecordState>(),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false),[reading,setReading]=useState(true),[confirmRevoke,setConfirmRevoke]=useState(false);
@@ -69,7 +115,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,onWorking
     finally{if(current())setReading(false);}
   },[api,source,batchId,fund,matches,scope]);
   useEffect(()=>{mounted.current=true;void load();return()=>{mounted.current=false;epoch.current++;};},[load,observed]);
-  const refresh=()=>setObserved(v=>v+1);
+  const refresh=()=>{clearOverview();setObserved(v=>v+1);};
   useEffect(()=>()=>onWorking(false),[onWorking]);
   async function mutate(action:'prepare'|'issue'|'pages'|'revoke'){
     if(!record?.catalog||!matches||working.current||reading)return;
@@ -115,13 +161,14 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,onWorking
     const fresh=await readInvitedServiceCatalog(api,scope,source,batchId);
     if(!fresh.grantCurrent||!active(fresh.target)||JSON.stringify(target.input)!==JSON.stringify(fresh.target?.input))throw Error('授权或接口版本已变化，请刷新本批记录。');
     assertOpen();
+    clearOverview();
   }
-  const mayAct=writable&&!reading&&!busy;
+  const mayAct=writable&&!reading&&!busy&&!checkingPair;
   const versionsReady=record?.catalog?.services.filter(s=>s.status==='PUBLISHED'&&s.currentVersion?.id===s.publishedVersion?.id).length===3;
   const pages=invitedPagePlan(record?.catalog?.rowCount);
   return <>
     <p className="invited-batch-id">所选批次 <code>{batchId}</code></p>
-    <button type="button" className="button" disabled={busy||reading} onClick={refresh}><RefreshCw size={14}/>刷新本批记录</button>
+    <button type="button" className="button" disabled={busy||reading||checkingPair} onClick={refresh}><RefreshCw size={14}/>刷新本批记录</button>
     {error&&<p role="alert">{error}</p>}
     {reading&&!record&&<p role="status">正在核对本批接口与调用…</p>}
     {notice&&<p role="status">{notice}</p>}
