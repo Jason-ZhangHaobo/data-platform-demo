@@ -2141,6 +2141,8 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.deepEqual(requests,[]);
   assert.equal(readFileSync(checkpoint,'utf8'),beforeCompletion);
   if (cashChange) {
+    await cli('v3-reconcile',['--out-file',completionFile],1);
+    assert.deepEqual(requests,[]);
     const partialPath=join(f.directory,'incomplete-consumption.json');
     const partial=saved();
     partial.outcomes[0].consumption[batchIds[1]]={batchId:batchIds[1]};
@@ -2154,11 +2156,14 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.deepEqual(requests,[]);
     await cli('v3-complete',completionFlags,1,partialPath);
     assert.deepEqual(requests,[]);
+    const waiting=await cli('v3-reconcile',completionFlags,0,partialPath);
+    assert.equal(waiting.reason,'ORIGINAL_CONSUMPTION_EVIDENCE_UNCONFIRMED');
+    assert.deepEqual(requests,[]);
     assert.equal(existsSync(completionFile),false);
     assert.equal(readFileSync(partialPath,'utf8'),partialBytes);
     assert.equal(readFileSync(checkpoint,'utf8'),beforeCompletion);
   }
-  const completion=await cli('v3-complete',completionFlags);
+  const completion=await cli(cashChange?'v3-reconcile':'v3-complete',completionFlags);
   assert.equal(completion.scope,'LOCAL_MATCHED_ONLY');
   assert.equal(completion.independentlyVerifiedCloudCase,false);
   assert.equal(requests.length,withAgentEvidence?16:10);
@@ -2168,7 +2173,34 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.deepEqual(f.store.list('service_call',PROJECT),savedCalls);
   assert.deepEqual(f.store.list('service_app',PROJECT),savedApplications);
   if(cashChange){
-    const receipt=JSON.parse(readFileSync(completionFile,'utf8'));
+    const completionBytes=readFileSync(completionFile,'utf8');
+    const receipt=JSON.parse(completionBytes);
+    assert.equal(completion.step,'COMPLETION');
+    assert.equal(completion.remoteReadOnly,true);
+    assert.equal(completion.status,'COMPLETION_RECEIPT_SAVED');
+    const recovered=await cli('v3-reconcile',completionFlags);
+    assert.equal(recovered.status,'COMPLETION_RECEIPT_REUSED');
+    assert.equal(recovered.verificationMode,'STORED_CHECKPOINT_AND_RECEIPT_ONLY');
+    assert.equal(recovered.completionDigest,receipt.completionDigest);
+    assert.deepEqual(requests,[]);
+    assert.equal(readFileSync(completionFile,'utf8'),completionBytes);
+    await cli('v3-reconcile',['--first-plan',consumed[1].flags[1],'--second-plan',consumed[0].flags[1],
+      '--out-file',completionFile],1);
+    assert.deepEqual(requests,[]);
+    const {reportFile}=JSON.parse(readFileSync(consumed[0].flags[1],'utf8'));
+    const reportBytes=readFileSync(reportFile,'utf8');
+    try {
+      writeFileSync(reportFile,JSON.stringify({...JSON.parse(reportBytes),finishedAt:'2000-01-01T00:00:00.000Z'}));
+      await cli('v3-reconcile',completionFlags,1);
+      assert.deepEqual(requests,[]);
+    } finally { writeFileSync(reportFile,reportBytes); }
+    const changedReceipt=join(f.directory,'unmatched-completion.json');
+    const changedBytes=JSON.stringify({...receipt,completionDigest:'0'.repeat(64)});
+    writeFileSync(changedReceipt,changedBytes,{mode:0o600});
+    await cli('v3-reconcile',[...completionFlags.slice(0,-1),changedReceipt],1);
+    assert.deepEqual(requests,[]);
+    assert.equal(readFileSync(changedReceipt,'utf8'),changedBytes);
+    assert.equal(readFileSync(checkpoint,'utf8'),beforeCompletion);
     const item=saved().outcomes[0];
     const phaseAttribution=cloudV3PhaseAttribution(item,{approvalTimingVerified:true,verifiedCompletionScope:receipt.scope});
     assert.equal(receipt.caseId,'v3-fresh--cash-change');
@@ -2183,6 +2215,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.deepEqual(f.queueCounts(),queueBeforeReadback);
     t.diagnostic(JSON.stringify({case:receipt.caseId,scope:receipt.scope,modelSource:'DETERMINISTIC_TEST_FIXTURE',
       cloudEventTransport:'LOCAL_TEST_FIXTURE',publicationWindow:'CLOSED_AND_REOPENED_WITH_NEW_GRANT',
+      completionByReconcile:true,reusedCompletionRemoteCalls:0,
       publicationBatchSpark:measure||measureReopenedBatches?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       developmentSpark:measure?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       rehearsalSpark:measure||process.env.SHUDUO_TEST_LOCAL_SPARK_WORKER_REHEARSAL==='true'?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',

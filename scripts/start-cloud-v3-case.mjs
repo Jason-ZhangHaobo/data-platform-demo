@@ -11,7 +11,7 @@ import { exactPublicationReviewBasis, validStoredPublicationObservation, validSt
 import { cloudV3CheckpointCase, cloudV3PredecessorApprovals, cloudV3UsageKeys, validCloudV3UsageFloor } from "../src/v2/cloud-v3-case-selection.mjs";
 import { bindCloudV3DevelopmentDrivers } from "../src/v2/cloud-v3-development-drivers.mjs";
 import { getContext, validationFamilyForContext } from "../src/v2/context.mjs";
-import { consumerDenialEvidence, validateConsumerSource } from "../src/v2/consumer-source.mjs";
+import { consumerCanonical, consumerDenialEvidence, consumerDigest, validateConsumerSource } from "../src/v2/consumer-source.mjs";
 import { sha256, validateDeliveryPackage } from "../src/v2/delivery.mjs";
 import { deliveryPreparationBody, deliveryPreparationHashMatches, deliveryPreparationRequirement } from "../src/v2/delivery-preparation-request.mjs";
 import { validBackgroundPreparationEvidence } from "../src/v2/delivery-preparation-evidence.mjs";
@@ -1001,8 +1001,8 @@ export async function bindCloudV3Consumption(path,client,{batchId,outFile,planPa
   });
 }
 
-export async function verifyCloudV3Completion(path,client,{firstPlanPath,secondPlanPath,outFile}={}) {
-  if (!isAbsolute(outFile ?? "") || existsSync(outFile)) stop("须提供尚不存在的绝对回执路径");
+export async function verifyCloudV3Completion(path,client,{firstPlanPath,secondPlanPath,outFile,reuseSaved=false}={}) {
+  if (!isAbsolute(outFile ?? "") || (!reuseSaved && existsSync(outFile))) stop("须提供尚不存在的绝对回执路径");
   return withCloudCheckpoint(path,async()=>{
     const original=readCheckpoint(path,{privateFile:true});
     const {state,item,definition}=snapshot(client,path);
@@ -1019,8 +1019,19 @@ export async function verifyCloudV3Completion(path,client,{firstPlanPath,secondP
       const report=readOriginalConsumerReport(reportPaths[index],state,definition,proof.xapiCallIdDigest);
       if (report.plan.source.sourceReleaseRunId!==batchId || report.dapiCallIdDigest!==proof.dapiCallIdDigest)
         stop("消费计划顺序、批次或原调用不一致");
+      if (reuseSaved && (consumerDigest(consumerCanonical(report.plan))!==proof.planDigest ||
+          consumerDigest(consumerCanonical(report.report))!==proof.reportDigest))
+        stop("消费计划或报告与原已核验摘要不一致");
       return report;
     });
+    if (reuseSaved && existsSync(outFile)) {
+      const {state:receipt}=readCheckpoint(outFile,{privateFile:true});
+      const expected=cloudV3CompletionReceipt(original,original.state.outcomes[0],receipt?.checkedAt);
+      if (!isDeepStrictEqual(receipt,expected) || readCheckpoint(path,{privateFile:true}).text!==original.text)
+        stop("保存的完成回执与原检查点、案例或批次不一致");
+      return {...result(state,item,"COMPLETION_RECEIPT_REUSED"),scope:receipt.scope,completionDigest:receipt.completionDigest,
+        verificationMode:"STORED_CHECKPOINT_AND_RECEIPT_ONLY",externalSystemVerified:false,agentIndependentE2E:false};
+    }
     const batches=await readVerifiedConsumptionBatches(state,item,client);
     const review=await readCloudV3Review(path,client);
     if (review.status!=="REVIEW_EVIDENCE_BOUND" || item.rehearsal?.status!=="SUCCEEDED" ||
@@ -1196,7 +1207,9 @@ function cloudV3PostMonitoringHandoff(state,item) {
   return {step:"COMPLETION",status:"HANDOFF_REQUIRED",reason:"ORIGINAL_CONSUMPTION_REPORTS_REQUIRED"};
 }
 
-export async function reconcileCloudV3ReadOnly(path, client) {
+export async function reconcileCloudV3ReadOnly(path, client, completion) {
+  if (completion && ![completion.firstPlanPath,completion.secondPlanPath,completion.outFile].every(file=>typeof file==="string" && isAbsolute(file)))
+    stop("完成核验须同时提供两批原计划和回执的绝对路径");
   const {state,item,action} = snapshot(client,path);
   const {publication,delivery} = item.actions;
   const respond = (step,value) => ({...value,step,remoteReadOnly:true});
@@ -1215,20 +1228,24 @@ export async function reconcileCloudV3ReadOnly(path, client) {
       return client.request(route,{method:"GET"});
     },
   };
+  async function afterMonitoring(current,observation) {
+    const handoff=cloudV3PostMonitoringHandoff(current.state,current.item);
+    if (completion && handoff.step==="COMPLETION")
+      return respond(handoff.step,await verifyCloudV3Completion(path,reader,{...completion,reuseSaved:true}));
+    return observation ? {...observation,next:handoff} :
+      respond(handoff.step,{...stored(handoff.status,handoff.reason),...handoff});
+  }
   if (action.status !== "CONFIRMED")
     return respond("CREATION",await continueCloudV3Start(path,reader,{reconcile:true}));
   if (publication || item.rehearsal?.status === "SUCCEEDED") {
-    if (validCloudV3Monitoring(publication)) {
-      const handoff=cloudV3PostMonitoringHandoff(state,item);
-      return respond(handoff.step,{...stored(handoff.status,handoff.reason),...handoff});
-    }
+    if (validCloudV3Monitoring(publication)) return afterMonitoring({state,item});
     const observation=respond("PUBLICATION",await submitCloudV3Publication(path,reader,{reconcile:true,workbench:true}));
     if (observation.publication?.monitoringStatus !== "VERIFIED") return observation;
     const current=snapshot(client,path);
     const recorded=current.item.actions.publication;
     if (recorded?.id !== observation.publication.releaseId || recorded.cancelled || !validCloudV3Monitoring(recorded))
       return observation;
-    return {...observation,next:cloudV3PostMonitoringHandoff(current.state,current.item)};
+    return afterMonitoring(current,observation);
   }
   return respond("DEVELOPMENT_AND_DELIVERY",await inspectCloudV3Execution(path,reader,{workbench:true}));
 }
