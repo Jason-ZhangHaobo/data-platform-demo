@@ -1446,19 +1446,8 @@ export class IngestionManager {
     return this.landingStore.readTable(targetTable);
   }
 
-  retainedRunSnapshot(taskId,runId,{includeMysqlOrigins=false}={}) {
-    const task=this.#task(taskId),run=this.store.get('offline_sync_run',runId,this.project);
-    if (!run || run.taskId!==task.id) throw fail(404,'同步运行不存在','SYNC_RUN_NOT_FOUND');
-    if (run.status!=='SUCCEEDED'||run.actualExecution!==true) throw fail(409,'只有实际成功的批次可核对落地快照','SYNC_RUN_NOT_SUCCEEDED');
-    if (run.configHash!==task.configHash||run.sourceRevisionId!==task.sourceRevisionId||run.metadataVersionId!==task.metadataVersionId||run.targetTable!==task.targetTable)
-      throw fail(409,'运行与原任务版本不一致','SYNC_SNAPSHOT_MISMATCH');
-    const proof=this.#standardReceipt(task, run);
-    const summary={taskId:task.id,runId:run.id,targetTable:run.targetTable,rowCount:run.finalCount,targetHash:run.targetHash};
-    if (run.snapshotStatus!=='RETAINED') return {...summary,status:'NOT_RETAINED',reason:run.snapshotStatus==='NOT_RETAINED_LIMIT'?'RETENTION_LIMIT':'LEGACY_RUN'};
-    const value=this.landingStore.readRunSnapshot({runId,targetTable:task.targetTable,binding:syncLandingBinding(task, this.project, run.sourceHash),
-      targetHash:run.targetHash,rowCount:run.finalCount,snapshotHash:run.landingSnapshotHash});
-    return {...summary,status:'VERIFIED',integrityVerified:true,snapshotHash:run.landingSnapshotHash,createdAt:value.createdAt,rows:value.rows,
-      ...(includeMysqlOrigins&&proof?.retainedRowOrigins?{retainedRowOrigins:proof.retainedRowOrigins}:{})};
+  retainedRunSnapshot(taskId,runId,options) {
+    return readRetainedRunSnapshot(this,taskId,runId,options);
   }
 
   previewRunSnapshot(taskId,runId,{page=1,pageSize=50}={}) {
@@ -1570,6 +1559,24 @@ export class IngestionManager {
     if (!task) throw fail(404, "未找到离线同步任务", "SYNC_TASK_NOT_FOUND");
     return task;
   }
+}
+
+export function readRetainedRunSnapshot({store,landingStore,project},taskId,runId,
+  {includeMysqlOrigins=false,expectedRequestHash}={}) {
+  const task=store.get('offline_sync_task',taskId,project);
+  if (!task) throw fail(404,'未找到离线同步任务','SYNC_TASK_NOT_FOUND');
+  const run=store.get('offline_sync_run',runId,project);
+  if (!run || run.taskId!==task.id) throw fail(404,'同步运行不存在','SYNC_RUN_NOT_FOUND');
+  if (run.status!=='SUCCEEDED'||run.actualExecution!==true) throw fail(409,'只有实际成功的批次可核对落地快照','SYNC_RUN_NOT_SUCCEEDED');
+  if (run.configHash!==task.configHash||run.sourceRevisionId!==task.sourceRevisionId||run.metadataVersionId!==task.metadataVersionId||run.targetTable!==task.targetTable)
+    throw fail(409,'运行与原任务版本不一致','SYNC_SNAPSHOT_MISMATCH');
+  const proof=verifyStandardRunReceipt({store,landingStore,project,task,run,expectedRequestHash});
+  const summary={taskId:task.id,runId:run.id,targetTable:run.targetTable,rowCount:run.finalCount,targetHash:run.targetHash};
+  if (run.snapshotStatus!=='RETAINED') return {...summary,status:'NOT_RETAINED',reason:run.snapshotStatus==='NOT_RETAINED_LIMIT'?'RETENTION_LIMIT':'LEGACY_RUN'};
+  const value=landingStore.readRunSnapshot({runId,targetTable:task.targetTable,binding:syncLandingBinding(task, project, run.sourceHash),
+    targetHash:run.targetHash,rowCount:run.finalCount,snapshotHash:run.landingSnapshotHash});
+  return {...summary,status:'VERIFIED',integrityVerified:true,snapshotHash:run.landingSnapshotHash,createdAt:value.createdAt,rows:value.rows,
+    ...(includeMysqlOrigins&&proof?.retainedRowOrigins?{retainedRowOrigins:proof.retainedRowOrigins}:{})};
 }
 
 export const identityPositionMapping = Object.freeze({
