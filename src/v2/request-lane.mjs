@@ -22,6 +22,7 @@ export function createRequestLane({ maxQueued = 32, waitMs = 12000 } = {}) {
     });
   };
   return {
+    hasRequestContext: () => context.getStore() !== undefined,
     run(task, { signal } = {}) {
       if (signal?.aborted) return Promise.reject(busy());
       if (active && queued.length >= maxQueued) return Promise.reject(busy());

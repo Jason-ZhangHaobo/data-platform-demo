@@ -339,6 +339,7 @@ export function createV2Server(options = {}) {
         options.store ? ":memory:" : join(root, ".data/v2-reports.sqlite"),
       );
   const persistence = options.stateCoordinator ?? store;
+  const statefulRequests = createRequestLane();
   const artifactStore =
     options.artifactStore ??
     new LocalArtifactStore(join(root, ".v2-artifacts", "object-store"));
@@ -556,6 +557,7 @@ export function createV2Server(options = {}) {
       assertModelBudget: () => { assertNewSpark(); budget.assertCanStartModel(); },
       assertRunBudget: () => { assertNewSpark(); budget.assertCanStartRemoteSpark(); },
       assertExecutionScope: assertTargetTask,
+      waitForModel: start => statefulRequests.hasRequestContext() ? statefulRequests.waitForProvider(start) : start(),
       tokenBudget: Number(env.V2_MODEL_TOKEN_BUDGET ?? 32000), now: options.now ?? Date.now })
     : undefined;
   const mayReadDurableAgent = (task, session) => task?.syncInput
@@ -1857,7 +1859,6 @@ export function createV2Server(options = {}) {
       );
     return { status: response.status, body: value };
   };
-  const statefulRequests = createRequestLane();
   const fixtureContexts = () =>
     localClassicSpark ? classicContextIds.map(publicContext) : publicV2Contexts();
   const serveAgentContext = localClassicSpark ? createAgentContextResponse(fixtureContexts) : servePublicAgentContext;
@@ -4568,7 +4569,11 @@ export function createV2Server(options = {}) {
             (body.confirmModelRetry !== undefined && typeof body.confirmModelRetry !== "boolean"))
           throw fail(422, "恢复请求包含无效字段");
         await durableAgent.advance(task.id, {...body,executionTrigger:"OWNER_ADVANCE"});
-        return json(res, 200, exposeDurableTask(get("agent",task.id)));
+        const current = get("agent",task.id);
+        requireDurableAgentOwner(current, req);
+        if (ingressChannel === "HTTP" && developmentAccess)
+          assertScopedRecord(auth.sessionFromHeaders(req.headers), current);
+        return json(res, 200, exposeDurableTask(current));
       }
       if (path === "/api/v2/agent/tools" && method === "GET")
         return json(res, 200, publicAgentToolCatalog());

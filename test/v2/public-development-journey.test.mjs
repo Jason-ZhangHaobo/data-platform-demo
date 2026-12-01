@@ -183,7 +183,7 @@ test('first-case entry preflight optionally verifies the same-origin script from
 });
 
 async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredRequirement=false,stableOrigin=false,
-  queueTimeoutMs=180000,contextualModel=false,sqlForAttempt,fundProviderFixture=false,fundStagesFixture,reproduction}={}) {
+  queueTimeoutMs=180000,contextualModel=false,sqlForAttempt,fundProviderFixture=false,fundStagesFixture,reproduction,holdModel}={}) {
   const directory = mkdtempSync(join(tmpdir(), 'shuduo-pilot-journey-'));
   let now = Date.now(), app, store, base, cookie, csrf, cloudState, modelCalls = 0, jobCreates = 0, loseSubmission = false, modelFault=false;
   let loseArtifactAcknowledgement=false, loseWakeAcknowledgement=false, loseReleaseAcknowledgement=false,loseConsumptionAfter=undefined, packageWrites=0, warmWorkerReady=true;
@@ -262,7 +262,9 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     };
     const businessStore=new BusinessQueryStore(join(directory,'business.sqlite'));
     const modelFixture=async input => {
-      modelCalls++; if(modelFault)throw Error('synthetic model interrupted');
+      modelCalls++;
+      if(holdModel)await holdModel();
+      if(modelFault)throw Error('synthetic model interrupted');
       const fund=fundRequirementScope(input.context.id), basis=fund && sqlRequirementBasis(input.message,input.context);
       if (fund) assert.equal(input.fundBasisDigest,basis.digest);
       const requirement=fund ? {requirementProtocol:basis.protocol,requirement:{kind:'DEVELOPMENT',basisDigest:basis.digest,
@@ -294,8 +296,8 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     const port=stableOrigin && base ? Number(new URL(base).port) : 0;
     await new Promise(r => app.server.listen(port, '127.0.0.1', r)); base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
   };
-  const call = async (path, body, key = 'original-pilot-task') => {
-    const r = await fetch(base + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', origin: env.V2_PUBLIC_ORIGIN, 'idempotency-key': key, ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? { cookie, 'x-csrf-token': csrf } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const call = async (path, body, key = 'original-pilot-task', {signal} = {}) => {
+    const r = await fetch(base + path, { signal, method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', origin: env.V2_PUBLIC_ORIGIN, 'idempotency-key': key, ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? { cookie, 'x-csrf-token': csrf } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: r.status, body: await r.json(), cookies: r.headers.getSetCookie(), headers: r.headers };
   };
   const fixtureSparkResult = payload => ({
@@ -413,6 +415,83 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     privateCall:async body=>{const r=await fetch(base.replace(/\/api\/v2$/,'')+'/invoke',{method:'POST',headers:{'content-type':'application/octet-stream','x-fc-control-path':'/invoke',...(stableOrigin?{connection:'close'}:{})},body:JSON.stringify(body)});return{status:r.status,body:await r.json()};} };
 }
 const taskInput = { message: '计算虚构客户总资产，避免现金重复累计。', code: 'SELECT 1', contextId: 'holdings-t1' };
+
+test('FC SQL model waits allow original task progress and settle under the original lease',async t=>{
+  for (const outcome of ['success','failure','logout','cancel','lease expiry','disconnect','signed background'])
+    await t.test(outcome,{timeout:12000},async t=>{
+      const starting=Promise.withResolvers(), provider=Promise.withResolvers();
+      const eventsEnabled=outcome==='signed background';
+      const f=await fixture(t,{eventsEnabled,holdModel:()=>{starting.resolve();return provider.promise;}});
+      const created=await f.call('/agent/tasks',taskInput,randomUUID());
+      assert.equal(created.status,202);
+      const id=created.body.id, route='/agent/tasks/'+id;
+      const connection=new AbortController();
+      if(eventsEnabled) assert.equal((await f.call(route+'/background',{expectedVersion:created.body.version,maxEvents:4})).status,202);
+      const advance=eventsEnabled ? f.privateCall(f.wakes[0]) :
+        f.call(route+'/advance',{expectedVersion:created.body.version},undefined,{signal:connection.signal});
+      const settled=advance.then(value=>({value}),error=>({error}));
+      try {
+        await Promise.race([starting.promise,settled.then(()=>assert.fail('advance ended before starting the held model'))]);
+        const read=()=>f.call(route,undefined,undefined,{signal:AbortSignal.timeout(4000)});
+        const observation=await read();
+        assert.equal(observation.status,200);
+        assert.equal(observation.body.id,id);
+        assert.equal(observation.body.stage,'MODEL_IN_FLIGHT');
+        assert.equal(observation.body.attempts.length,1);
+        const reserved=observation.body.usedTokens;
+        assert.ok(reserved>0);
+        assert.doesNotMatch(JSON.stringify(observation.body),/leaseToken/);
+        assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:0});
+
+        if(outcome==='success'){
+          const anonymous=await fetch(f.base+route,{signal:AbortSignal.timeout(4000)});
+          assert.equal(anonymous.status,401);
+          const stale=await f.call(route+'/advance',{expectedVersion:created.body.version});
+          assert.equal(stale.body.code,'STALE_AGENT_VERSION');
+          const duplicate=await f.call(route+'/advance',{expectedVersion:observation.body.version});
+          assert.equal(duplicate.body.code,'AGENT_STEP_BUSY');
+        }
+        if(outcome==='failure') f.modelFault(true);
+        if(outcome==='logout') assert.equal((await f.call('/auth/logout',{})).status,200);
+        if(outcome==='cancel'){
+          const cancelled=await f.call(route+'/cancel',{});
+          assert.equal(cancelled.body.stage,'CANCELLED');
+          assert.equal((await settled).value?.body.stage,'CANCELLED');
+        }
+        if(outcome==='lease expiry'){
+          f.later(90001);
+          const expired=await f.call(route+'/advance',{expectedVersion:observation.body.version});
+          assert.equal(expired.body.stage,'MODEL_OUTCOME_UNKNOWN');
+          assert.equal((await settled).value?.body.stage,'MODEL_OUTCOME_UNKNOWN');
+        }
+        if(outcome==='disconnect'){
+          connection.abort();
+          assert.equal((await settled).error?.name,'AbortError');
+        }
+        provider.resolve();
+        const completed=await settled;
+        if(outcome==='logout') {
+          assert.equal(completed.value?.status,403);
+          assert.equal(completed.value?.body.sql,undefined);
+        } else if(outcome!=='disconnect') assert.equal(completed.value?.status,200);
+        if(outcome==='disconnect'){
+          for(let attempt=0;attempt<40 && (await read()).body.stage==='MODEL_IN_FLIGHT';attempt++)
+            await new Promise(resolve=>setTimeout(resolve,10));
+        }
+        const task=f.store.get('agent',id,PROJECT);
+        const expected=outcome==='cancel'?'CANCELLED':
+          ['failure','lease expiry'].includes(outcome)?'MODEL_OUTCOME_UNKNOWN':'READY_FOR_RUN';
+        assert.equal(task.stage,expected);
+        assert.equal(task.attempts.length,1);
+        assert.equal(task.usedTokens,expected==='READY_FOR_RUN'?12:reserved);
+        assert.equal(task.runId,undefined);
+        assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:0});
+      } finally {
+        provider.resolve();
+        await settled;
+      }
+    });
+});
 
 async function subprocessCli(t,f,checkpoint,intercept){
   const requests=[];

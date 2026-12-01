@@ -1046,7 +1046,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
                     : a.runId && <button disabled={working} onClick={() => void readAttemptRun(a.runId!, a.revisionId, "正在查看这次尝试的记录。")}>查看第{a.attempt}次{preExecution?.action ?? "执行"} · {a.runId.slice(0,8)}</button>}
                 </li>;
               })}</ol>
-              <small>版本 {task.version} · {task.mode==="SYNTHETIC_MODEL"?"测试用量":"预算占用"} {task.usedTokens ?? 0} Token{task.mode==="SYNTHETIC_MODEL"?"":"（含未发送或未知结果的保留额度）"} · 结论仅对应当前代码版本</small>
+              <small>任务记录版本 {(displayedTask ?? task).version} · {task.mode==="SYNTHETIC_MODEL"?"测试用量":"预算占用"} {(displayedTask ?? task).usedTokens ?? 0} Token{task.mode==="SYNTHETIC_MODEL"?"":"（含未发送或未知结果的保留额度）"} · 结论仅对应当前代码版本</small>
               {task.developmentDrivers?.map(step => <p key={step.attempt}><small>
                 第 {step.attempt} 次 · 模型触发 {driverLabel(step.modelTrigger)}
                 {step.spark && <> · Spark 提交尝试 {step.spark.submissionTriggers.map(driverLabel).join("、")}</>}

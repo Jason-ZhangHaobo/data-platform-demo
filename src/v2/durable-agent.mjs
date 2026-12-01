@@ -117,7 +117,7 @@ export function publicDurableAgent(task) {
 export function createDurableSqlAgent({ store, project, runner, generator, persist,
   getContext, contextIds, contractId, resolveValidationFamily, assertModelBudget = () => {}, assertRunBudget = () => {}, assertExecutionScope = () => {},
   tokenBudget = 32000, requestTokenLimit = 12000, maxAttempts = 3, fundSqlStages = false,
-  now = Date.now, modelLeaseMs = 90000 }) {
+  now = Date.now, modelLeaseMs = 90000, waitForModel = start => start() }) {
   for (const value of [tokenBudget, requestTokenLimit, maxAttempts, modelLeaseMs])
     if (!Number.isSafeInteger(value) || value < 1) throw new Error("持久 Agent 配置不合法");
   if (!runner?.prepare || !runner?.submit || !runner?.read || !runner?.cancel)
@@ -262,7 +262,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     let generated;
     const modelStarted = now();
     try {
-      const work = Promise.resolve().then(() => {
+      const startModel = async () => {
         if (controller.signal.aborted || now() >= Date.parse(task.durable.leaseExpiresAt) || !ownedLease(task.id, token)) throw new Error("Model step no longer owned");
         if(task.clarification){try{assertSqlClarificationTask(get(task.id),{store,project});}catch{throw Object.assign(Error('原澄清依据已变化；没有发送模型请求'),{clarificationSourceChanged:true});}}
         if (task.fundPreparation) {
@@ -281,8 +281,10 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
           ...(!task.runId&&comparison?{repairComparison:comparison.summary}:{}),
           remainingBudget: reserved, signal: controller.signal,
           modelBudgetReservation: { taskId: task.id, attempt: task.attempts.length, leaseToken: token } });
-      });
-      generated = await Promise.race([work, interrupted]);
+      };
+      // Reacquire the request lane even when cancellation or the watchdog wins.
+      // Budget and source checks run synchronously before the lane can yield.
+      generated = await waitForModel(() => Promise.race([startModel(), interrupted]));
     } catch (error) {
       if (ownedLease(task.id, token)) {
         const current=get(task.id),deadline=Date.parse(current.durable?.leaseExpiresAt);
