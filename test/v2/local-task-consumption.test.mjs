@@ -36,7 +36,10 @@ test('local task consumption joins existing source and revoked-app receipts with
  assert.ok(entry.sourceVersions.every(v=>v.sourceKind==='AGENT'&&v.releaseId===release.id&&v.sourceReleaseRunId===run.id&&v.packageDigest===bundle.digest&&/^[a-f0-9]{64}$/.test(v.configHash)));
  assert.deepEqual([...new Set(entry.sourceVersions.flatMap(v=>v.fields))].sort(),['available_cash','client_id','holding_market_value','security_count','total_assets']);
  const unknown=await read({releaseId:randomUUID()});assert.equal(unknown.status,'PENDING');assert.equal(unknown.services.length,0);
- await assert.rejects(read({releaseId:release.id,batchId:run.id}),{status:422,code:"LOCAL_BATCH_SCOPE_UNSUPPORTED"});
+ const exactBatch=await read({releaseId:release.id,batchId:run.id});
+ assert.equal(exactBatch.sourceReleaseRunId,run.id);assert.equal(exactBatch.status,'VERIFIED');
+ assert.ok(exactBatch.services.every(item=>item.sourceRunIds.length===1&&item.sourceRunIds[0]===run.id));
+ await assert.rejects(read({releaseId:release.id,batchId:randomUUID()}),{status:409,code:"LOCAL_CONSUMPTION_SOURCE_MISMATCH"});
  await assert.rejects(read({agent:{...agent,status:'FAILED'}}),{status:409});
  for(const sourceKind of ['MANUAL','UNKNOWN'])await assert.rejects(read({agent:{...agent,sourceKind}}),{status:409});
  store.update('service_app',issued.application.id,PROJECT,{scope:'PRIVATE_CLOUD_TEST'});assert.equal((await read()).status,'PENDING');
@@ -51,6 +54,12 @@ test('local task consumption joins existing source and revoked-app receipts with
  const path=`http://127.0.0.1:${app.server.address().port}/api/v2/data-services/task-evidence?agent_task_id=${agent.id}&package_digest=${bundle.digest}`;
  const response=await fetch(path);assert.equal(response.status,200);assert.equal((await response.json()).status,'VERIFIED');
  const selected=await fetch(path+'&release_id='+release.id);assert.equal(selected.status,200);assert.equal((await selected.json()).releaseId,release.id);
+ const exactPath=path+'&release_id='+release.id+'&release_batch_id=';
+ assert.equal((await fetch(exactPath+run.id)).status,403);
+ store.update('agent',agent.id,PROJECT,{submittedBy:'local-engineer'});
+ const batch=await fetch(exactPath+run.id);assert.equal(batch.status,200);assert.equal((await batch.json()).sourceReleaseRunId,run.id);
+ assert.equal((await fetch(exactPath+run.id,{headers:{Authorization:'Bearer '+issued.token}})).status,403);
+ assert.equal((await fetch(exactPath+randomUUID())).status,409);
  const absent=await fetch(path+'&release_id='+randomUUID());assert.equal(absent.status,200);assert.equal((await absent.json()).status,'PENDING');
  for(const suffix of ['&release_id=invalid','&release_id='+release.id+'&release_id='+release.id,'&package_digest='+bundle.digest])assert.equal((await fetch(path+suffix)).status,422);
  assert.equal((await fetch(path+'&extra=not-supported')).status,422);
