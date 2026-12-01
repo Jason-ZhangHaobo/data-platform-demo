@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 import {inputEvidenceReaders} from '../src/v2/input-evidence.mjs';
 import { lstatSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { DatabaseSync } from 'node:sqlite';
 import { MetadataStore } from "../src/v2/store.mjs";
 import { BusinessQueryStore } from "../src/v2/data-services.mjs";
 import { ReportDataStore } from "../src/v2/reports.mjs";
+import { IngestionManager, LandingStore } from "../src/v2/ingestion.mjs";
 import { verifySavedSyncSqlLifecycle, verifySavedSyncSqlPackageInput } from "../src/v2/sync-sql-saved-lifecycle.mjs";
 
-const required = ["metadata", "business-snapshots", "report-snapshots", "source-csv", "package-file",
+const required = ["metadata", "business-snapshots", "report-snapshots", "package-file",
   "release-id", "package-digest", "agent-request-id"];
 const stores = [];
 const invalid = () => Object.assign(Error("SYNC_SAVED_ARGUMENTS_REQUIRED"), { code: "SYNC_SAVED_ARGUMENTS_REQUIRED" });
 try {
   const { values } = parseArgs({ options: {
     ...Object.fromEntries(required.map(key => [key, { type: "string" }])),
+    "source-csv": { type: "string" },
     lineage: { type: "string", multiple: true, default: [] },
     "consumption-only": { type: "boolean", default: false },
     "input-only": { type: "boolean", default: false },
@@ -27,8 +29,9 @@ try {
     "test-clock-unit-ms": { type: "string", default: "1000" },
   } });
   const consumptionOnly=values["consumption-only"],inputOnly=values['input-only'],evidenceFile=values['input-evidence'];
-  const selectedRequired=inputOnly?[...(evidenceFile===undefined?['metadata']:['input-evidence']),'source-csv','package-file','package-digest']:consumptionOnly?required.filter(key=>key!=="report-snapshots"):required;
+  const selectedRequired=inputOnly?[...(evidenceFile===undefined?['metadata']:['input-evidence','source-csv']),'package-file','package-digest']:consumptionOnly?required.filter(key=>key!=="report-snapshots"):required;
   if (evidenceFile!==undefined&&(!inputOnly||values.metadata!==undefined||values['landing-snapshots']!==undefined)||[...selectedRequired,"project","actor"].some(key => !values[key]?.trim()) ||
+      (!values['source-csv']?.trim()&&!values['landing-snapshots']?.trim()) ||
       (inputOnly ? consumptionOnly || ['business-snapshots','report-snapshots','release-id','agent-request-id'].some(key=>values[key]!==undefined) || values.lineage.length>0 || values['verify-quality']
         : consumptionOnly ? values["report-snapshots"]!==undefined || values.lineage.length>0 || values["verify-quality"]
         : values.lineage.length!==2) ||
@@ -46,16 +49,17 @@ try {
     if (!stat.isFile() || stat.size < 1 || stat.size > maxBytes) throw invalid();
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
   };
-  let readSnapshot;
+  let landingStore, readSnapshot;
   if(values['landing-snapshots']!==undefined){
-    if(!values['landing-snapshots'].trim()||!lstatSync(values['landing-snapshots']).isFile())throw invalid();
-    const db=new DatabaseSync(values['landing-snapshots'],{readOnly:true});
-    stores.push({db,close:()=>db.close()});db.exec('BEGIN');
-    readSnapshot=runId=>db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(runId);
+    landingStore=open(LandingStore,'landing-snapshots');
+    readSnapshot=runId=>landingStore.db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(runId);
   }
   const originalPackage=JSON.parse(text(values['package-file']));
   const readers=evidenceFile===undefined?{store:open(MetadataStore,'metadata'),readSnapshot}:inputEvidenceReaders(JSON.parse(text(evidenceFile)),{bundle:originalPackage,project:values.project,actor:values.actor});
-  const common={...readers,project:values.project,actor:values.actor,packageDigest:values['package-digest'],csv:text(values['source-csv'],5_000_000),originalPackage};
+  const ingestion=landingStore&&new IngestionManager({store:readers.store,landingStore,project:values.project,
+    fixtureRoot:dirname(values['landing-snapshots'])});
+  const common={...readers,project:values.project,actor:values.actor,packageDigest:values['package-digest'],
+    csv:values['source-csv']===undefined?undefined:text(values['source-csv'],5_000_000),originalPackage,ingestion};
   const result = inputOnly?verifySavedSyncSqlPackageInput(common):await verifySavedSyncSqlLifecycle({ ...common,
     businessStore: open(BusinessQueryStore,"business-snapshots"),
     ...(consumptionOnly ? {consumptionOnly} : {reportStore:open(ReportDataStore,"report-snapshots")}),

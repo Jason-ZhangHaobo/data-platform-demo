@@ -81,6 +81,13 @@ function verifyMysqlPackageInput({store, project, ingestion}, input, context) {
       ...(incremental?{retainedRows:archive.retainedRows}:{})}};
 }
 
+function verifyPackageInput({ read, store, project, ingestion, csv, readSnapshot }, input, context) {
+  if (read("offline_sync_task", input.taskId).sourceType === "SERVER_MYSQL")
+    return verifyMysqlPackageInput({ store, project, ingestion }, input, context);
+  requireEvidence(typeof csv === "string", "SOURCE_CSV_REQUIRED");
+  return verifySavedSyncSqlInput({ read, input, context, csv, readSnapshot });
+}
+
 // A package input check is usable before publication and never attests lifecycle completion.
 export function verifySavedSyncSqlPackageInput({store,project,actor,originalPackage,packageDigest,csv,readSnapshot,ingestion}) {
   requireEvidence(digest.test(packageDigest??'')&&typeof project==='string'&&project.length>0&&typeof actor==='string'&&actor.length>0,'SELECTION_INVALID');
@@ -88,9 +95,7 @@ export function verifySavedSyncSqlPackageInput({store,project,actor,originalPack
   requireEvidence(input?.actorId===actor,'AGENT_SOURCE_REQUIRED');
   requireEvidence(plan.source.projectId===project,'INPUT_PROJECT_CHANGED');
   const read=(kind,id)=>{const value=store.get(kind,id,project);requireEvidence(value?.id===id&&value.projectId===project,'RECORD_MISSING');return value;};
-  const origin = read('offline_sync_task',input.taskId).sourceType === 'SERVER_MYSQL'
-    ? verifyMysqlPackageInput({store,project,ingestion},input,plan.fixtures.context)
-    : verifySavedSyncSqlInput({read,input,context:plan.fixtures.context,csv,readSnapshot});
+  const origin = verifyPackageInput({read,store,project,ingestion,csv,readSnapshot},input,plan.fixtures.context);
   const result={protocol:'shuduo-saved-sync-sql-input/v1',status:'VERIFIED',scope:'LOCAL_SAVED_INPUT_ONLY',
     packageDigest,input:origin,
     provenance:{developmentMode:input.developmentMode,newSparkRuns:0,newModelCalls:0,cloudRequests:0,
@@ -192,10 +197,10 @@ export function verifySavedFrozenAssetQuality({ store, project, batch, proof, do
 }
 
 export async function verifySavedSyncSqlLifecycle({ store, businessStore, reportStore, project, actor,
-  releaseId, packageDigest, requestId, csv, originalPackage, lineages, qualityReceipts, readSnapshot, consumptionOnly = false, timeUnitMs = 1000 }) {
+  releaseId, packageDigest, requestId, csv, originalPackage, lineages, qualityReceipts, readSnapshot, ingestion, consumptionOnly = false, timeUnitMs = 1000 }) {
   requireEvidence(uuid.test(releaseId ?? "") && digest.test(packageDigest ?? "") &&
     typeof requestId === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(requestId) &&
-    typeof csv === "string" && (consumptionOnly || Array.isArray(lineages) && lineages.length === 2) &&
+    (consumptionOnly || Array.isArray(lineages) && lineages.length === 2) &&
     Number.isSafeInteger(timeUnitMs) && timeUnitMs >= 1, "SELECTION_INVALID");
   const read = (kind, id) => {
     const value = typeof id === "string" && store.get(kind, id, project);
@@ -216,7 +221,7 @@ export async function verifySavedSyncSqlLifecycle({ store, businessStore, report
     message: task.message, language: task.language, currentCode: task.initialSql, contextId: task.contextId, syncInput: selection,
   })) && task.mode === input.developmentMode && task.language === "SPARK_SQL" &&
     task.fullLifecycleE2E === false && source.requirement?.taskId === task.id, "REQUEST_CHANGED");
-  const origin = verifySavedSyncSqlInput({ read, input, context: plan.fixtures.context, csv, readSnapshot });
+  const origin = verifyPackageInput({read,store,project,ingestion,csv,readSnapshot},input,plan.fixtures.context);
   const trace = plan.order.map(({ id, kind }) => ({ id, kind, status: "SUCCEEDED" }));
   requireEvidence(same(rehearsal.workflowTrace, trace) && chronological(origin.finishedAt, task.createdAt,
     development.startedAt, development.finishedAt, rehearsal.startedAt, rehearsal.finishedAt, review.reviewedAt,

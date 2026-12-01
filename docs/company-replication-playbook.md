@@ -350,6 +350,27 @@ NODE
 
 通过时报告返回 `VERIFIED` 和 `LOCAL_SAVED_EVIDENCE`。复核器在内存重放 CSV 字段映射，检查冻结快照和原开发断言。它核对同包批准、双批监控、完整分页、固定接口版本、撤权历史及两份独立聚合报表，输出必要编号和摘要。缺失或错误的原件以非零退出码终止。两批记录属于同一发布，计分继续按正式 v3 固定案例独立记录。运行复核命令只读留存库，无需运行数舵服务、Spark 或模型。
 
+#### 核对 MySQL 留存归档
+
+如果交付包绑定 MySQL 持仓归档，把同一时点的原落地 SQLite 快照 `landing.sqlite` 与元数据、业务快照和报表快照一同交接。下列命令读取保存的原同步回执、字段映射和落地快照。复核全量或按键增量时沿用原归档验证，并核对同版本的两批消费和溯源文件。源库无需启动。
+
+```sh
+(
+  set -euC
+  umask 077
+  mkdir -p "$ACCEPTANCE_OUT"
+  node scripts/verify-saved-sync-sql-lifecycle.mjs \
+    --metadata "$SYNC_DIR/metadata.sqlite" --landing-snapshots "$SYNC_DIR/landing.sqlite" \
+    --business-snapshots "$SYNC_DIR/business.sqlite" --report-snapshots "$SYNC_DIR/reports.sqlite" \
+    --package-file "$SYNC_DIR/delivery-package.json" --release-id "$SYNC_RELEASE_ID" \
+    --package-digest "$SYNC_PACKAGE_DIGEST" --agent-request-id "$SYNC_AGENT_REQUEST_ID" \
+    --lineage "$SYNC_DIR/batch-1-lineage.json" --lineage "$SYNC_DIR/batch-2-lineage.json" \
+    > "$ACCEPTANCE_OUT/mysql-frozen-holdings.json"
+)
+```
+
+报告的 `input.proof.sourceType` 为 `SERVER_MYSQL`，`provenance.developmentMode` 保留真实模型或测试替身归因。此路径也适用于 `--input-only` 和 `--consumption-only`，两种模式仍各自使用对应的参数范围。MySQL 证明范围为原留存归档，实时源库覆盖率由另行验收记录。
+
 交接质量证据时，给同一命令加 `--verify-quality`，并将输出保存为 `frozen-holdings-quality.json`。每批从原平台库读取绑定原资产、批次、发布版本、同步快照和输出摘要的质量回执。复核器按同一版本规则用原批次输出独立重算通过与失败计数。有单独交接的质量回执 JSON 时，对每份追加 `--quality-receipt "$SYNC_DIR/batch-1-quality.json"`，最多两份。文件按其批次编号比对原库，顺序不限。未交接单独文件时仍可复核库内回执。
 
 | 退出码 | 质量复核结果 |
