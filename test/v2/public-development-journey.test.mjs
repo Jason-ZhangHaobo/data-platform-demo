@@ -182,7 +182,7 @@ test('first-case entry preflight optionally verifies the same-origin script from
 });
 
 async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredRequirement=false,stableOrigin=false,
-  queueTimeoutMs=180000,contextualModel=false,sqlForAttempt,fundProviderFixture=false}={}) {
+  queueTimeoutMs=180000,contextualModel=false,sqlForAttempt,fundProviderFixture=false,fundStagesFixture}={}) {
   const directory = mkdtempSync(join(tmpdir(), 'shuduo-pilot-journey-'));
   let now = Date.now(), app, store, base, cookie, csrf, cloudState, modelCalls = 0, jobCreates = 0, loseSubmission = false, modelFault=false;
   let loseArtifactAcknowledgement=false, loseWakeAcknowledgement=false, loseReleaseAcknowledgement=false,loseConsumptionAfter=undefined, packageWrites=0, warmWorkerReady=true;
@@ -268,7 +268,9 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
       const prompt=JSON.parse(JSON.parse(request.body).messages[1].content);
       const context=getContext(prompt.requirementBasis.contextId);
       const generated=await modelFixture({context,message:prompt.request,fundBasisDigest:prompt.requirementBasis.digest});
-      return Response.json({choices:[{message:{content:JSON.stringify(generated)}}],usage:generated.usage});
+      const reply=fundStagesFixture ? {...generated,sql:undefined,fundStages:fundStagesFixture} : generated;
+      if (fundStagesFixture) assert.ok(prompt.executionContract.fundStages);
+      return Response.json({choices:[{message:{content:JSON.stringify(reply)}}],usage:generated.usage});
     };
     app = createV2Server({ store, businessStore, root: directory, env, runner, agentWakeTransport, now: () => now, artifactStore,
       ingress: createFcIngress({publicHttpEnabled:true,publicReadOnly:env.V2_FC_PUBLIC_READ_ONLY==='true'}),
@@ -293,7 +295,7 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     objects.set(prepared.resultKey, JSON.stringify(createQueuedSparkResult(prepared.job,
       {...result,queueJobDigest},config,now)));
   };
-  async function executeCashWorker(prepared, useLocalSpark, stage) {
+  async function executeQueuedWorker(prepared, useLocalSpark, stage, expectedFundResult) {
     const eventsFor = key => queueEvents.filter(v => v.events[0].oss.object.key === key);
     const [jobEvent] = eventsFor(prepared.jobKey);
     assert.equal(eventsFor(prepared.jobKey).length,1);
@@ -305,9 +307,9 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
       queueConfig:{...config,pollMs:100},queueTransport:{...queueTransport,config:{bucket:env.OSS_BUCKET}}, now:()=>now,
       runner: async input => {
         runs++;
-        assert.equal(input.context.id,'cash-change');
+        assert.equal(input.context.id,expectedFundResult?.inputEvidence.contextId??'cash-change');
         assert.ok(input.testSql);
-        return useLocalSpark ? runSpark(input,{...runtimeConfig({}),artifactRoot:directory,retainArtifacts:false}) : fixtureSparkResult(input);
+        return useLocalSpark ? runSpark(input,{...runtimeConfig({}),artifactRoot:directory,retainArtifacts:false}) : expectedFundResult??fixtureSparkResult(input);
       },
     });
     await new Promise((ready,reject)=>{worker.server.once('error',reject);worker.server.listen(0,'127.0.0.1',ready);});
@@ -332,13 +334,17 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
       assert.equal(result.mainSqlExecuted,true);
       assert.equal(result.testSqlValidation?.passed,true);
       assert.equal(result.validation?.passed,true);
-      assert.equal(result.validation.regressions.length,5);
+      assert.equal(result.validation.regressions.length,expectedFundResult?1:5);
       assert.ok(result.validation.regressions.every(row=>row.passed));
-      assert.deepEqual(result.rows.toSorted((a,b)=>a.client_id.localeCompare(b.client_id)),cashChangeConsumerRows);
+      if (expectedFundResult) {
+        const ordered=rows=>rows.toSorted((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+        assert.deepEqual(ordered(result.rows),ordered(expectedFundResult.rows));
+      } else assert.deepEqual(result.rows.toSorted((a,b)=>a.client_id.localeCompare(b.client_id)),cashChangeConsumerRows);
       assert.equal(eventsFor(prepared.resultKey).length,1);
       t.diagnostic(JSON.stringify({workerStage:stage,worker:'PROJECT_OSS_EVENT_HANDLER',queueTransport:'LOCAL_IN_MEMORY',
         spark:useLocalSpark?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',jobDeliveries:2,executions:runs,resultObjects:1}));
-      return {event:eventsFor(prepared.resultKey)[0],workerResultDigest:sha256(JSON.stringify(result))};
+      return {event:eventsFor(prepared.resultKey)[0],workerResultDigest:sha256(JSON.stringify(result)),result,
+        restoreResult:()=>objects.set(prepared.resultKey,rawResult)};
     } finally {
       worker.server.closeAllConnections();
       await new Promise(resolve=>worker.server.close(resolve));
@@ -375,7 +381,7 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
   const login = await call('/auth/login', { email: env.V2_BOOTSTRAP_ADMIN_EMAIL, password: 'SyntheticJourney!2026' });
   assert.equal(login.status, 200); cookie = login.cookies.map(c => c.split(';')[0]).join('; '); csrf = login.body.csrfToken;
   t.after(async () => { await close(); rmSync(directory, { recursive: true, force: true }); });
-  return { call, complete, executeCashWorker, removeResult:prepared=>objects.delete(prepared.resultKey), resultEvent, env, wakes, directory, get base(){return base;}, restart: async () => { await close(); await open(); }, restartWithExpiredReadiness, expire: () => { now = Date.parse(env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT); }, expireWarmWorker:()=>{
+  return { call, complete, executeQueuedWorker, removeResult:prepared=>objects.delete(prepared.resultKey), resultEvent, env, wakes, directory, get base(){return base;}, restart: async () => { await close(); await open(); }, restartWithExpiredReadiness, expire: () => { now = Date.parse(env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT); }, expireWarmWorker:()=>{
     warmWorkerReady=false;
     runner.descriptor.healthVerified=false;
     runner.descriptor.publicWriteEnabled=false;
@@ -1547,7 +1553,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal(f.store.get('agent_delivery_task',stored.id,PROJECT).version,stored.version);
   let workerReceipt;
   if (cashChange) {
-    workerReceipt=await f.executeCashWorker(stored.remoteSubmission.prepared,measure || process.env.SHUDUO_TEST_LOCAL_SPARK_WORKER_REHEARSAL==='true','file-rehearsal');
+    workerReceipt=await f.executeQueuedWorker(stored.remoteSubmission.prepared,measure || process.env.SHUDUO_TEST_LOCAL_SPARK_WORKER_REHEARSAL==='true','file-rehearsal');
     event=workerReceipt.event;
   } else {
     f.complete(stored.remoteSubmission.prepared,undefined,'0'.repeat(64));
@@ -1856,7 +1862,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal((await f.privateCall(tick)).status,200);
     const prepared=f.store.get('release_run',batchId,PROJECT).remoteSubmission.prepared;
     if(cashChange){
-      const result=await f.executeCashWorker(prepared,measure||measureReopenedBatches,'publication-batch-'+(index+1));
+      const result=await f.executeQueuedWorker(prepared,measure||measureReopenedBatches,'publication-batch-'+(index+1));
       assert.equal((await f.privateCall(result.event)).body.state,'RELEASE_BATCH_SETTLED');
       assert.equal(f.store.get('release_run',batchId,PROJECT).workerResultDigest,result.workerResultDigest);
       assert.equal((await f.privateCall(result.event)).body.state,'RELEASE_BATCH_ALREADY_SETTLED');
@@ -3351,15 +3357,22 @@ test('an invited derived task progresses on original events after client disconn
   assert.equal(f.queueCounts().jobWriteAttempts,1);
 });
 
-async function fundPilotJourney(t,{publication=false}={}) {
-  const modelMode=publication?'LIVE_MODEL':'SYNTHETIC_MODEL';
-  const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true,fundProviderFixture:publication});
+async function fundPilotJourney(t,{publication=false,staged=false}={}) {
+  const modelMode=publication||staged?'LIVE_MODEL':'SYNTHETIC_MODEL';
+  const fundStagesFixture=staged?{
+    positionRows:"SELECT p.position_id, p.portfolio_id, p.fund_code, p.market_value FROM fund_positions p JOIN authorized_portfolios a ON p.portfolio_id=a.portfolio_id WHERE p.trade_date='{{trade_date}}' AND p.currency='CNY'",
+    allocationRows:"SELECT fund_code, underlying_id, asset_class, allocation_weight FROM fund_allocations WHERE trade_date='{{trade_date}}'",
+    coveredAmounts:"SELECT f.portfolio_id, w.asset_class, f.fund_value * w.weight AS amount FROM fund_values f JOIN category_weights w ON f.fund_code=w.fund_code",
+  }:undefined;
+  const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true,
+    fundProviderFixture:publication||staged,fundStagesFixture});
   const [otherId,contextId]=fundContextIds, context=getContext(contextId), other=getContext(otherId);
   const message='核对已登记交易日的组合敞口并保留未穿透余额', key=randomUUID();
   const basis=sqlRequirementBasis(message,context), binding=fundDeliveryBinding(contextId);
   const input={message,contextId,businessDate:context.businessDate,metrics:basis.metrics.map(metric=>metric.field)};
   const request=fundExecutionBody({input,requestId:key,basis});
   f.env.V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST=developmentRequestDigest(sha256(key),sha256(JSON.stringify(request)));
+  if(staged)f.env.V2_INVITED_FUND_SQL_STAGES='true';
   await f.restart();
   assert.equal((await f.call('/agent/fund-preparations',input,key)).status,403);
   f.env.V2_INVITED_FUND_DEVELOPMENT='true';
@@ -3387,8 +3400,24 @@ async function fundPilotJourney(t,{publication=false}={}) {
   assert.equal((await f.call('/agent/tasks',request,key)).body.id,created.body.id);
   const path='/agent/tasks/'+created.body.id;
   const advance=task=>f.call(path+'/advance',{expectedVersion:task.version});
+  if(staged){
+    assert.equal(created.body.fundSqlProtocol,'shuduo-fund-sql-stages/v1');
+    f.env.V2_INVITED_FUND_SQL_STAGES='false';
+    await f.restart();
+    assert.equal((await f.call('/agent/tasks',request,key)).body.id,created.body.id);
+  }
   const generated=await advance(created.body);
   assert.equal(generated.body.stage,'READY_FOR_RUN');
+  const revision=f.store.get('revision',generated.body.revisionId,PROJECT);
+  if(staged){
+    assert.equal(revision.fundSqlGeneration.basisDigest,basis.digest);
+    assert.equal(revision.fundSqlGeneration.sqlHash,revision.hash);
+    assert.equal(revision.hash,sha256(revision.sql));
+    f.store.update('revision',revision.id,PROJECT,{fundSqlGeneration:{...revision.fundSqlGeneration,stageDigest:'0'.repeat(64)}});
+    assert.equal((await advance(generated.body)).body.code,'FUND_SQL_GENERATION_CHANGED');
+    assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:0});
+    f.store.update('revision',revision.id,PROJECT,{fundSqlGeneration:revision.fundSqlGeneration});
+  }
   const waiting=await advance(generated.body);
   assert.equal(waiting.body.stage,'WAITING_FOR_RUN');
   const run=f.store.get('run',waiting.body.runId,PROJECT), queued=run.remoteSubmission.prepared;
@@ -3396,6 +3425,7 @@ async function fundPilotJourney(t,{publication=false}={}) {
   assert.equal(packet.context.businessDate,context.businessDate);
   assert.equal(packet.validationContexts[0].id,contextId);
   assert.match(packet.testSql,/Independent fund look-through assertions/);
+  assert.equal(packet.sql,revision.sql);
   const fixtureResult={status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,
     inputEvidence:{protocol:'shuduo-spark-execution-input/v1',scope:'MANAGER_SCOPED_REGISTERED_TABLES',
       contextId,inputHash:binding.inputHash,schemaHash:binding.schemaHash,tableCount:3},
@@ -3403,14 +3433,18 @@ async function fundPilotJourney(t,{publication=false}={}) {
   const assertionEvidence={protocol:'shuduo-securities-assertion-evidence/v1',verifierRevision:'fund-lookthrough-v1',contentHash:binding.assertionHash};
   fixtureResult.validation={passed:true,selectedPassed:true,assertionEvidence,
     regressions:[{contextId,passed:true,assertionEvidence,inputEvidence:fixtureResult.inputEvidence}]};
-  const result=process.env.SHUDUO_TEST_LOCAL_SPARK_INVITED_FUND==='true'
+  const realSpark=process.env.SHUDUO_TEST_LOCAL_SPARK_INVITED_FUND==='true';
+  const legacyResult=!staged&&realSpark
     ? await runSpark(packet,{...runtimeConfig({}),artifactRoot:f.directory,retainArtifacts:false}) : fixtureResult;
-  assert.equal(result.status,'SUCCEEDED');
-  t.diagnostic(`Spark ${result.engineVersion}, registered fund assertions, ${result.rows.length} rows, ${result.durationMs} ms`);
-  f.complete(queued,{...result,inputEvidence:{...result.inputEvidence,contextId:otherId}});
+  f.complete(queued,{...legacyResult,inputEvidence:{...legacyResult.inputEvidence,contextId:otherId}});
   assert.equal((await advance(waiting.body)).body.code,'REMOTE_SPARK_INVALID_RESULT');
   assert.equal(f.store.get('run',run.id,PROJECT).version,run.version);
-  f.complete(queued,result);
+  f.removeResult(queued);
+  const worker=staged ? await f.executeQueuedWorker(queued,realSpark,'fund-development',fixtureResult) : undefined;
+  const result=worker?.result??legacyResult;
+  assert.equal(result.status,'SUCCEEDED');
+  t.diagnostic(`Spark ${result.engineVersion}, registered fund assertions, ${result.rows.length} rows, ${result.durationMs} ms`);
+  if(!worker)f.complete(queued,result);
   await f.restart();
   const done=await advance(waiting.body);
   assert.equal(done.body.status,'SUCCEEDED',done.body.message);
@@ -3427,7 +3461,7 @@ async function fundPilotJourney(t,{publication=false}={}) {
   f.removeResult(queued);
   assert.ok((await prepare()).status>=400);
   assert.equal(f.store.list('delivery_package',PROJECT).length,0);
-  f.complete(queued,result);
+  if(worker)worker.restoreResult();else f.complete(queued,result);
   const adapter={request:async (route,options={})=>{
     const response=await f.call(route,options.body,options.idempotencyKey);
     if(response.status>=400)throw Object.assign(Error(response.body.message),{status:response.status});
@@ -3458,6 +3492,10 @@ async function fundPilotJourney(t,{publication=false}={}) {
   assert.equal(Object.keys(pack.files).length,8);
   assert.equal(pack.manifest.source.runId,run.id);
   assert.equal(pack.manifest.source.attribution.modelMode,modelMode);
+  if(staged){
+    assert.equal(pack.manifest.source.attribution.compilation.sqlHash,revision.hash);
+    assert.equal(pack.manifest.source.attribution.compilation.stageDigest,revision.fundSqlGeneration.stageDigest);
+  }
   assert.equal(pack.manifest.source.fundDevelopment.testSqlDigest,sha256(pack.files['tests.sql']));
   assert.equal(pack.manifest.source.fundDevelopment.jobDigest,sha256(queued.serialized));
   assert.equal(pack.manifest.source.fundDevelopment.resultDigest,f.store.get('run',run.id,PROJECT).workerResultDigest);
@@ -3477,6 +3515,8 @@ async function fundPilotJourney(t,{publication=false}={}) {
   assert.equal(rehearsalPayload.sql,pack.files['main.sql']);
   assert.equal(rehearsalPayload.testSql,pack.files['tests.sql']);
   const event=f.resultEvent(rehearsal.resultKey);
+  const fileWorker=staged ? await f.executeQueuedWorker(rehearsal,realSpark,'fund-file-rehearsal',fixtureResult) : undefined;
+  if(fileWorker)f.removeResult(rehearsal);
   f.expire();
   await f.restartWithExpiredReadiness();
   const resultBefore=f.queueCounts();
@@ -3484,9 +3524,9 @@ async function fundPilotJourney(t,{publication=false}={}) {
   f.complete(rehearsal,{...result,inputEvidence:{...result.inputEvidence,contextId:otherId}});
   assert.equal((await f.privateCall(event)).status,409);
   assert.equal(f.store.get('agent_delivery_task',pending.id,PROJECT).stage,'FILE_REHEARSAL_SUBMITTING');
-  const rehearsalResult=process.env.SHUDUO_TEST_LOCAL_SPARK_INVITED_FUND==='true'
-    ? await runSpark(rehearsalPayload,{...runtimeConfig({}),artifactRoot:f.directory,retainArtifacts:false}) : fixtureResult;
-  f.complete(rehearsal,rehearsalResult);
+  const rehearsalResult=fileWorker?.result??(realSpark
+    ? await runSpark(rehearsalPayload,{...runtimeConfig({}),artifactRoot:f.directory,retainArtifacts:false}) : fixtureResult);
+  if(fileWorker)fileWorker.restoreResult();else f.complete(rehearsal,rehearsalResult);
   assert.equal((await f.privateCall(event)).body.state,'REHEARSAL_SETTLED');
   assert.equal((await f.privateCall(event)).body.state,'REHEARSAL_ALREADY_SETTLED');
   assert.equal(f.queueCounts().jobWriteAttempts,resultBefore.jobWriteAttempts);
@@ -3527,6 +3567,27 @@ async function fundPilotJourney(t,{publication=false}={}) {
       revisionId:done.body.revisionId,runId:run.id,fundPreparation:done.body.fundPreparation,manual:false}};
 }
 test('invited fund pilot binds one original request, approved trade date and signed Spark output',t=>fundPilotJourney(t));
+test('invited staged fund preserves authored stages through signed Spark and cold delivery recovery',async t=>{
+  const {f,path,created,pack,run,context,verificationId,workflowSelection}=await fundPilotJourney(t,{staged:true});
+  const selector={sourceKind:'AGENT',sourceRunId:run.id,packageDigest:pack.digest,verificationId};
+  f.later(1000);
+  Object.assign(f.env,{V2_FC_PUBLIC_WRITE_SCOPE:'PUBLICATION_ONLY',V2_INVITED_FUND_PUBLICATION:'true',
+    V2_PUBLIC_PUBLICATION_STARTS_AT:new Date(f.now()-1000).toISOString(),
+    V2_PUBLIC_PUBLICATION_EXPIRES_AT:new Date(f.now()+600000).toISOString(),
+    V2_PUBLIC_PUBLICATION_TASK_ID:created.id,V2_PUBLIC_PUBLICATION_PACKAGE_DIGEST:pack.digest,
+    V2_PUBLIC_PUBLICATION_VERIFICATION_ID:verificationId,V2_PRIVATE_RELEASE_ENABLED:'true',
+    V2_PRIVATE_RELEASE_TRIGGER_NAMES:'shuduo-release-fictional-fund',V2_SCHEDULER_TICK_SECRET:'fictional-fund-authorization-1234567890'});
+  await f.restart();
+  const workflow=await checkedAgentWorkflow((await f.call(path+'/workflow')).body,workflowSelection);
+  const response=await f.call(publicationPreflightPath(created.id,selector));
+  assert.equal(response.status,200,response.body.message);
+  const review=await checkedCloudPublicationPreflight(response.body,workflow);
+  assert.equal(review.businessDate,context.businessDate);
+  assert.equal(review.plannedBatchCount,2);
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:2});
+  assert.equal(f.store.list('release_approval',PROJECT).length,0);
+  assert.equal(f.store.list('release',PROJECT).length,0);
+});
 
 async function fundReleaseJourney(t){
   const {f,context,otherId,path,created,pack,run,verificationId,fixtureResult,ownerViewHeaders,workflowSelection}

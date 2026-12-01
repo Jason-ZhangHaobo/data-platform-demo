@@ -89,3 +89,15 @@ ORDER BY e.portfolio_id, e.asset_class`;
   const source = { protocol: fundSqlStagesProtocol, basisDigest, stageDigest: digest(JSON.stringify(modelStages)), sqlHash: digest(sql) };
   return { sql, modelStages, source };
 }
+
+export function verifiedFundSqlGeneration(saved, sql, basisDigest) {
+  if (saved?.protocol !== fundSqlStagesProtocol || Object.keys(saved).length !== 5 ||
+      saved.basisDigest !== basisDigest) return;
+  try {
+    const compiled = compileFundSqlStages(saved.stages, basisDigest);
+    if (compiled.sql === sql && compiled.source.sqlHash === saved.sqlHash &&
+        compiled.source.stageDigest === saved.stageDigest) return compiled.source;
+  } catch {
+    // Invalid staged SQL must not be dispatched or included in a delivery.
+  }
+}

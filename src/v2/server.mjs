@@ -551,6 +551,7 @@ export function createV2Server(options = {}) {
   const durableAgent = env.V2_DURABLE_SQL_AGENT_ENABLED === "true"
     ? createDurableSqlAgent({ store, project: PROJECT, runner: durableDevelopment, generator,
       persist: persistDevelopment, getContext, contextIds, contractId: validationContractId, resolveValidationFamily:validationFamilyForContext,
+      fundSqlStages: fundPilotReady && env.V2_INVITED_FUND_SQL_STAGES === "true",
       assertModelBudget: () => { assertNewSpark(); budget.assertCanStartModel(); },
       assertRunBudget: () => { assertNewSpark(); budget.assertCanStartRemoteSpark(); },
       assertExecutionScope: assertTargetTask,
