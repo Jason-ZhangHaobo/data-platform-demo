@@ -4584,6 +4584,12 @@ test('original file and publication Worker failures settle read-only while unfin
       const partial=await readMonitor();
       assert.equal(partial.failureSettlement,'PENDING');
       assert.deepEqual(partial.batches.map(batch=>batch.workerResult),['CONFIRMED',undefined]);
+      const partialContinuation=await cli('v3-reconcile');
+      assert.equal(partialContinuation.publication.monitoringStatus,'NEEDS_ATTENTION');
+      assert.equal(partialContinuation.next,undefined);
+      assert.deepEqual(calls,[{method:'GET',path:'/auth/session'},{method:'GET',path:settledPath}]);
+      assert.equal(read().actions.publication.monitoringObservation.failureConfirmed,false);
+      assert.equal((await cli('v3-run')).cases[0].checkpointStage,'MONITORING_UNCONFIRMED');
       f.later(60001);
       const second=tick('b');
       assert.equal((await f.privateCall(second)).status,200);
@@ -4596,6 +4602,8 @@ test('original file and publication Worker failures settle read-only while unfin
       f.store.update('release_run',secondRun.id,PROJECT,{workerResultDigest:'e'.repeat(64)});
       await pending('PUBLICATION_FAILURE_NOT_SETTLED',settledPath);
       assert.equal((await readMonitor()).failureSettlement,'PENDING');
+      assert.equal((await cli('v3-reconcile')).next,undefined);
+      assert.equal(read().actions.publication.monitoringObservation.failureConfirmed,false);
       f.store.update('release_run',secondRun.id,PROJECT,{workerResultDigest:secondRun.workerResultDigest});
       const monitored=await readMonitor();
       assert.equal(monitored.failureSettlement,'CONFIRMED');
@@ -4606,7 +4614,27 @@ test('original file and publication Worker failures settle read-only while unfin
     f.env.V2_FC_PUBLIC_READ_ONLY='true';
     delete f.env.V2_FC_PUBLIC_WRITE_SCOPE;
     await f.restart();
-    const queues=f.queueCounts(), counts=f.counts(), checkpointBytes=readFileSync(checkpoint);
+    const queues=f.queueCounts(), counts=f.counts();
+    if (stage==='PUBLICATION') {
+      const continuation=await cli('v3-reconcile');
+      assert.deepEqual(continuation.next,{step:'FAILURE_SETTLEMENT',status:'HANDOFF_REQUIRED',
+        reason:'ORIGINAL_PUBLICATION_FAILURE_RECEIPT_REQUIRED'});
+      assert.deepEqual(calls,[{method:'GET',path:'/auth/session'},{method:'GET',path:settledPath}]);
+      assert.equal((await cli('v3-run')).cases[0].checkpointStage,'PUBLICATION_FAILURE_UNSETTLED');
+      assert.deepEqual(read().actions.publication.monitoringObservation.batches.map(batch=>batch.status),['FAILED','SUCCEEDED']);
+      const originalObservation=readFileSync(checkpoint);
+      assert.deepEqual((await cli('v3-reconcile')).next,continuation.next);
+      assert.deepEqual(readFileSync(checkpoint),originalObservation);
+      const source=f.store.get('release_run',settledIds[1],PROJECT);
+      f.store.update('release_run',source.id,PROJECT,{workerResultDigest:'e'.repeat(64)});
+      const contradictory=await cli('v3-reconcile');
+      assert.equal(contradictory.reason,'ORIGINAL_PUBLICATION_UNCONFIRMED');
+      assert.equal(contradictory.next,undefined);
+      assert.deepEqual(readFileSync(checkpoint),originalObservation);
+      f.store.update('release_run',source.id,PROJECT,{workerResultDigest:source.workerResultDigest});
+      assert.equal(existsSync(failureFile),false);
+    }
+    const checkpointBytes=readFileSync(checkpoint);
     if (stage==='PUBLICATION') t.mock.method(Date,'now',()=>f.now());
     const settled=await cli('v3-settle-failure',['--out-file',failureFile]);
     assert.equal(settled.status,'FAILURE_RECEIPT_SAVED');

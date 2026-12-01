@@ -779,7 +779,8 @@ function bindPublication(item, receipt) {
   const monitoring=receipt.monitoring;
   let verified;
   if (monitoring?.status==="VERIFIED") {
-    if (release.status!=="COMPLETED_CLOUD_TEST" || monitoring.health!=="HEALTHY" || monitoring.openAlertCount!==0 ||
+    if (action.monitoringObservation?.batches.some(batch=>batch.status==="FAILED") ||
+        release.status!=="COMPLETED_CLOUD_TEST" || monitoring.health!=="HEALTHY" || monitoring.openAlertCount!==0 ||
         !Array.isArray(monitoring.batches) || monitoring.batches.length!==2 ||
         new Set(monitoring.batches.map(batch=>batch?.eventId)).size!==2 ||
         !monitoring.batches.every((batch,index)=>batch?.batchId===runs[index].id && id(batch.eventId) &&
@@ -818,15 +819,22 @@ function bindPublication(item, receipt) {
   return saved;
 }
 
-function recordPendingMonitoring(item, publication) {
-  if (publication.monitoringStatus!=="PENDING") return true;
+function recordPublicationObservation(item, publication, receipt) {
   const action=item.actions.publication;
+  if (action.cancelled) return true;
+  const hasFailure=publication.monitoringStatus==="NEEDS_ATTENTION" && publication.batches.some(batch=>batch.status==="FAILED");
+  if (publication.monitoringStatus!=="PENDING" && !hasFailure) return true;
   const batches=publication.batches.map(({id,status,stage})=>({id,status,...(stage?{stage}:{})}));
+  const failure=hasFailure ? boundPublicationFailure(action,publication,receipt) : undefined;
+  const failureConfirmed=hasFailure ? Boolean(failure && validDownstreamFailure(item,failure)) : undefined;
   const prior=action.monitoringObservation;
+  const terminal=["SUCCEEDED","FAILED","CANCELLED","INTERRUPTED"];
   if (prior && (!validStoredPublicationObservation(prior,action) ||
-      prior.batches.some((row,index)=>row.status==="SUCCEEDED" && batches[index].status!=="SUCCEEDED"))) return false;
-  if (isDeepStrictEqual(prior?.batches,batches)) return true;
-  const observation={releaseId:publication.releaseId,observedAt:new Date().toISOString(),batches};
+      (prior.failureConfirmed && !failureConfirmed) ||
+      prior.batches.some((row,index)=>terminal.includes(row.status) && batches[index].status!==row.status))) return false;
+  if (prior?.failureConfirmed===failureConfirmed && isDeepStrictEqual(prior?.batches,batches)) return true;
+  const observation={releaseId:publication.releaseId,observedAt:new Date().toISOString(),batches,
+    ...(hasFailure?{failureConfirmed}:{})};
   if (!validStoredPublicationObservation(observation,action)) return false;
   action.monitoringObservation=observation;
   return true;
@@ -856,7 +864,7 @@ export async function submitCloudV3Publication(path,client,{reviewPath,billPath,
       }
       catch { return response("PENDING","ORIGINAL_PUBLICATION_UNCONFIRMED"); }
       const publication = bindPublication(item,receipt);
-      if (!publication || !recordPendingMonitoring(item,publication))
+      if (!publication || !recordPublicationObservation(item,publication,receipt))
         return response("PENDING","ORIGINAL_PUBLICATION_UNCONFIRMED");
       if (action.origin === "WORKBENCH" && publication.status === "COMPLETED_CLOUD_TEST" &&
           ["VERIFIED","NEEDS_ATTENTION"].includes(publication.monitoringStatus)) {
@@ -866,6 +874,8 @@ export async function submitCloudV3Publication(path,client,{reviewPath,billPath,
       }
       if (JSON.stringify(item) !== before) writeCheckpoint(path,state);
       return {...response("PUBLICATION_RECORDED"),publication,
+        ...(item.actions.publication.monitoringObservation?.failureConfirmed && publication.monitoringStatus==="NEEDS_ATTENTION" ?
+          {next:{step:"FAILURE_SETTLEMENT",status:"HANDOFF_REQUIRED",reason:"ORIGINAL_PUBLICATION_FAILURE_RECEIPT_REQUIRED"}} : {}),
         ...(action.origin==="WORKBENCH" && item.workbenchUsage ? {workbenchUsage:item.workbenchUsage} : {})};
     }
     if (action) return response("PENDING","INSPECT_ORIGINAL_PUBLICATION");
@@ -1099,6 +1109,15 @@ async function readOriginalCloudExecution({state,definition,item,action},client)
   return {view,execution};
 }
 
+function boundPublicationFailure(publication,saved,receipt) {
+  const batches=receipt?.settledFailure?.batches;
+  if (saved?.status!=="COMPLETED_CLOUD_TEST" || saved.monitoringStatus!=="NEEDS_ATTENTION" ||
+      !Array.isArray(batches) || batches.length!==saved.batches.length ||
+      !batches.every((batch,index)=>batch?.id===saved.batches[index].id && batch.status===saved.batches[index].status)) return;
+  return {kind:"PUBLICATION",releaseId:saved.releaseId,packageId:publication.packageId,packageDigest:publication.packageDigest,
+    verificationId:publication.verificationId,reviewDigest:publication.reviewDigest,batches};
+}
+
 async function readDownstreamFailure(item,client) {
   const {publication,delivery,rehearsal}=item.actions, copy=structuredClone(item);
   if (publication) {
@@ -1106,12 +1125,7 @@ async function readDownstreamFailure(item,client) {
     let receipt;
     try { receipt=await client.request(publicationRequestReceiptPath(item.taskId,publication.key)); }
     catch { return; }
-    const saved=bindPublication(copy,receipt), batches=receipt?.settledFailure?.batches;
-    if (saved?.status!=="COMPLETED_CLOUD_TEST" || saved.monitoringStatus!=="NEEDS_ATTENTION" ||
-        !Array.isArray(batches) || batches.length!==saved.batches.length ||
-        !batches.every((batch,index)=>batch?.id===saved.batches[index].id && batch.status===saved.batches[index].status)) return;
-    return {kind:"PUBLICATION",releaseId:saved.releaseId,packageId:publication.packageId,packageDigest:publication.packageDigest,
-      verificationId:publication.verificationId,reviewDigest:publication.reviewDigest,batches};
+    return boundPublicationFailure(publication,bindPublication(copy,receipt),receipt);
   }
   if (!rehearsal || delivery?.status!=="CONFIRMED" || !id(delivery.key) || !item.code ||
       !deliveryPreparationHashMatches(delivery.bodyHash,item.code)) return;

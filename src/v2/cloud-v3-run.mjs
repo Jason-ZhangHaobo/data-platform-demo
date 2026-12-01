@@ -420,6 +420,8 @@ function checkpointStage(state,item) {
       rehearsal?.status==="UNKNOWN" || rehearsal?.status==="SUBMITTING" ? "REHEARSAL_UNCONFIRMED" : "REHEARSAL_PENDING";
   if (!publication) return "REVIEW_PENDING";
   if (publication.status!=="CONFIRMED") return "PUBLICATION_UNCONFIRMED";
+  const failureConfirmed=publication.monitoringObservation?.failureConfirmed;
+  if (failureConfirmed!==undefined) return failureConfirmed ? "PUBLICATION_FAILURE_UNSETTLED" : "MONITORING_UNCONFIRMED";
   if (!publication.monitoring) return "MONITORING_PENDING";
   if (!validCloudV3Monitoring(publication)) return "MONITORING_UNCONFIRMED";
   const {missingBatchIds,unconfirmedBatchIds}=cloudV3ConsumptionReadiness(state,item);
@@ -451,7 +453,7 @@ function cloudV3CaseProgress(fullPlan,entries) {
       const phaseAttribution=cloudV3PhaseAttribution(existing.item,{approvalTimingVerified:validCloudV3ApprovalTiming(publication?.approvalTiming),
         verifiedCompletionScope:existing.completion?.scope});
       const evidenceScope=existing.completion?.scope;
-      const monitoringObservation=stage==="MONITORING_PENDING" && !existing.completion ? publication?.monitoringObservation : undefined;
+      const monitoringObservation=!existing.completion ? publication?.monitoringObservation : undefined;
       const directAutonomousOutcome=directAutonomousOutcomeFor({status,evidenceScope,phaseAttribution});
       return {...item,status,creationStatus:existing.item.actions.agent.status,phase:existing.item.phase,
         ...(existing.completion ? {evidenceScope:existing.completion.scope} : {checkpointStage:stage}),

@@ -80,10 +80,11 @@ const SqlContractScope = lazy(async () => ({ default: (await import("./SqlContra
 const AgentDevelopmentWorkbench = lazy(async () => ({ default: (await import("./AgentDevelopmentWorkbench")).AgentDevelopmentWorkbench }));
 const PythonWorkbench = lazy(async () => ({ default: (await import("./PythonWorkbench")).PythonWorkbench }));
 const CloudReadinessPanel = lazy(async () => ({ default: (await import("./CloudReadinessPanel")).CloudReadinessPanel }));
-const AuthDialog = lazy(async () => ({ default: (await import("./AuthDialog")).AuthDialog }));
-const AuthSessionControls = lazy(async () => ({default:(await import("./AuthDialog")).AuthSessionControls}));
-const ChangePasswordPanel = lazy(async () => ({ default: (await import("./AuthDialog")).ChangePasswordPanel }));
-const InvitationPanel = lazy(async () => ({ default: (await import("./AuthDialog")).InvitationPanel }));
+const loadAuth = () => import("./AuthDialog");
+const AuthDialog = lazy(() => loadAuth().then(module => ({ default: module.AuthDialog })));
+const AuthSessionControls = lazy(() => loadAuth().then(module => ({ default: module.AuthSessionControls })));
+const ChangePasswordPanel = lazy(() => loadAuth().then(module => ({ default: module.ChangePasswordPanel })));
+const InvitationPanel = lazy(() => loadAuth().then(module => ({ default: module.InvitationPanel })));
 // This marker narrows the UI only; proxy and application authorize requests.
 const privatePreview = Boolean(document.querySelector('meta[name="shuduo-private-preview"]'));
 let opening: typeof import("./AgentStartupPreview") | undefined;
