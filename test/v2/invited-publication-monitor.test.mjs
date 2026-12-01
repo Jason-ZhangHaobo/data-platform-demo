@@ -1,7 +1,20 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from '../../web/src/invited-publication-monitor.ts';
+import {invitedApprovalProgress,invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from '../../web/src/invited-publication-monitor.ts';
+
+test('an original approval retains a continuation or waits for its known queued event',()=>{
+  assert.equal(invitedApprovalProgress().action,'审阅并发布两个测试批次');
+  assert.equal(invitedApprovalProgress({}).action,'继续原批准');
+  const uncertain=invitedApprovalProgress({background:{state:'DELIVERY_UNKNOWN'}});
+  assert.equal(uncertain.action,'继续原批准');
+  assert.match(uncertain.notice,/送达待核对/);
+  assert.equal(uncertain.queued,false);
+  const queued=invitedApprovalProgress({background:{state:'QUEUED'}});
+  assert.equal(queued.action,undefined);
+  assert.match(queued.notice,/等待测试发布登记/);
+  assert.equal(shouldObserveInvitedPublication(undefined,queued.queued),true);
+});
 import {validationFamilyForContextId} from '../../web/src/validation-family.ts';
 
 test('registered, scheduled and independently monitored invited test releases remain distinct',()=>{

@@ -6,7 +6,7 @@ import {AgentPublicationApprovalActions} from './AgentPublicationApprovalActions
 import {AgentPublicationReview,publicationTargetMatches} from './AgentPublicationReview';
 import {InvitedPublicationBasis} from './InvitedPublicationBasis';
 import {checkedAgentPublication,checkedExactPublicationApproval,checkedExactPublicationReceipt,type Publication} from './agent-delivery-evidence-read';
-import {invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from './invited-publication-monitor';
+import {invitedApprovalProgress,invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from './invited-publication-monitor';
 import {checkedCloudPublicationPreflight,type CloudPublicationPreflight,type Workflow} from './agent-workflow-read';
 import {reviewAttestationsComplete} from './delivery-presentation';
 import {createPublicationReader} from './publication-read';
@@ -67,6 +67,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const [review,setReview]=useState<Review>(),[busy,setBusy]=useState(false),[section,setSection]=useState('');
   const [checked,setChecked]=useState<Record<string,boolean>>({}),[approval,setApproval]=useState<SavedApproval>();
   const evidenceButton=useRef<HTMLButtonElement|null>(null),reviewButton=useRef<HTMLButtonElement|null>(null);
+  const publicationHeading=useRef<HTMLHeadingElement>(null);
   const reviewHeading=useRef<HTMLHeadingElement>(null);
   useEffect(()=>{if(review)reviewHeading.current?.focus();},[review]);
   const mounted=useRef(false),opening=useRef(false);
@@ -81,7 +82,6 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
       publicationTargetMatches(window,exact)?window:undefined;
   }
   const closeReview=useCallback(()=>{setReview(undefined);setSection('');setChecked({});setApproval(undefined);},[]);
-  const dismiss=()=>{closeReview();requestAnimationFrame(()=>reviewButton.current?.focus());};
 
   const readSaved=useCallback(async():Promise<Saved>=>{
     setReading(true);
@@ -114,6 +114,12 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     return {history,approval:approved,requestFound};
   },[api,exact,packageId,revisionId,selector,taskId]);
   const load=useCallback(()=>reader.current?.refresh(),[]);
+  function dismiss(){
+    closeReview();
+    const original=invitedPublicationPin(location.href)?.approval;
+    if(original)void load();
+    requestAnimationFrame(()=>(original?publicationHeading.current:reviewButton.current)?.focus());
+  }
   useEffect(()=>{
     mounted.current=true;
     setSaved(undefined);
@@ -145,11 +151,11 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     if(closed)void load();
   },[closeReview,load,target?.startsAt,target?.expiresAt,target?.taskId,target?.packageDigest,target?.verificationId]);
 
-  const release=saved?.history.release,queued=approval?.background?.state==='QUEUED'||saved?.approval?.background?.state==='QUEUED';
+  const release=saved?.history.release,approvalProgress=invitedApprovalProgress(saved?.approval);
   const consumptionSource=useMemo(()=>release?{sourceKind:'AGENT' as const,scope:'PRIVATE_CLOUD_TEST' as const,
     taskId,revisionId,runId,packageDigest,releaseId:release.id}:undefined,[release?.id,taskId,revisionId,runId,packageDigest]);
   const monitor=saved&&invitedPublicationMonitor(saved.history);
-  const observe=shouldObserveInvitedPublication(saved?.history,queued);
+  const observe=shouldObserveInvitedPublication(saved?.history,approval?.background?.state==='QUEUED'||approvalProgress.queued);
   useEffect(()=>{
     if(!observe||readError)return;
     const delays=[4000,10000,20000,30000];let count=0,alive=true,timer:ReturnType<typeof setTimeout>|undefined;
@@ -193,13 +199,13 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   }
   const mayReview=Boolean(activeWindow()&&saved&&!release&&!reading&&!busy);
   return <section className="invited-publication" aria-label="测试发布与运行监控">
-    <header><h3><ShieldCheck size={17}/>测试发布与运行监控</h3><button type="button" className="button" disabled={reading||busy} onClick={()=>void load()}><RefreshCw size={14}/>刷新发布记录</button></header>
+    <header><h3 ref={publicationHeading} tabIndex={-1}><ShieldCheck size={17}/>测试发布与运行监控</h3><button type="button" className="button" disabled={reading||busy} onClick={()=>void load()}><RefreshCw size={14}/>刷新发布记录</button></header>
     {!saved&&!readError&&<p role="status">正在读取原发布记录…</p>}
     {error&&<p role="alert">{error}</p>}
     {readError&&<p role="alert">原发布监控暂未确认。{readError} 可刷新原记录。</p>}
     {release&&saved?<PublicationBatches history={saved.history} source={source} current={!readError}/>:saved&&!readError&&<>
-      {saved.approval?<p role="status">此版本的批准已保存{saved.approval.background?'，后台发布回执待核对':'，尚未发起测试发布'}。</p>:<p role="status">此包及演练暂无已登记发布。</p>}
-      {mayReview&&!review&&<button ref={reviewButton} type="button" className="button primary" onClick={()=>void openReview()}>审阅并发布两个测试批次</button>}
+      <p role="status">{reading?'正在核对原发布请求…':approvalProgress.notice}</p>
+      {mayReview&&!review&&approvalProgress.action&&<button ref={reviewButton} type="button" className="button primary" onClick={()=>void openReview()}>{approvalProgress.action}</button>}
       {!review&&!activeWindow()&&<p>{verified?'发布操作须进入此包及演练的受邀发布窗口。':'原开发或签名演练依据尚待核对。'}</p>}
     </>}
     {consumptionSource&&access.consumptionSupported&&!readError&&monitor?.complete&&monitor.pair&&<Suspense fallback={<p role="status">正在打开批次接口记录…</p>}>
