@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,4 +75,19 @@ test("CLI runs when invoked through a filesystem alias", t => {
   const result = execFileSync(process.execPath, [alias, "prepare", "--out", destination], { encoding: "utf8" });
   assert.equal(JSON.parse(result).sampleCount, 5);
   assert.equal(JSON.parse(readFileSync(join(destination, "manifest.json"))).classification, "SYNTHETIC");
+});
+
+test("workflow comparison rejects non-loopback and ambiguous model endpoints before recording a run", t => {
+  const out = join(rootFor(t), "comparison.json");
+  for (const endpoint of ["https://example.invalid:443/v1", "http://127.0.0.1:8080/v1",
+    "https://127.0.0.1:8080/v1?ignored=true", "https://127.0.0.1/v1"]) {
+    assert.throws(() => execFileSync(process.execPath,
+      ["scripts/compare-v2-developer-workflows.mjs", "--live-local-model", "--out", out], {
+        env: { PATH: process.env.PATH, V2_MODEL_BASE_URL: endpoint, V2_MODEL: "fictional-local",
+          DASHSCOPE_API_KEY: "fixture-credential-not-for-output" },
+        stdio: "pipe", timeout: 3000,
+      }), error => error.status === 1 && /explicit HTTPS loopback port/.test(String(error.stderr)) &&
+        !String(error.stderr).includes("fixture-credential-not-for-output"));
+    assert.equal(existsSync(out), false);
+  }
 });
