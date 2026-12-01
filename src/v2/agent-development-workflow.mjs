@@ -96,7 +96,7 @@ export function storedFundFileRehearsal(store, project, delivery, verification, 
 
 // Read-only evidence selection. A skipped repair may display only the exact
 // earlier failed run it references; this is never a delivery/publication source.
-export function resolveEvidenceSource(agent, read) {
+export function resolveEvidenceSource(agent, read, { allowLocal = false } = {}) {
   const attempt = agent.attempts?.at(-1), code = "AGENT_SQL_UNCHANGED_AFTER_FAILURE";
   const retained = agent.code === code || attempt?.code === code || attempt?.status === "NO_SQL_CHANGE";
   if (!retained) return {
@@ -105,13 +105,14 @@ export function resolveEvidenceSource(agent, read) {
     retainedFailure: false,
   };
   const invalid = () => Object.assign(fail(409, "原失败证据与当前任务不一致，请核对保留的版本和批次；不会重新执行或准备交付"), {code: "AGENT_RETAINED_FAILURE_SOURCE_INVALID"});
-  if (agent.status !== "FAILED" || agent.executionMode !== "DURABLE_SQL_AGENT_V1" || agent.language !== "SPARK_SQL" ||
+  const local = allowLocal && agent.executionMode === undefined;
+  if (agent.status !== "FAILED" || (!local && agent.executionMode !== "DURABLE_SQL_AGENT_V1") || agent.language !== "SPARK_SQL" ||
       agent.code !== code || attempt?.status !== "NO_SQL_CHANGE" || attempt.code !== code || attempt.computationSkipped !== true ||
       attempt.runId !== undefined || attempt.revisionId !== undefined ||
       typeof attempt.sourceRunId !== "string" || attempt.sourceRunId !== agent.runId ||
       typeof attempt.sourceRevisionId !== "string" || attempt.sourceRevisionId !== agent.revisionId) throw invalid();
   if (attempt.sourceKind === "EXPLICIT_FAILED_RUN") {
-    if (agent.sourceRunId !== attempt.sourceRunId || agent.attempts.slice(0,-1).some(item=>item.runId!==undefined)) throw invalid();
+    if (local || agent.sourceRunId !== attempt.sourceRunId || agent.attempts.slice(0,-1).some(item=>item.runId!==undefined)) throw invalid();
     let source;
     try { source=resolveExplicitSqlRepairSource({sourceRunId:agent.sourceRunId,actorId:agent.submittedBy,contextId:agent.contextId,currentSql:agent.sql,project:agent.projectId,read}); }
     catch { throw invalid(); }
@@ -121,11 +122,14 @@ export function resolveEvidenceSource(agent, read) {
   if (attempt.sourceKind !== undefined) throw invalid();
   const previous = agent.attempts.slice(0, -1).findLast(item => item.runId === attempt.sourceRunId && item.revisionId === attempt.sourceRevisionId);
   const run = read("run", attempt.sourceRunId), revision = read("revision", attempt.sourceRevisionId);
+  const executionMatches = local
+    ? run?.status === "VALIDATION_FAILED" && run.validation?.passed === false && run.remoteSubmission === undefined
+    : run?.remoteSubmission?.prepared?.job?.jobId === run?.id;
   if (!previous || !["FAILED", "VALIDATION_FAILED"].includes(previous.status) || previous.computationSkipped === true ||
       run?.status !== previous.status || run.agentTaskId !== agent.id || run.contextId !== agent.contextId ||
       run.revisionId !== revision?.id || revision?.contextId !== agent.contextId || revision.author !== agent.submittedBy ||
       typeof revision.sql !== "string" || revision.sql !== agent.sql || run.revisionHash !== revision.hash || hash(revision.sql) !== revision.hash ||
-      run.engine !== "Apache Spark" || run.testDouble === true || run.remoteSubmission?.prepared?.job?.jobId !== run.id ||
+      run.engine !== "Apache Spark" || run.testDouble === true || !executionMatches ||
       (run.status === "VALIDATION_FAILED" && run.mainSqlExecuted !== true) ||
       typeof agent.validationContractId !== "string" || run.validationContractId !== agent.validationContractId) throw invalid();
   return {revision, run, retainedFailure: true, sourceKind:"TASK_FAILED_RUN"};

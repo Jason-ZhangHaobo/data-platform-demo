@@ -6809,7 +6809,9 @@ export function createV2Server(options = {}) {
         }
         const agent = get("agent", developmentWorkflow[1]);
         requireDurableAgentOwner(agent, req);
-        const source = resolveEvidenceSource(agent, get), revision = source.revision;
+        const source = resolveEvidenceSource(agent, get, {
+          allowLocal: localClassicSpark && !options.ingress && isLoopbackRequest(req),
+        }), revision = source.revision;
         const requestedId=invitedDelivery?null:url.searchParams.get('deliveryId'),requestedRequest=invitedDelivery?null:url.searchParams.get('requestId');
         const selectedValue=requestedId??requestedRequest;
         if(!invitedDelivery&&url.searchParams.size&&(!selectedValue||url.searchParams.size!==1||!(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/).test(selectedValue)||[...url.searchParams.keys()].some(k=>!['deliveryId','requestId'].includes(k))))throw fail(422,'交付回读须使用唯一交付或请求UUID');
@@ -8015,6 +8017,7 @@ export function createV2Server(options = {}) {
         );
         const task = get("agent", dedup.id);
         requireDurableAgentOwner(task, req);
+        const retainLocalValidationFailure = localClassicSpark && !options.ingress && isLoopbackRequest(req);
         if (!dedup.replayed)
           schedule("agent", task, async (signal) => {
             if (language === "PYTHON") {
@@ -8275,6 +8278,21 @@ export function createV2Server(options = {}) {
                   attempts: [...latest.attempts, {
                     attempt, status: code, code, model: generated.model, usage: generated.usage, computationSkipped: true,
                   }],
+                  finishedAt: new Date().toISOString(),
+                });
+                return;
+              }
+              if (!fundPreparation && retainLocalValidationFailure && attempt > 1 && feedbackRun?.status === "VALIDATION_FAILED" &&
+                  feedbackRun.engine === "Apache Spark" && feedbackRun.mainSqlExecuted === true && feedbackRun.testDouble !== true &&
+                  feedbackRun.validation?.passed === false && feedbackRun.validationContractId === task.validationContractId &&
+                  sameSqlIgnoringLayout(generated.sql, sql)) {
+                const latest = get("agent", task.id), code = "AGENT_SQL_UNCHANGED_AFTER_FAILURE";
+                store.update("agent", task.id, PROJECT, {
+                  status: "FAILED", stage: "FAILED", code, usedTokens,
+                  error: "模型未修改原失败 SQL，已保留业务校验失败的版本和批次。",
+                  attempts: [...latest.attempts, { attempt, status: "NO_SQL_CHANGE", code,
+                    sourceRevisionId: feedbackRun.revisionId, sourceRunId: feedbackRun.id, computationSkipped: true,
+                    model: generated.model, usage: generated.usage }],
                   finishedAt: new Date().toISOString(),
                 });
                 return;

@@ -5,13 +5,65 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {MetadataStore} from "../../src/v2/store.mjs";
 import {resolveEvidenceSource,developmentVerificationReport} from "../../src/v2/agent-development-workflow.mjs";
-import {getContext,referenceSql,contextIds,validationContractId} from "../../src/v2/context.mjs";
+import {getContext,referenceSql,contextIds,validationContractId,validationFamilyForContext} from "../../src/v2/context.mjs";
 import {createPasswordHash} from "../../src/v2/auth.mjs";
 import {sha256} from "../../src/v2/delivery.mjs";
 import {createV2Server,PROJECT} from "../../src/v2/server.mjs";
 
 // Only synthetic persistent records and loopback HTTP; no model or Spark.
 const code="AGENT_SQL_UNCHANGED_AFTER_FAILURE",password="SyntheticPassword!2026";
+
+test("local Agent preserves the first failed validation when a repair only changes SQL layout",async t=>{
+  const root=mkdtempSync(join(tmpdir(),"shuduo-repeat-validation-"));
+  const store=new MetadataStore(":memory:");
+  const contextId="stock-cash-cash-only-client", family=validationFamilyForContext(contextId);
+  const sql="SELECT client_id FROM accounts";
+  let submissions=0,modelCalls=0;
+  const app=createV2Server({root,store,env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"LOCAL_TIMER"},
+    generator:async()=>({sql:++modelCalls===1?sql:"\n"+sql+"  ",model:"synthetic-fixture",usage:{total_tokens:4}}),
+    runner:async()=>{submissions++;return {status:"VALIDATION_FAILED",engine:"Apache Spark",mainSqlExecuted:true,
+      validation:{passed:false,issues:["Fictional independent failure"],
+        regressions:family.contextIds.map(id=>({contextId:id,passed:false,issues:[]}))}};},
+  });
+  await new Promise(resolve=>app.server.listen(0,"127.0.0.1",resolve));
+  t.after(async()=>{app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));store.close();rmSync(root,{recursive:true,force:true});});
+  const origin=`http://127.0.0.1:${app.server.address().port}/api/v2`;
+  const call=async(path,body)=>{
+    const response=await fetch(origin+path,{method:body===undefined?"GET":"POST",
+      headers:{"content-type":"application/json","x-shuduo-client":"cli","idempotency-key":"local-unchanged"},
+      ...(body===undefined?{}:{body:JSON.stringify(body)})});
+    return {status:response.status,value:await response.json()};
+  };
+  const created=await call("/agent/tasks",{message:"核对虚构股票和现金",contextId,sql});
+  assert.equal(created.status,202);
+  const path="/agent/tasks/"+created.value.id;
+  let task;
+  for(let i=0;i<70;i++){
+    task=(await call(path)).value;
+    if(task.status==="FAILED")break;
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.equal(task.code,code);
+  assert.equal(task.usedTokens,8);
+  assert.equal(modelCalls,2);
+  assert.equal(submissions,1);
+  const [first,skipped]=task.attempts;
+  assert.equal(first.status,"VALIDATION_FAILED");
+  assert.equal(skipped.status,"NO_SQL_CHANGE");
+  assert.equal(skipped.sourceRunId,first.runId);
+  assert.equal(skipped.sourceRevisionId,first.revisionId);
+  assert.equal(skipped.computationSkipped,true);
+  assert.equal(store.list("revision",PROJECT).length,1);
+  assert.equal(store.list("run",PROJECT).length,1);
+  const workflow=await call(path+"/workflow");
+  assert.equal(workflow.status,200);
+  assert.equal(workflow.value.report.runId,first.runId);
+  assert.equal(workflow.value.report.status,"NEEDS_ATTENTION");
+  assert.equal(workflow.value.publication.available,false);
+  assert.equal((await call(path+"/prepare-delivery",{})).status,409);
+  assert.equal(store.list("delivery_package",PROJECT).length,0);
+});
+
 function fixture(t){
   const store=new MetadataStore(":memory:"),root=mkdtempSync(join(tmpdir(),"shuduo-retained-failure-"));
   t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});
