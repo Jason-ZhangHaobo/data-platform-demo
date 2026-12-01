@@ -93,6 +93,11 @@ test("SQL schema can bind provider output to the selected contract while preserv
     assert.deepEqual(development.properties.sql, { type: "string", minLength: 6 });
     assert.equal(clarified.kind.const, "CLARIFICATION_REQUIRED");
     assert.equal(clarified.basisDigest.const, developed.basisDigest.const);
+    const questionShape = new RegExp(clarified.question.pattern, "u");
+    assert.match("请补充每日行情，还是先按已登记口径继续？", questionShape);
+    assert.doesNotMatch("您提供的表结构仅包含单个", questionShape);
+    assert.doesNotMatch("范围是什么？日期是哪天？", questionShape);
+    assert.match(prompt.requirementResponse.clarification.question, /可直接回答的完整短问句/);
     assert.deepEqual(clarification.properties.sql, { type: "null" });
     assert.ok(prompt.context.tables.every(table => !Object.hasOwn(table, "rows")));
     return Response.json({ choices: [{ message: { content: JSON.stringify({
