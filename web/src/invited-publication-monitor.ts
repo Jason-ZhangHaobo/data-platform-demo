@@ -1,6 +1,13 @@
 import {reviewedBatchPair,type Publication} from './agent-delivery-evidence-read.ts';
 import {validationFamilyForContextId} from './validation-family.ts';
 
+export function invitedApprovalProgress(approval?:{background?:{state:string}}):{notice:string;action?:string;queued:boolean}{
+  if(!approval)return {notice:'此包及演练暂无已登记发布。',action:'审阅并发布两个测试批次',queued:false};
+  if(approval.background?.state==='QUEUED')return {notice:'原批准已委托后台，正在等待测试发布登记。',queued:true};
+  return {notice:approval.background?'原批准已保存，后台事件送达待核对。':'原批准已保存，尚未发起测试发布。',
+    action:'继续原批准',queued:false};
+}
+
 export function shouldObserveInvitedPublication(history:Publication|undefined,approvalQueued:boolean) {
   if(!history?.release)return approvalQueued;
   return ['WAITING_SCHEDULER','RUNNING_CLOUD_TEST','ACTIVE_CLOUD_TEST'].includes(history.release.status) &&
