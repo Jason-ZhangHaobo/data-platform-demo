@@ -60,6 +60,51 @@ test('the HTML opening script switches canonical public fixtures without fetchin
   assert.equal(run(base,true).displayed,false);
 });
 
+test('the entry guard distinguishes slow loading from a failed app script before React mounts',()=>{
+  const script=readFileSync(new URL('../../web/workbench-entry-recovery.js',import.meta.url),'utf8');
+  const node=()=>{
+    const item={children:[],style:{},dataset:{},attributes:{},events:{},textContent:'',
+      setAttribute:(key,value)=>{item.attributes[key]=value;},
+      addEventListener:(event,listener)=>{item.events[event]=listener;},
+      append:(...nodes)=>{for(const child of nodes){child.remove();item.children.push(child);child.parentElement=item;}},
+      remove:()=>{if(item.parentElement){item.parentElement.children=item.parentElement.children.filter(child=>child!==item);delete item.parentElement;}},
+    };
+    return item;
+  };
+  let refresh,timeout,assetError,root,reloads=0,disconnected=false,timerCleared=false;
+  const document={
+    documentElement:{},getElementById:id=>id==='root'?root:undefined,createElement:node,
+    addEventListener:(event,listener,capture)=>{assert.equal(event,'error');assert.equal(capture,true);assetError=listener;},
+    removeEventListener:(event,listener,capture)=>{assert.equal(event,'error');assert.equal(listener,assetError);assert.equal(capture,true);},
+  };
+  function MutationObserver(update){refresh=update;this.observe=()=>{};this.disconnect=()=>{disconnected=true;};}
+  runInNewContext(script,{document,MutationObserver,location:{reload:()=>reloads++},
+    setTimeout:(run,ms)=>{assert.equal(ms,6000);timeout=run;return 1;},clearTimeout:()=>{timerCleared=true;}});
+  assetError({target:{id:'unrelated-style'}});
+  root=node();root.querySelector=()=>undefined;
+  refresh();
+  assert.equal(root.children.length,0);
+  timeout();
+  const [recovery]=root.children,[message,button]=recovery.children;
+  assert.match(message.textContent,/加载时间较长/);
+  assetError({target:{id:'shuduo-workbench-entry'}});
+  assert.equal(root.children.length,1);
+  assert.match(message.textContent,/资源未能加载/);
+  assert.equal(reloads,0);
+  button.events.click();
+  assert.equal(reloads,1);
+  const preview=node(),status=node();
+  root.append(preview);root.querySelector=()=>preview;preview.querySelector=()=>status;
+  refresh();
+  assert.equal(recovery.parentElement,preview);
+  assert.equal(status.textContent,'公开样例可继续使用。');
+  root.append(node());
+  refresh();
+  assert.equal(recovery.parentElement,undefined);
+  assert.equal(disconnected,true);
+  assert.equal(timerCleared,true);
+});
+
 test('identity and status become usable while historical inputs are still pending or later fail',async()=>{
   const pending=deferred(),coreEvents=[],legacyEvents=[],requests=[];
   const read=path=>{requests.push(path);return path==='/status'?Promise.resolve(status):path==='/auth/session'?Promise.resolve(session('user-a')):pending.promise;};
