@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {invitedRehearsalStatus,invitedDeliveryWriteWindow} from '../../web/src/invited-delivery-state.ts';
+import {invitedRehearsalAction,invitedRehearsalStatus,invitedDeliveryWriteWindow} from '../../web/src/invited-delivery-state.ts';
 import {pinInvitedDelivery,pinInvitedPublication,invitedPublicationPin,invitedEditorSource,invitedEditorLocation,invitedTaskSelection} from '../../web/src/invited-task-location.ts';
 import {validationFamilyForContextId} from '../../web/src/validation-family.ts';
 
@@ -37,6 +37,22 @@ test('unknown preparation and rehearsal stay on the original version after a col
     q=>q.append('invited_package_request',other),q=>q.set('change_request',other)]){
     const url=new URL(rehearsal.href);mutate(url.searchParams);assert.equal(invitedTaskSelection(url.href),null);
   }
+});
+
+test('an interrupted invitation can actively resume the same package before the original rehearsal is reserved',()=>{
+  const bundle={id:randomUUID(),digest:'a'.repeat(64)};
+  const delivery={stage:'PACKAGE_READY',sourcePinned:true,packageId:bundle.id,packageDigest:bundle.digest};
+  const workflow={delivery,package:bundle,backgroundRehearsalAvailable:true};
+  assert.equal(invitedRehearsalAction(workflow,false),'START');
+  assert.equal(invitedRehearsalAction(workflow,true),'RESUME');
+  const withWake=state=>({...workflow,delivery:{...delivery,rehearsalBackground:{wakeId:randomUUID(),state}}});
+  assert.equal(invitedRehearsalAction(withWake('DELIVERY_UNKNOWN'),true),'RESUME');
+  for(const unavailable of [undefined,{...workflow,backgroundRehearsalAvailable:undefined},
+    {...workflow,delivery:{...delivery,packageDigest:'0'.repeat(64)}},
+    {...workflow,delivery:{...delivery,sourcePinned:false}},
+    {...workflow,delivery:{...delivery,verificationId:randomUUID()}},
+    {...workflow,verification:{id:randomUUID()}},withWake('QUEUED'),withWake('BATCH_RESERVED')])
+    assert.equal(invitedRehearsalAction(unavailable,true),undefined);
 });
 
 test('a completed Spark record needs the original signed evidence and the full regression family to show verified',()=>{

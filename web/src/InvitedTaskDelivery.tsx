@@ -5,7 +5,7 @@ import {checkedAgentWorkflow,exactDeliveryAdvance,type Delivery,type Workflow} f
 import {DeliveryFilePreview} from './DeliveryFilePreview';
 import {requestTextDownload} from './EvidenceDownload';
 import {settlementLabel} from './rehearsal-result-check';
-import {invitedDeliveryWriteWindow,invitedRehearsalStatus} from './invited-delivery-state';
+import {invitedDeliveryWriteWindow,invitedRehearsalAction,invitedRehearsalStatus} from './invited-delivery-state';
 import {pinInvitedDelivery,type InvitedEditorSource} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import './agent-development.css';
@@ -72,8 +72,7 @@ export default function InvitedTaskDelivery({source,api,access,verified,testSour
   const mayWrite=verified&&invitedDeliveryWriteWindow(access,taskId);
   const canPrepare=Boolean(mayWrite && workflow?.report.status==='PASSED' && workflow.preparationSource &&
     (!delivery||delivery.stage==='PACKAGE_PERSISTING'&&receipt?.requestFound));
-  const canRehearse=Boolean(mayWrite && workflow?.backgroundRehearsalAvailable && bundle && delivery?.sourcePinned &&
-    delivery.stage==='PACKAGE_READY' && !delivery.verificationId && !delivery.rehearsalBackground && !scheduledHere);
+  const rehearsalAction=mayWrite?invitedRehearsalAction(workflow,scheduledHere):undefined;
   const observing=Boolean(delivery?.rehearsalBackground||result||scheduledHere);
   useEffect(()=>{
     if(working||!workflow||!observing||!delivery||!['QUEUED','RUNNING'].includes(delivery.status)||error)return;
@@ -90,7 +89,7 @@ export default function InvitedTaskDelivery({source,api,access,verified,testSour
 
   async function act(action:'prepare'|'rehearse'){
     if(!receipt||reading||flight.current||!latest.current.verified||!invitedDeliveryWriteWindow(latest.current.access,taskId)||
-      (action==='prepare'?!canPrepare:!canRehearse))return;
+      (action==='prepare'?!canPrepare:!rehearsalAction))return;
     flight.current=true;setWorking(true);setError('');readEpoch.current++;
     try{
       if(action==='prepare'){
@@ -118,15 +117,19 @@ export default function InvitedTaskDelivery({source,api,access,verified,testSour
     {!receipt&&!error&&<p role="status">正在读取此版本的交付记录…</p>}
     {error&&<p role="alert">{error}</p>}
     {workflow&&<><p role="status">{invitedRehearsalStatus(workflow,scheduledHere)}</p>
+      {rehearsalAction==='RESUME'&&<>
+        <p>已核对原交付包。继续委托将沿用同一版本，服务端会核对并去重原请求。</p>
+        <button type="button" className="button primary" disabled={working||reading} onClick={()=>void act('rehearse')}>继续原演练委托</button>
+      </>}
       {testSource&&!bundle&&<p>此任务使用测试执行来源。生成受邀交付包需要核实原模型及 Spark 的开发记录。</p>}
       {canPrepare&&<button type="button" className="button primary" disabled={working||reading} onClick={()=>void act('prepare')}>
         {preparedHere?'按原请求准备文件':'生成八份交付文件'}</button>}
       {verified&&!bundle&&!canPrepare&&<p>{mayWrite?'此版本尚无可用的交付准备依据。':'在原任务可写的受邀开发窗口可准备文件。'}</p>}
       {bundle&&<><DeliveryFilePreview key={bundle.digest} bundle={bundle} current onDownload={(name,body)=>requestTextDownload(name,body,'text/plain;charset=utf-8')}/>
         <div className="invited-delivery-actions"><button type="button" className="button" onClick={download}><Download size={14}/>下载版本化交付包</button>
-          {canRehearse&&<button type="button" className="button primary" disabled={working||reading} onClick={()=>void act('rehearse')}>委托一次 Spark 文件演练</button>}</div>
+          {rehearsalAction==='START'&&<button type="button" className="button primary" disabled={working||reading} onClick={()=>void act('rehearse')}>委托一次 Spark 文件演练</button>}</div>
         {downloadNotice&&<small role="status">{downloadNotice}</small>}
-        {canRehearse&&<p>演练将用 Spark 执行此包的加工 SQL 和测试 SQL。</p>}</>}
+        {rehearsalAction==='START'&&<p>演练将用 Spark 执行此包的加工 SQL 和测试 SQL。</p>}</>}
       {result&&<dl className="invited-rehearsal" aria-label="文件演练记录">
         <div><dt>演练批次</dt><dd><code>{result.id}</code></dd></div>
         {result.engine&&<div><dt>执行引擎</dt><dd>{result.engine} {result.engineVersion}</dd></div>}
