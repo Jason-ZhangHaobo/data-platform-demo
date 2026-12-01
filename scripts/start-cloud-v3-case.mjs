@@ -169,9 +169,13 @@ async function readDerivationBody(client,definition,source) {
     derivation:agentContextDerivationRequest(source)});
 }
 
-export async function prepareCloudV3Next(path,client,{firstPath,completionPath,recordsPath,reviewedSource}={}) {
-  if (!isAbsolute(path ?? "") || existsSync(path) || !sourceRevision(reviewedSource))
-    stop("须提供尚不存在的续接检查点和已审阅源码版本");
+export async function prepareCloudV3Next(path,client,options={}) {
+  if (!isAbsolute(path ?? "") || !sourceRevision(options.reviewedSource))
+    stop("须提供续接检查点的绝对路径和已审阅源码版本");
+  return withCloudCheckpoint(path,()=>prepareNextCase(path,client,options),{reconcile:true});
+}
+
+async function prepareNextCase(path,client,{firstPath,completionPath,recordsPath,reviewedSource}) {
   const {original,fullPlan,entries,approvals,reserveCny,usageFloor}=readCloudV3Cases(firstPath,{completionPath,recordsPath});
   const {state:first}=original, parent=entries.at(-1);
   const base=new URL(normalizeSessionBase(client.baseUrl));
@@ -183,11 +187,34 @@ export async function prepareCloudV3Next(path,client,{firstPath,completionPath,r
   const definition=nextCloudV3Definition(fullPlan,entries);
   if (!definition) stop("固定目录中没有待续接且来源已核验的案例");
   const caseLimit=fullPlan.selectedCases.indexOf(definition)+1;
-  let derivationSource, bodyHash=requestHash(definition);
-  if (definition.kind==="DERIVED") {
+  const derived=definition.kind==="DERIVED";
+  const sourceEntry=derived?entries.find(entry=>entry.item.caseId===definition.sourceCaseId):undefined;
+  const derivationSource=derived?cloudV3DerivationSource(fullPlan,definition,sourceEntry):undefined;
+  const previousCase={checkpointDigest:sha256(parent.checkpoint.text),completionDigest:parent.completion.completionDigest,
+    approvalDigest:parent.checkpoint.state.submission?.windowApprovalDigest ?? null,reserveCny,
+    ...(caseLimit>2?{approvalDigests:approvals}:{}),
+    ...(usageFloor&&(caseLimit>2||parent.completion.failure||parent.item.workbenchUsage)?{usageFloor}:{})};
+  // The same original evaluation always yields the same request key, even
+  // if a local preparation is interrupted and recreated in another file.
+  const entropy=sha256(JSON.stringify([first.evaluationRunId,entries[0].item.actions.agent.key,definition.id]));
+  const key=[entropy.slice(0,8),entropy.slice(8,12),"4"+entropy.slice(13,16),"8"+entropy.slice(17,20),entropy.slice(20,32)].join("-");
+  const basis={evaluationRunId:first.evaluationRunId,contract:fullPlan.contract,startedAt:first.startedAt,caseSetDigest:fullPlan.caseSetDigest,
+    caseLimit,origin:first.origin,projectId:first.projectId,reviewedSource,previousCase};
+  const saved=existsSync(path)?readCheckpoint(path,{privateFile:true}).state:undefined;
+  if (saved) {
+    const {item}=cloudV3CheckpointCase(saved), action=item.actions?.agent;
+    if (Object.entries(basis).some(([field,value])=>!isDeepStrictEqual(saved[field],value)) ||
+        item.caseId!==definition.id || action?.key!==key || !isDeepStrictEqual(item.derivationSource,derivationSource))
+      stop("已保存续接检查点与原案例、源码或预算预留不一致");
+    if (action.status!=="PREPARED") {
+      const retained=snapshot(client,path);
+      return {...result(retained.state,retained.item,"ORIGINAL_CASE_RECONCILE_REQUIRED","ORIGINAL_SUBMISSION_RECORDED"),
+        creationStatus:retained.action.status,reusedCheckpoint:true,verificationMode:"STORED_CHECKPOINT_ONLY"};
+    }
+  }
+  let bodyHash=requestHash(definition);
+  if (derived) {
     if (base.protocol==="https:" && !client.sessionFile) stop("请使用绑定原入口的受保护会话文件");
-    const sourceEntry=entries.find(entry=>entry.item.caseId===definition.sourceCaseId);
-    derivationSource=cloudV3DerivationSource(fullPlan,definition,sourceEntry);
     const selected={...cloudV3CheckpointCase(sourceEntry.checkpoint.state),state:sourceEntry.checkpoint.state,
       action:sourceEntry.item.actions.agent};
     const {view,execution}=await readOriginalCloudExecution(selected,client);
@@ -200,20 +227,15 @@ export async function prepareCloudV3Next(path,client,{firstPath,completionPath,r
       stop("派生父任务的原执行触发证据未通过");
     bodyHash=sha256(JSON.stringify(await readDerivationBody(client,definition,derivationSource)));
   }
-  const previousCase={checkpointDigest:sha256(parent.checkpoint.text),completionDigest:parent.completion.completionDigest,
-    approvalDigest:parent.checkpoint.state.submission?.windowApprovalDigest ?? null,reserveCny,
-    ...(caseLimit>2?{approvalDigests:approvals}:{}),
-    ...(usageFloor&&(caseLimit>2||parent.completion.failure||parent.item.workbenchUsage)?{usageFloor}:{})};
-  // The same original evaluation always yields the same request key, even
-  // if a local preparation is interrupted and recreated in another file.
-  const entropy=sha256(JSON.stringify([first.evaluationRunId,entries[0].item.actions.agent.key,definition.id]));
-  const key=[entropy.slice(0,8),entropy.slice(8,12),"4"+entropy.slice(13,16),"8"+entropy.slice(17,20),entropy.slice(20,32)].join("-");
   const item={...liveCaseCheckpoint(definition,first.startedAt,fullPlan.caseSetDigest,{
     contractId:fullPlan.contract.id,evaluationRunId:first.evaluationRunId,
   }),...(derivationSource?{derivationSource}:{}),actions:{agent:{key,bodyHash,status:"PREPARED"}}};
-  const state={evaluationRunId:first.evaluationRunId,contract:fullPlan.contract,startedAt:first.startedAt,caseSetDigest:fullPlan.caseSetDigest,
-    caseLimit,origin:first.origin,projectId:first.projectId,reviewedSource,previousCase,outcomes:[item]};
+  const state={...basis,outcomes:[item]};
   cloudV3CheckpointCase(state);
+  if (saved) {
+    if (!isDeepStrictEqual(saved,state)) stop("已保存准备记录与原请求或父版本不一致");
+    return {...result(state,item,"PREPARED_REUSED"),reusedCheckpoint:true};
+  }
   writeCheckpoint(path,state,true);
   return result(state,item,"PREPARED");
 }
