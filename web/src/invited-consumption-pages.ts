@@ -2,6 +2,25 @@ import {agentConsumptionPath,agentConsumptionReceiptPath} from '../../src/v2/age
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 import {checkedAgentConsumptionReceipt} from './agent-consumption-view.ts';
 import {invitedConsumptionRequestId,issueInvitedApplication,readInvitedServiceCatalog,type Api,type Scope,type Source} from './invited-batch-services.ts';
+import type {TaskConsumption} from './agent-journey';
+
+export function invitedPaginationStatus(proof:TaskConsumption){
+  if(proof.truncated)return 'UNCONFIRMED';
+  const complete=proof.services.filter(service=>service.status==='VERIFIED'&&service.call?.verified===true&&
+    service.call.coverage===undefined&&service.paginationHistoryTruncated!==true&&service.paginationCoverage?.status==='COMPLETE'&&
+    service.paginationCoverage.applicationId===service.call.applicationId);
+  const dapis=complete.filter(service=>service.serviceType==='DAPI');
+  const xapis=complete.filter(service=>service.serviceType==='XAPI'&&service.fullAssetComposition===true);
+  let paired=false;
+  for(const dapi of dapis)for(const xapi of xapis){
+    if(dapi.call!.applicationId!==xapi.call!.applicationId||
+      !xapi.sourceVersions?.some(version=>version.serviceId===dapi.serviceId&&version.versionId===dapi.versionId&&version.configHash===dapi.configHash))continue;
+    paired=true;
+    if(dapi.call!.applicationStatus==='REVOKED'&&xapi.call!.applicationStatus==='REVOKED')return 'COMPLETE';
+  }
+  return paired?'REVOCATION_PENDING':proof.services.some(service=>service.status==='NEEDS_ATTENTION'||service.paginationHistoryTruncated)
+    ?'UNCONFIRMED':'PENDING';
+}
 
 const bad=()=>Error('分页数据、接口版本或授权回执未通过原批次核对。');
 const record=(v:unknown):v is Record<string,unknown>=>Boolean(v&&typeof v==='object'&&!Array.isArray(v));

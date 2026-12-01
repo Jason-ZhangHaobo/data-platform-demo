@@ -48,7 +48,9 @@ export type TaskConsumption = {
   services: { serviceId: string; serviceType: string; name: string; versionId: string; configHash: string;
     releaseId?:string;sourceKind?:string;agentIndependentE2E?:boolean;versionStatus?:"PUBLISHED"|"RETIRED";
     paginationCoverage?:{status:"COMPLETE"|"INCOMPLETE";applicationId:string;pageSize:number;totalPages:number;verifiedPages:number[]};
+    paginationHistoryTruncated?:boolean;
     status: string; code?: string; notice: string; sourceRunIds: string[]; fullAssetComposition?: boolean;distributionComposition?:boolean;fundExposureComposition?:boolean;
+    sourceVersions?:{serviceId:string;versionId:string;configHash:string}[];
     source?:{modelClassification?:string;modelMode?:string;engineClassification?:string};checkedCalls?:unknown[];
     call?: { callId: string; versionId: string; verified: boolean;independentResultVerified?:boolean; coverage?:"SINGLE_CUSTOMER"; resultHash: string; rowCount: number; applicationId: string; applicationStatus: string; finishedAt: string } }[];
 };

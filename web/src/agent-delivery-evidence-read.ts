@@ -109,7 +109,7 @@ export function checkedAgentConsumption(value:unknown,binding:ServiceSourceBindi
    !['PENDING','VERIFIED','NEEDS_ATTENTION'].includes(String(entry.status))||!optional(entry.code,v=>typeof v==='string')||!optional(entry.fullAssetComposition,v=>typeof v==='boolean')||
    !Array.isArray(entry.sourceRunIds)||!entry.sourceRunIds.every(id)||new Set(entry.sourceRunIds).size!==entry.sourceRunIds.length||
    !optional(entry.releaseId,v=>v===binding.releaseId)||!optional(entry.sourceKind,v=>v===binding.sourceKind)||!optional(entry.agentIndependentE2E,v=>v===false)||
-   !optional(entry.paginationCoverage,pageCoverage))throw invalidConsumption();
+   !optional(entry.paginationCoverage,pageCoverage)||!optional(entry.paginationHistoryTruncated,v=>typeof v==='boolean'))throw invalidConsumption();
   const call=entry.call;
   if(call!==undefined&&(!record(call)||!id(call.callId)||call.versionId!==entry.versionId||!hash(call.resultHash)||!count(call.rowCount)||typeof call.verified!=='boolean'||
    !id(call.applicationId)||!['ACTIVE','REVOKED','EXPIRED'].includes(String(call.applicationStatus))||!date(call.finishedAt)||call.configHash!==entry.configHash||

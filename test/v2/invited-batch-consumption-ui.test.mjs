@@ -3,10 +3,30 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {pinInvitedPublication,pinInvitedBatch,invitedTaskSelection,invitedEditorLocation} from '../../web/src/invited-task-location.ts';
 import {prepareInvitedServices,readInvitedServiceCatalog,checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable} from '../../web/src/invited-batch-services.ts';
-import {runInvitedConsumptionPages,checkedConsumerPage,invitedPagePlan} from '../../web/src/invited-consumption-pages.ts';
+import {runInvitedConsumptionPages,checkedConsumerPage,invitedPagePlan,invitedPaginationStatus} from '../../web/src/invited-consumption-pages.ts';
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 
 const uuid=randomUUID;
+
+test('batch overview needs complete bearer pages on the same grant and pinned DAPI child before counting revocation',()=>{
+  const applicationId=uuid(),otherId=uuid(),serviceId=uuid(),versionId=uuid(),configHash='a'.repeat(64);
+  const page={status:'COMPLETE',applicationId,totalPages:2,pageSize:1,verifiedPages:[1,2]};
+  const call={verified:true,applicationId,applicationStatus:'REVOKED'};
+  const dapi={status:'VERIFIED',serviceType:'DAPI',serviceId,versionId,configHash,call,paginationCoverage:page};
+  const xapi={status:'VERIFIED',serviceType:'XAPI',fullAssetComposition:true,
+    sourceVersions:[{serviceId,versionId,configHash}],call,paginationCoverage:page};
+  const read=(services=[dapi,xapi],truncated=false)=>invitedPaginationStatus({services,truncated});
+  assert.equal(read(),'COMPLETE');
+  assert.equal(read([dapi,{...xapi,call:{...call,applicationStatus:'EXPIRED'}}]),'REVOCATION_PENDING');
+  assert.equal(read([dapi,{...xapi,paginationCoverage:{...page,status:'INCOMPLETE',verifiedPages:[2]}}]),'PENDING');
+  assert.equal(read([dapi,{...xapi,call:{...call,coverage:'SINGLE_CUSTOMER'}}]),'PENDING');
+  assert.equal(read([dapi,{...xapi,call:{...call,applicationId:uuid()}}]),'PENDING');
+  assert.equal(read([dapi,{...xapi,call:{...call,applicationId:otherId},paginationCoverage:{...page,applicationId:otherId}}]),'PENDING');
+  assert.equal(read([dapi,{...xapi,fullAssetComposition:false}]),'PENDING');
+  assert.equal(read([{...dapi,versionId:uuid()},xapi]),'PENDING');
+  assert.equal(read([dapi,{...xapi,paginationHistoryTruncated:true}]),'UNCONFIRMED');
+  assert.equal(read([dapi,xapi],true),'UNCONFIRMED');
+});
 
 test('the selected batch and original request survive an editor round trip without binding a different batch',()=>{
   const source={taskId:uuid(),contextId:'holdings-t1',revisionId:uuid(),revisionHash:'a'.repeat(64),runId:uuid()};
