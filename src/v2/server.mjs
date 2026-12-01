@@ -65,7 +65,7 @@ import { fundAgentTaskConsumption } from "./fund-agent-task-consumption.mjs";
 import { localServiceSources } from "./local-service-sources.mjs";
 import {servicePlanSourceBinding,servicePlanSourceQuery,resolveServicePlanSource,assertServicePlanVersions,bindServicePlanProposal,servicePlanDraftMatches,publicServicePlan} from './service-plan-source.mjs';
 import { saveManualRevision, savedManualRevision } from "./manual-revisions.mjs";
-import { assertSyncSqlOutputSchema, currentSyncSqlInput, freezeSyncSqlInput, parseSyncSqlSelection, readSyncSqlInput, syncSqlColumnsMatch, syncSqlContextId, syncSqlContractId, syncSqlDeliverySource, syncSqlOutputColumns, syncSqlOutputSchemaCode, syncSqlOutputSchemaDetails, syncSqlOutputSchemaMessage, syncSqlRowsMatch } from "./sync-sql-input.mjs";
+import { assertSyncSqlOutputSchema, currentSyncSqlInput, freezeSyncSqlInput, parseSyncSqlSelection, readSyncSqlInput, syncSqlColumnsMatch, syncSqlContextId, syncSqlContractId, syncSqlDeliverySource, syncSqlOutputColumns, syncSqlOutputSchemaCode, syncSqlOutputSchemaDetails, syncSqlOutputSchemaMessage, syncSqlRepairMessage, syncSqlRowsMatch } from "./sync-sql-input.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { activateSyncSqlRelease, assertSyncSqlBatch, assertSyncSqlConsent, assertSyncSqlReviewBinding, storedSyncSqlReviewEvidence, syncApprovalExpiry,
   syncSqlRehearsalDigest, syncSqlReviewDigest, syncSqlScheduledSchemaDetails } from "./sync-sql-publication.mjs";
@@ -8361,7 +8361,7 @@ export function createV2Server(options = {}) {
                     runId: run.id,
                     revisionId: rev.id,
                     status: completed.status,
-                    ...(["FUND_SQL_FIELD_UNRESOLVED", "FUND_SQL_GROUPING_ANALYSIS_FAILED"].includes(completed.code)
+                  ...(["FUND_SQL_FIELD_UNRESOLVED", "FUND_SQL_GROUPING_ANALYSIS_FAILED", syncSqlOutputSchemaCode].includes(completed.code)
                       ? { code: completed.code } : {}),
                     model: generated.model,
                     usage: generated.usage,
@@ -8386,8 +8386,7 @@ export function createV2Server(options = {}) {
               }
               error = fundPreparation
                 ? fundSqlRepairMessage(completed, context.id)
-                : task.syncInput ? completed.code === syncSqlOutputSchemaCode ? syncSqlOutputSchemaMessage
-                  : "当前 SQL 未通过冻结批次或登记回归断言，请核对输出列、交易日、客户范围与金额聚合。"
+                : task.syncInput ? syncSqlRepairMessage(completed)
                 : completed.error ?? completed.validation?.issues?.join("；");
             }
             store.update("agent", task.id, PROJECT, {
