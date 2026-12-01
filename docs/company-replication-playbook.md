@@ -31,6 +31,8 @@
 
 使用全新检出目录、独立虚构项目、Spark 3.5.9 和本机模型。保存检出提交号，按[本机安装步骤](v2-quickstart.md#1-启动)安装依赖和构建。模型服务按[本机模型设置](v2-quickstart.md#使用本机模型验证-sql-开发)配置，端点使用 HTTPS 回环地址。项目在命令退出时关闭。
 
+在空检出运行完整 CI 时，让其中的 `python3` 使用已安装锁定 SQL 解析器的环境。按默认路径完成项目 bootstrap 后，可执行 `PATH="$PWD/.runtime/python/bin:$PATH" npm run ci`。
+
 以权限为 `0600` 的独立 JSON 文件配置 `baseUrl`、`model`、`apiKey`。其中 `baseUrl` 使用该回环模型的 `/v1` 基础地址。填写本机服务的专用令牌，将文件放在检出目录外。另准备模型证书和一个尚不存在的结果目录。以下命令中的三个路径需要替换。
 
 ```sh
@@ -50,6 +52,8 @@ node --test --test-name-pattern='invited fund consumption serves both original b
 | `fund-exposures.json` | 每批独立的接口版本、调用编号、分页结果和撤销状态 | 每批 DAPI 返回七条敞口，XAPI 按两个组合返回金额与占比。对照同一业务日和未穿透类别 |
 
 测试项目使用合成审阅与本机签名定时事件，Worker 实际执行 Spark，外部调用通过回环 HTTP。正式站还需由责任人审阅确切包，并用正式环境的调度、监控和授权消费证据完成验收。
+
+空检出实测用已安装的 Java、Python 和 Qwen3.5-4B 运行该案例。业务验证约 93 秒，覆盖开发、文件演练及两个发布批次的四次实际 Spark 和十二次分页成功调用。三份产物已离线核对。[实测记录](acceptance.md#从空检出复刻基金开发与消费)
 
 ## 一、先明确复刻的对象
 
