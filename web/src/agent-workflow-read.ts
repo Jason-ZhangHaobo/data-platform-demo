@@ -15,6 +15,7 @@ export type Delivery = {calendarSelection?:CalendarSelection;id:string;version:n
  rehearsalBackground?:{wakeId:string;state:'DELIVERY_UNKNOWN'|'QUEUED'|'BATCH_RESERVED'}};
 type PreparationSource = {revisionId:string;revisionHash:string;runId:string;requirementBinding?:{protocol:string;taskId:string;basisDigest:string;reportDigest:string}};
 export type FundReviewBasis = {status:"READY";digest:string} | {status:"UNAVAILABLE"};
+type FundSqlReview = {revisionId:string;stages:{positionRows:string;allocationRows:string;coveredAmounts:string}};
 export type RehearsalSettlementEvidence = {
  trigger:"SIGNED_RESULT_EVENT"|"SIGNED_REHEARSAL_WAKE"|"OWNER_RECONCILIATION";
  deliveryId:string;packageId:string;packageDigest:string;verificationId:string;workerResultDigest:string;
@@ -26,6 +27,7 @@ export type Workflow = {
  preparationSource?:PreparationSource;
  eventDrivenRehearsal?:true;
  localFundRehearsalResume?:true;
+ fundSqlReview?:FundSqlReview;
  invitedRehearsalEvidence?:'VERIFIED'|'FAILED'|'PENDING'|'UNCONFIRMED';
  backgroundRehearsalAvailable?:true;
  fileReview?:FileReview;
@@ -147,6 +149,7 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
   try{checkedAgentCalendarSource(r.taskId as string,cp.source as CalendarSource);}catch{throw bad();}
  }
  const d=value.delivery,b=value.package,v=value.verification;
+ if(value.fundSqlReview!==undefined&&!record(b))throw bad();
  if(value.localFundRehearsalResume!==undefined&&(value.localFundRehearsalResume!==true||!selection.fundPreparation||
   p.scope!=="LOCAL_TEST_RELEASE"||r.status!=="PASSED"||!record(d)||!record(b)||
   d.status!=="FAILED"||d.stage!=="PACKAGE_READY"||d.packageId!==b.id||d.packageDigest!==b.digest||d.verificationId!==undefined||v!==undefined))throw bad();
@@ -195,6 +198,18 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
     attribution.agentIndependentE2E!==false||!['LIVE_MODEL','SYNTHETIC_MODEL'].includes(String(attribution.modelMode))||
     canonical(attribution.preparation)!==canonical(selection.fundPreparation))throw bad();
   }else if(selection.manual?(!record(attribution)||attribution.kind!=='ENGINEER_ASSISTED'||attribution.originAgentTaskId!==selection.taskId||attribution.agentIndependentE2E!==false):attribution!==undefined)throw bad();
+  const compilation=record(attribution)?attribution.compilation:undefined, review=value.fundSqlReview;
+  if(compilation!==undefined&&(!selection.fundPreparation||!record(attribution)||attribution.modelMode!=='LIVE_MODEL'||
+   !record(compilation)||Object.keys(compilation).length!==4||compilation.protocol!=='shuduo-fund-sql-stages/v1'||
+   compilation.basisDigest!==selection.fundPreparation.basisDigest||compilation.sqlHash!==source.sqlHash||!hash(compilation.stageDigest)))throw bad();
+  if(review!==undefined){
+   if(!record(compilation)||!record(review)||review.revisionId!==source.revisionId||Object.keys(review).length!==2)throw bad();
+   const stages=review.stages,sql=files['main.sql'];
+   if(!record(stages)||Object.keys(stages).length!==3||typeof sql!=='string')throw bad();
+   const {positionRows,allocationRows,coveredAmounts}=stages;
+   if(![positionRows,allocationRows,coveredAmounts].every(stage=>typeof stage==='string'&&stage.length>=8&&stage.length<=1200&&sql.includes(stage))||
+      await digest(JSON.stringify({positionRows,allocationRows,coveredAmounts}))!==compilation.stageDigest)throw bad();
+  }
   let total=0;
   for(const name of names){const content=files[name],entry=entries[name];if(typeof content!=='string'||!record(entry))throw bad();const bytes=new TextEncoder().encode(content).length;total+=bytes;if(bytes>250000||entry.bytes!==bytes||entry.sha256!==await digest(content))throw bad();}
   if(total>750000||b.digest!==await digest(canonical(manifest))||source.sqlHash!==await digest(files['main.sql'] as string))throw bad();

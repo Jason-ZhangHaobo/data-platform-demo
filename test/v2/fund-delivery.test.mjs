@@ -8,7 +8,7 @@ import { createDeliveryPackage, validateDeliveryPackage, deliveryFiles, sha256, 
 import { verifyDeliveryDirectory } from '../../src/v2/delivery-runner.mjs';
 import { fundContext, fundReferenceSql } from '../../src/v2/fund-lookthrough.mjs';
 import { fundContextIds, fundRehearsalAt } from "../../src/v2/fund-contexts.mjs";
-import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
+import { fundDeliveryBinding, fundSqlReviewForPackage } from '../../src/v2/fund-delivery.mjs';
 import { compileFundSqlStages } from '../../src/v2/fund-sql-stages.mjs';
 import { createFundPreparations } from '../../src/v2/fund-preparation.mjs';
 import { fundRequirementScope } from '../../src/v2/fund-requirement-contract.mjs';
@@ -139,10 +139,14 @@ test('fund Agent files freeze the exact successful proposal and preparation for 
       revision.fundSqlGeneration = { ...compiled.source, stages: compiled.modelStages };
       const staged = createDeliveryPackage({ agent, run, revision });
       assert.deepEqual(validateDeliveryPackage(staged, staged.digest).source.attribution.compilation, compiled.source);
+      assert.deepEqual(fundSqlReviewForPackage(staged,revision),{revisionId:revision.id,stages:compiled.modelStages});
+      assert.equal(fundSqlReviewForPackage(bundle,revision),undefined);
       const tampered = { ...revision, fundSqlGeneration: { ...revision.fundSqlGeneration, stages: {
         ...compiled.modelStages, allocationRows: compiled.modelStages.allocationRows.replace('SELECT ', 'SELECT DISTINCT '),
       } } };
       assert.throws(() => createDeliveryPackage({ agent, run, revision: tampered }), { code: 'FUND_DELIVERY_CONTRACT_MISMATCH' });
+      assert.throws(()=>fundSqlReviewForPackage(staged,tampered),{code:'FUND_DELIVERY_CONTRACT_MISMATCH'});
+      assert.throws(()=>fundSqlReviewForPackage(staged,{...revision,id:'other-revision'}),{code:'FUND_DELIVERY_CONTRACT_MISMATCH'});
       staged.manifest.source.attribution.compilation.sqlHash = '0'.repeat(64);
       staged.digest = computeManifestDigest(staged.manifest);
       assert.throws(() => validateDeliveryPackage(staged, staged.digest), { code: 'FUND_DELIVERY_CONTRACT_MISMATCH' });

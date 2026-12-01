@@ -111,7 +111,7 @@ import { fundRehearsalRecheckResult, readFundRehearsalRecheck } from "./fund-reh
 import { createFundPreparations, fundAgentRequestSignature } from "./fund-preparation.mjs";
 import { fundExecutionBody, parseFundExecutionPreflightPath } from "./fund-preparation-request.mjs";
 import { fundExecutionPreflight } from "./fund-execution-preflight.mjs";
-import { fundAgentAttributionKind, fundAgentDeliveryAttribution, fundDevelopmentBinding, verifiedFundRun } from "./fund-delivery.mjs";
+import { fundAgentAttributionKind, fundAgentDeliveryAttribution, fundDevelopmentBinding, fundSqlReviewForPackage, verifiedFundRun } from "./fund-delivery.mjs";
 import { fundAgentServiceSources, fundConsumptionSelection, resolveFundConsumptionSource } from "./fund-consumption-source.mjs";
 import { assertFundAgentMonitoring, assertFundBatch, assertFundConsent, assertFundRehearsal, assertFundRelease, fundAgentPublicationPreflight, fundSignedRehearsalDigest } from "./fund-publication.mjs";
 import { runSpark, runtimeConfig } from "./spark.mjs";
@@ -6893,6 +6893,7 @@ export function createV2Server(options = {}) {
         const preparationSource = !local && (!agent.fundPreparation || env.V2_INVITED_FUND_DEVELOPMENT==="true") && durableDelivery && agent.executionMode === durableSqlAgentMode && (invitedDelivery ? canPrepareInvited : agent.requestBound === true || agent.derivedFrom) &&
           agent.submittedBy === fileReviewer && report.status === "PASSED"
           ? pinnedCloudDeliverySource(agent,revision,run,(kind,id)=>store.get(kind,id,PROJECT)) : undefined;
+        const fundSqlReview = fundSqlReviewForPackage(bundle, revision);
         return json(res, 200, {
           report,
           ...(invitedRehearsalEvidence?{invitedRehearsalEvidence}:{}),
@@ -6901,6 +6902,7 @@ export function createV2Server(options = {}) {
             delivery?.sourcePinned === true && delivery.sourceKind !== "MANUAL" &&
             delivery.submittedBy === fileReviewer ? {eventDrivenRehearsal:true} : {}),
           ...(preparationSource ? {preparationSource} : {}),
+          ...(fundSqlReview ? {fundSqlReview} : {}),
           ...(report.status === "PASSED" && canResumeLocalFundRehearsal(delivery, bundle, req) ? {localFundRehearsalResume: true} : {}),
           ...(localClassicSpark&&!options.ingress&&isLoopbackRequest(req)&&!source.retainedFailure&&report.status==='PASSED'&&agent.language==='SPARK_SQL'&&agent.executionMode!==durableSqlAgentMode&&!isFundContext(agent.contextId)&&!agent.sourceAttribution&&agent.sourceKind!=='MANUAL'&&agent.repairComparison===undefined&&agent.submittedBy===fileReviewer
             ?{calendarPreparation:{scope:'LOCAL_NATIVE_SQL',source:localAgentCalendarSource(agent,revision,run),businessDate:(syncContext??getContext(agent.contextId)).businessDate}}:{}),
