@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
+import {existsSync} from "node:fs";
 import {mkdtemp, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {dirname, isAbsolute, resolve} from "node:path";
@@ -21,14 +22,31 @@ const expectedRows = [
   {client_id:"CLIENT-001",holding_market_value:"1500.00",available_cash:"800.00",total_assets:"2300.00",security_count:2},
   {client_id:"CLIENT-002",holding_market_value:"750.00",available_cash:"200.00",total_assets:"950.00",security_count:1},
 ];
-const terminal = new Set(["SUCCEEDED", "FAILED", "VALIDATION_FAILED", "CANCELLED", "TIMED_OUT"]);
+const terminal = new Set(["SUCCEEDED", "FAILED", "VALIDATION_FAILED", "CANCELLED", "TIMED_OUT",
+  "INTERRUPTED", "CLARIFICATION_REQUIRED", "AWAITING_CLARIFICATION"]);
 const elapsed = start => Math.round(performance.now() - start);
 
-async function comparePath(path) {
+function loopbackModel(env) {
+  let url;
+  try { url = new URL(env.V2_MODEL_BASE_URL); }
+  catch { throw Error("A local HTTPS model endpoint is required"); }
+  assert.ok(url.protocol === "https:" && ["127.0.0.1", "[::1]"].includes(url.hostname) && url.port &&
+    ["/v1", "/v1/"].includes(url.pathname) && !url.username && !url.password && !url.search && !url.hash,
+  "The live model must use an explicit HTTPS loopback port and /v1");
+  assert.ok(typeof env.V2_MODEL === "string" && /^[A-Za-z0-9._-]{1,80}$/.test(env.V2_MODEL),
+    "Set the local model name");
+  assert.ok(env.DASHSCOPE_API_KEY, "Set the local model credentials");
+  return {endpoint:url.origin+"/v1/chat/completions",env:{V2_MODEL_BASE_URL:url.origin+"/v1",V2_MODEL:env.V2_MODEL,
+    DASHSCOPE_API_KEY:env.DASHSCOPE_API_KEY,V2_SQL_MODEL_USE_JSON_SCHEMA:"true",V2_MODEL_OUTPUT_LIMIT:"1900",
+    V2_MODEL_TOKEN_BUDGET:"32000",V2_SQL_MODEL_TIMEOUT_MS:"120000"}};
+}
+
+async function comparePath(path, liveModel) {
   const directory = await mkdtemp(resolve(tmpdir(), "shuduo-developer-comparison-"));
   const actions = [];
   const engineRuns = [];
   const modelAttempts = [];
+  const modelRequests = [];
   const runtime = {...runtimeConfig(process.env, repository), artifactRoot:directory, retainArtifacts:false};
   let app;
   try {
@@ -51,8 +69,19 @@ async function comparePath(path) {
         elapsedMs:elapsed(start),status:result.status,engineVersion:result.engineVersion});
       return result;
     };
-    app = createV2Server({root:directory, env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"DISABLED"},
-      runner, generator});
+    const sqlModelFetch = liveModel && (async (url, options) => {
+      assert.equal(url,liveModel.endpoint);
+      assert.ok(modelRequests.length<3,"Live benchmark reached the local model request limit");
+      const started=performance.now(), observation={};
+      modelRequests.push(observation);
+      try {
+        const response=await fetch(url,{...options,redirect:"error"});
+        observation.httpStatus=response.status;
+        return response;
+      } finally { observation.elapsedMs=elapsed(started); }
+    });
+    app = createV2Server({root:directory,env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"DISABLED",...liveModel?.env},
+      runner,...(liveModel ? {sqlModelFetch} : {generator})});
     const server = app.server;
     await new Promise((ready,reject)=>server.listen(0,"127.0.0.1",ready).once("error",reject));
     const base = "http://127.0.0.1:" + server.address().port + "/api/v2";
@@ -66,7 +95,7 @@ async function comparePath(path) {
       return value;
     };
     const finish = async route => {
-      const expiry=performance.now()+180000;
+      const expiry=performance.now()+(liveModel?420000:180000);
       do {
         const value=await request(route);
         if (terminal.has(value.status)) return value;
@@ -75,7 +104,7 @@ async function comparePath(path) {
       throw Error("Local workflow evidence timed out");
     };
     const start = performance.now();
-    let finalRun, bundle, rehearsal, firstCorrectMs, initialFailure, correctionCount;
+    let finalRun, bundle, rehearsal, firstCorrectMs, initialFailure, correctionCount, modelTokens;
     if (path === "MANUAL") {
       const submit = async (sql, repair) => {
         const revision = await request("/revisions",{contextId:context.id,sql},repair?"SAVE_CORRECTION":"SAVE_INITIAL_SQL");
@@ -95,11 +124,23 @@ async function comparePath(path) {
       const draft = await request("/agent/tasks",{contextId:context.id,language:"SPARK_SQL",message:requirement,
         sql:incorrectSql},"SUBMIT_REQUIREMENT");
       const completed = await finish("/agent/tasks/"+draft.id);
+      if (liveModel) {
+        modelTokens=completed.usedTokens;
+        for (const attempt of completed.attempts) modelAttempts.push({status:attempt.status,model:attempt.model});
+        correctionCount=Math.max(0,completed.attempts.length-1);
+        if (completed.status!=="SUCCEEDED") {
+          return {path,status:completed.status,elapsedMs:elapsed(start),actions,correctionCount,
+            approvals:0,modelAttempts,modelRequests,modelTokens,engineRuns};
+        }
+        assert.ok(modelRequests.length>0 && modelRequests.at(-1).httpStatus===200);
+        assert.equal(completed.attempts.at(-1).model,liveModel.env.V2_MODEL);
+      } else {
+        assert.deepEqual(completed.attempts.map(attempt=>attempt.status),["VALIDATION_FAILED","SUCCEEDED"]);
+        initialFailure = await request("/runs/"+completed.attempts[0].runId);
+      }
       assert.equal(completed.status,"SUCCEEDED",completed.error);
-      assert.deepEqual(completed.attempts.map(attempt=>attempt.status),["VALIDATION_FAILED","SUCCEEDED"]);
       correctionCount=completed.attempts.length-1;
       firstCorrectMs=elapsed(start);
-      initialFailure = await request("/runs/"+completed.attempts[0].runId);
       finalRun = await request("/runs/"+completed.attempts.at(-1).runId);
       const delivery = await request("/agent/tasks/"+draft.id+"/prepare-delivery",{},"PREPARE_AND_REHEARSE");
       const prepared = await finish("/agent/deliveries/"+delivery.id);
@@ -107,8 +148,13 @@ async function comparePath(path) {
       bundle = await request("/delivery/packages/"+prepared.packageId);
       rehearsal = await request("/delivery/verifications/"+prepared.verificationId);
     }
-    assert.equal(initialFailure.status,"VALIDATION_FAILED");
-    assert.ok(initialFailure.validation.issues.some(issue=>issue.includes("total_assets")));
+    if (!liveModel) {
+      assert.equal(initialFailure.status,"VALIDATION_FAILED");
+      assert.ok(initialFailure.validation.issues.some(issue=>issue.includes("total_assets")));
+      assert.deepEqual(engineRuns.map(({kind,status})=>[kind,status]),
+        [["DEVELOPMENT","VALIDATION_FAILED"],["DEVELOPMENT","SUCCEEDED"],["REHEARSAL","SUCCEEDED"]]);
+      assert.equal(modelAttempts.length,path==="MANUAL"?0:2);
+    }
     assert.equal(finalRun.status,"SUCCEEDED");
     assert.equal(finalRun.engineVersion,"3.5.9");
     assert.equal(finalRun.mainSqlExecuted,true);
@@ -126,10 +172,8 @@ async function comparePath(path) {
     assert.equal(rehearsal.testSqlValidation?.passed,true);
     assert.deepEqual(rehearsal.rows,expectedRows);
     assert.ok(validationMatchesFamily(rehearsal.validation,family));
-    assert.deepEqual(engineRuns.map(({kind,status})=>[kind,status]),
-      [["DEVELOPMENT","VALIDATION_FAILED"],["DEVELOPMENT","SUCCEEDED"],["REHEARSAL","SUCCEEDED"]]);
-    assert.equal(modelAttempts.length,path==="MANUAL"?0:2);
-    return {path,firstCorrectMs,rehearsalReadyMs:elapsed(start),actions,correctionCount,
+    return {path,...(liveModel && {status:"SUCCEEDED",modelRequests,modelTokens}),
+      firstCorrectMs,rehearsalReadyMs:elapsed(start),actions,correctionCount,
       approvals:0,modelAttempts,engineRuns,packageFiles:Object.keys(bundle.files).length,
       source:{contextId:context.id,contractId:family.id,inputDigest:sha256(JSON.stringify(plan.fixtures)),
         rowsDigest:sha256(JSON.stringify(finalRun.rows)),sqlDigest:plan.source.sqlHash,
@@ -143,16 +187,20 @@ async function comparePath(path) {
   }
 }
 
-const {values} = parseArgs({options:{out:{type:"string"}}});
-assert.ok(isAbsolute(values.out ?? ""), "Provide an absolute --out report path");
+const {values} = parseArgs({options:{out:{type:"string"},"live-local-model":{type:"boolean"}}});
+assert.ok(isAbsolute(values.out ?? "") && !existsSync(values.out), "Provide a new absolute --out report path");
 assert.notEqual(incorrectSql,correctedSql);
+const liveModel=values["live-local-model"] ? loopbackModel(process.env) : undefined;
 const manual=await comparePath("MANUAL");
-const agent=await comparePath("AGENT_FIXTURE");
-assert.deepEqual(manual.source,agent.source);
-const report={protocol:"shuduo-developer-workflow-comparison/v1",scope:"LOCAL_SPARK_WITH_MODEL_FIXTURE",
-  recordedAt:new Date().toISOString(),requirement,formalE2ECasesAdded:0,realModelCalls:0,
+const agent=await comparePath(liveModel?"AGENT_LIVE":"AGENT_FIXTURE",liveModel);
+if (!liveModel) assert.deepEqual(manual.source,agent.source);
+if (liveModel && agent.status==="SUCCEEDED")
+  for (const field of ["contextId","contractId","inputDigest","rowsDigest"]) assert.equal(agent.source[field],manual.source[field]);
+const report={protocol:"shuduo-developer-workflow-comparison/v1",scope:liveModel?"LOCAL_SPARK_WITH_LIVE_LOCAL_MODEL":"LOCAL_SPARK_WITH_MODEL_FIXTURE",
+  recordedAt:new Date().toISOString(),requirement,formalE2ECasesAdded:0,realModelCalls:agent.modelRequests?.length??0,
   actionDefinition:"Explicit workflow mutations issued by the scripted operator; polling, reading, and human authoring time excluded.",
   manual,agent};
 await writeFile(values.out,JSON.stringify(report,null,2)+"\n",{flag:"wx",mode:0o600});
 console.log(JSON.stringify({scope:report.scope,paths:[manual,agent].map(({path,firstCorrectMs,rehearsalReadyMs,actions,correctionCount})=>
   ({path,firstCorrectMs,rehearsalReadyMs,operatorActions:actions.length,correctionCount}))}));
+if (liveModel && agent.status!=="SUCCEEDED") process.exitCode=2;

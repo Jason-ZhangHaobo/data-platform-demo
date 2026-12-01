@@ -181,6 +181,15 @@ node scripts/compare-v2-developer-workflows.mjs --out /absolute/private/cash-com
 
 从第一项提交计时，分别记录首次通过断言和完成文件演练。操作数仅包括脚本代表操作人提交的工作流动作，轮询、阅读和人工编写 SQL 耗时独立留空。先跑手工、再跑 Agent，单次数字会受执行顺序和本机负载影响。模型质量、真人操作效率、受邀发布、消费及自主 E2E 须分别验证。
 
+真实模型对照增加 `--live-local-model`，仍使用同一预写 SQL 基线、错误起点、虚构输入及断言。
+
+```sh
+node scripts/compare-v2-developer-workflows.mjs --live-local-model \
+  --out /absolute/private/cash-comparison-live.json
+```
+
+先启动支持结构化 JSON 输出的本机模型。在已保护的运行环境设置 `V2_MODEL_BASE_URL`、`V2_MODEL`、`DASHSCOPE_API_KEY` 和本机 CA。模型地址须为显式端口的 HTTPS 回环 `/v1`，并校验证书。每次最多三次模型请求，拒绝重定向。两条路径用独立临时项目。成功时对照同一输入、独立断言和结果，允许 SQL 不同。模型终止而未通过时保存操作、尝试及模型用量，退出码为 2。正式计分和云端发布按各自验收执行。
+
 ## 九、90天公司试点建议
 
 时间只是上限，可提前完成：
