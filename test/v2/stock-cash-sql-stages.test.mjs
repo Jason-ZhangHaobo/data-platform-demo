@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { getContext, referenceSqlForContext } from "../../src/v2/context.mjs";
 import { generateSql } from "../../src/v2/model.mjs";
 import { compileStockCashRows } from "../../src/v2/stock-cash-sql-stages.mjs";
+import { compileHoldingsRows } from "../../src/v2/holdings-sql-stages.mjs";
 import { syntheticSqlRequirement } from "./fixtures/sql-requirement.mjs";
 
 const rows = "SELECT q.market_value, q.client_id, q.position_id, q.security_code FROM authorized_positions AS q";
@@ -65,6 +66,7 @@ test("freeform response contracts stay available outside the opt-in local stock 
     [stockContext, {...settings,V2_LOCAL_STOCK_CASH_SQL_STAGES:"false"}],
     [stockContext, {...settings,V2_MODEL_BASE_URL:"https://model.example.invalid/v1"}],
     [stockContext, {...settings,V2_LOCAL_DEVELOPMENT:"false"}],
+    ["cash-only-client", {...settings,V2_LOCAL_HOLDINGS_SQL_STAGES:"true",V2_LOCAL_DEVELOPMENT:"false"}],
   ]) {
     const input = {message:"核验虚构持仓", context:getContext(contextId), currentSql:"SELECT 1"};
     const sql = referenceSqlForContext(contextId);
@@ -75,5 +77,22 @@ test("freeform response contracts stay available outside the opt-in local stock 
       return reply({requirement:syntheticSqlRequirement(input).requirement,sql,explanation:"原自由 SQL"});
     });
     assert.equal(output.sql, sql);
+  }
+});
+
+test("the opt-in holdings stage compiles the registered all-product or stocks-only scope", async () => {
+  for (const [contextId, stockOnly] of [["cash-only-client",false], [stockContext,true]]) {
+    const input = {message:"保留虚构现金客户",context:getContext(contextId),currentSql:"SELECT 1"};
+    const output = await generateSql(input,{...settings,V2_LOCAL_STOCK_CASH_SQL_STAGES:"false",V2_LOCAL_HOLDINGS_SQL_STAGES:"true"},
+      async (_url, request) => {
+        const body = JSON.parse(request.body);
+        assert.ok(body.response_format.schema.anyOf[0].properties.positionRowsSql);
+        assert.doesNotMatch(request.body, /CLIENT-004|"expected"/);
+        return reply({requirement:syntheticSqlRequirement(input).requirement,positionRowsSql:rows,explanation:"授权持仓明细"});
+      });
+    assert.equal(output.sql, compileHoldingsRows(rows,{stockOnly}));
+    assert.equal(output.sql.includes("p.asset_class = '股票'"), stockOnly);
+    assert.match(output.sql, /FROM eligible_clients c\s+LEFT JOIN position_totals p.+\s+LEFT JOIN cash_totals b/);
+    assert.match(output.sql, /COALESCE\(p\.holding_market_value, 0\) \+ COALESCE\(b\.available_cash, 0\)/);
   }
 });

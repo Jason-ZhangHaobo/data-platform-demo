@@ -172,6 +172,8 @@ V2_MODEL_OUTPUT_LIMIT=1900
 
 验证登记的「股票持仓＋可用现金」时，可在上面的本机 JSON Schema 配置中设置 `V2_LOCAL_STOCK_CASH_SQL_STAGES=true`。模型从 `authorized_positions` 编写四列持仓明细 SELECT。平台按登记口径组合顾问范围、日期、股票筛选、独立现金汇总与补零，生成工作台可审阅的完整 SQL。缺少明细或引用未授权的表时会拒绝执行。实际结果由 Spark 的五组独立断言核验。
 
+设置 `V2_LOCAL_HOLDINGS_SQL_STAGES=true` 可为登记的全品类和股票口径启用同一分层流程。全品类按顾问和交易日读取所有登记品类，现金独立汇总，最终从顾问客户集合关联两份汇总，保留仅有现金的客户。原股票专用配置可继续使用。
+
 从空检出运行同一基金案例的开发、文件演练、双批调度及 DAPI／XAPI，可按[真实模型基金复刻步骤](company-replication-playbook.md#从空项目复刻真实模型的基金链路)导出三份验收文件。
 
 这是本机开发与文件演练证据。正式受邀案例的工程师审阅、发布、监控和 DAPI／XAPI 消费按原编号继续验收。[完整目标清单](goal-acceptance-audit.md)
