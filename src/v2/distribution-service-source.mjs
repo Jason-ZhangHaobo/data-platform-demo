@@ -5,12 +5,16 @@ import {assertSqlRequirementPackageSource} from './sql-requirements.mjs';
 import {verifyOutputRows,outputContractForContext} from './output-contracts.mjs';
 import {getContext} from './context.mjs';
 const fail=(reason='SOURCE_UNCONFIRMED')=>Object.assign(Error('分布服务来源未确认：'+reason),{status:409,code:'DISTRIBUTION_SERVICE_SOURCE_UNPROVEN'});
-export function certifiedDistributionSource({store,project,run}){
+export function certifiedDistributionSource({store,project,run,historyReleaseId}){
  const get=(kind,id)=>{const value=typeof id==='string'?store.get(kind,id,project):undefined;return value?.projectId===project?value:undefined;};
  const release=get('release',run?.releaseId),bundle=get('delivery_package',run?.packageId??release?.packageId);
  if(!bundle?.manifest?.source?.outputContract)return undefined;
  const source=bundle.manifest.source,c=outputContractForContext(source.contextId),plan=validateDeliveryPackage(bundle,bundle.digest),approval=get('release_approval',release?.approvalId),verification=get('delivery_verification',approval?.rehearsalId),review=get('delivery_review',approval?.reviewId);
- if(!c||!plan||!release||release.projectId!==project||release.status!=='ACTIVE_LOCAL'||release.health!=='HEALTHY'||release.publicDeployed!==false||release.packageId!==bundle.id||release.packageDigest!==bundle.digest||approval?.consumedByReleaseId!==release.id||!same(release.outputContract,source.outputContract))throw fail('RELEASE_BINDING');
+ const stopped=historyReleaseId!==undefined && release?.id===historyReleaseId && release.status==='CANCELLED';
+ if(!c||!plan||!release||(historyReleaseId!==undefined&&historyReleaseId!==release.id)||
+    release.status!==(stopped?'CANCELLED':'ACTIVE_LOCAL')||release.health!==(stopped?'STOPPED':'HEALTHY')||
+    release.publicDeployed!==false||release.packageId!==bundle.id||release.packageDigest!==bundle.digest||
+    approval?.consumedByReleaseId!==release.id||!same(release.outputContract,source.outputContract))throw fail('RELEASE_BINDING');
  assertDistributionRelease({bundle,verification,review,approval,spec:release.scheduleSpec,local:true,schedulerMode:'LOCAL_TIMER'});
  const development=get('run',source.runId),revision=get('revision',source.revisionId),agent=get('agent',source.requirement?.taskId??development?.agentTaskId);
  assertSqlRequirementPackageSource(bundle,{agent,run:development,revision});
@@ -28,9 +32,29 @@ export function certifiedDistributionSource({store,project,run}){
    regressions:plan.fixtures.validationContexts.every(ctx=>r.validation?.regressions?.some(v=>v.contextId===ctx.id&&v.passed))};
   const missing=Object.entries(checks).filter(([,ok])=>!ok).map(([key])=>key);if(missing.length)throw fail('BATCH_'+missing.join('_').toUpperCase());
  }
- if(release.currentRollbackId&&get('release_rollback',release.currentRollbackId)?.status!=='VERIFIED')throw fail('ROLLBACK_STATE');
- const events=store.list('monitor_event',project),time=v=>typeof v==='string'&&Number.isFinite(Date.parse(v));
- for(const r of candidates){if(!time(r.scheduledTriggerAt)||!time(r.triggeredAt)||!time(r.startedAt)||!time(r.finishedAt)||Date.parse(r.triggeredAt)<Date.parse(r.scheduledTriggerAt)||Date.parse(r.finishedAt)<Date.parse(r.startedAt)||!events.some(e=>e.releaseId===release.id&&e.releaseRunId===r.id&&e.packageDigest===bundle.digest&&e.type==='BATCH_SUCCEEDED'&&e.status==='SUCCEEDED'))throw fail('MONITORING_TIMESTAMPS');}
+ const events=store.list('monitor_event',project).filter(event=>event.releaseId===release.id);
+ const time=value=>typeof value==='string'?Date.parse(value):NaN;
+ const cancelledAt=stopped?time(release.cancelledAt):Infinity;
+ let stopObservedAt;
+ if(stopped){
+  const stops=events.filter(event=>event.type==='RELEASE_CANCELLED');
+  stopObservedAt=time(stops[0]?.observedAt);
+  if(stops.length!==1||stops[0].packageDigest!==bundle.digest||!(stopObservedAt>=cancelledAt)||
+     release.successfulRunCount!==2||release.failedRunCount!==0||
+     store.list('monitor_alert',project).some(alert=>alert.releaseId===release.id&&alert.status==='OPEN'))throw fail('STOP_RECEIPT');
+ }
+ for(const batch of candidates){
+  const succeeded=events.filter(event=>event.type==='BATCH_SUCCEEDED'&&event.releaseRunId===batch.id);
+  const times=[batch.scheduledTriggerAt,batch.triggeredAt,batch.startedAt,batch.finishedAt,succeeded[0]?.observedAt].map(time);
+  if(succeeded.length!==1||succeeded[0].packageDigest!==bundle.digest||succeeded[0].status!=='SUCCEEDED'||succeeded[0].schedulerTriggered!==true||
+     times.some((value,index)=>!Number.isFinite(value)||index>0&&value<times[index-1])||times.at(-1)>cancelledAt)throw fail('MONITORING_TIMESTAMPS');
+ }
+ if(release.currentRollbackId){
+  const rollback=get('release_rollback',release.currentRollbackId);
+  if(!rollback||rollback.toReleaseId!==release.id||rollback.status!==(stopped?'CANCELLED':'VERIFIED')||
+     stopped&&(!(time(rollback.verifiedAt)<=cancelledAt)||!(time(rollback.stoppedAt)>=cancelledAt&&time(rollback.stoppedAt)<=stopObservedAt)))
+   throw fail('ROLLBACK_STATE');
+ }
  const model=agent?.attempts?.at(-1)?.model,synthetic=typeof model==='string'&&/synthetic|fixture|test.?double|mock|stub/i.test(model);
  return {outputContractId:c.id,outputContract:c,sourceEvidence:{protocol:'shuduo-distribution-consumption-source/v1',scope:'LOCAL_TEST_ONLY',releaseId:release.id,packageDigest:bundle.digest,sourceTaskId:agent?.id??null,sourceRevisionId:source.revisionId,sourceRunId:source.runId,sourceReleaseRunId:run.id,outputContractId:c.id,metadataHash:source.outputContract.metadataHash,upstreamKind:source.attribution?.kind??'AGENT',modelClassification:synthetic?'SYNTHETIC_UPSTREAM':model?'MODEL_NAME_RECORDED':'NOT_USED',model:model??null,engineClassification:run.executionEvidenceMode==='TEST_HARNESS'?'TEST_HARNESS':'LOCAL_SPARK_RECEIPTS',agentIndependentE2E:false}};
 }

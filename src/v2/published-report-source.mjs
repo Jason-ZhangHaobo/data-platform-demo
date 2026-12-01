@@ -57,7 +57,7 @@ export function resolvePublishedReportSource({store,project,source,actorId,allow
     sourceRunId: code.id, sourceReleaseRunId: batch.id },
   };
  }
- if(bundle.manifest?.source?.outputContract)return resolveDistributionReportSource({store,project,source,actorId,hash:publishedReportHash});
+ if(bundle.manifest?.source?.outputContract)return resolveDistributionReportSource({store,project,source,actorId,hash:publishedReportHash,historyReleaseId});
  if(source.kind==='MANUAL'){
   if(revision.source!=='MANUAL'||revision.author!==actorId||revision.manualProvenance?.actorId!==actorId)throw fail(403,'REPORT_SOURCE_OWNER','手工报表来源须属于当前工程师');
  }else{

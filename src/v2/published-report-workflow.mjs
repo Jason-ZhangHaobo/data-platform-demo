@@ -187,7 +187,8 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
     });
    }
    if (distributionMetadataById(record.outputContractId)) {
-    const resolved = resolveSource(record.input.source, actor);
+    const source = record.input.source;
+    const resolved = resolveSource(source, actor, {historyReleaseId:source.releaseId});
     return distributionReportLineage({store, project, record, artifacts, resolved, hash:publishedReportHash});
    }
    return fundReportLineage({store,project,record,artifacts,timeUnitMs,fundSignedExecutionFor});

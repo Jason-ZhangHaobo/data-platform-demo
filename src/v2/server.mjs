@@ -6559,9 +6559,10 @@ export function createV2Server(options = {}) {
           if(item.status==='CANCELLED')return json(res,200,expose(item));
           if(!['ACTIVE_LOCAL','DEPLOYING'].includes(item.status))throw fail(409,'只能停止当前生效的本机测试发布');
           releaseScheduler.cancelRelease(item.id,'工程师停止后续本机批次');
-          const stopped=store.update('release',item.id,PROJECT,{status:'CANCELLED',health:'STOPPED',cancelledAt:new Date().toISOString()});
-          if(item.currentRollbackId)store.update('release_rollback',item.currentRollbackId,PROJECT,{status:'CANCELLED',stoppedAt:new Date().toISOString()});
-          store.create('monitor_event',PROJECT,{type:'RELEASE_CANCELLED',releaseId:item.id,packageDigest:item.packageDigest,observedAt:new Date().toISOString()});
+          const cancelledAt=new Date(options.now?.() ?? Date.now()).toISOString();
+          const stopped=store.update('release',item.id,PROJECT,{status:'CANCELLED',health:'STOPPED',cancelledAt});
+          if(item.currentRollbackId)store.update('release_rollback',item.currentRollbackId,PROJECT,{status:'CANCELLED',stoppedAt:cancelledAt});
+          store.create('monitor_event',PROJECT,{type:'RELEASE_CANCELLED',releaseId:item.id,packageDigest:item.packageDigest,observedAt:cancelledAt});
           return json(res,200,expose(stopped));
         }
         if (

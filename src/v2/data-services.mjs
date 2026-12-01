@@ -668,6 +668,7 @@ export class DataServiceManager {
         "SERVICE_TEST_REQUIRED",
       );
     const dataVersions=version.serviceType==='DAPI'?[version]:version.steps.map(step=>this.#version(step.dapiVersionId));
+    this.#assertDistributionServing(version);
     this.#syncVersion(version);
     for(const dataVersion of dataVersions){
       this.#assertFundVersion(dataVersion);
@@ -710,6 +711,7 @@ export class DataServiceManager {
     const service=this.#service(serviceId),version=this.#version(text(versionId,'版本编号',3,80));
     if(version.serviceId!==service.id||!['PUBLISHED','RETIRED'].includes(version.status))throw fail(409,'只能切换已发布历史版本','INVALID_VERSION');
     const dataVersions=version.serviceType==='DAPI'?[version]:version.steps.map(step=>this.#version(step.dapiVersionId));
+    this.#assertDistributionServing(version);
     this.#syncVersion(version);
     for(const v of dataVersions){this.#assertFundVersion(v);const evidence=this.businessStore.snapshotEvidence(v.snapshotId);if(!evidence?.integrityVerified||evidence.contentHash!==v.snapshotHash)throw fail(409,'目标版本源快照缺失或变化，不能切换','SOURCE_SNAPSHOT_UNAVAILABLE');}
     return this.contractGate?.evaluate({service,version,dataVersions,action:'ACTIVATE'});
@@ -1217,6 +1219,27 @@ export class DataServiceManager {
       throw fail(409, "基金接口绑定的原发布来源已变化", "FUND_SNAPSHOT_SOURCE_CHANGED");
   }
 
+  #assertDistributionServing(version) {
+    if (!version.outputContractId || version.outputContractId === fundDapiContract.id) return;
+    const children = version.serviceType === "DAPI" ? [version] :
+      version.steps.map(step => this.#version(step.dapiVersionId));
+    const first = children[0];
+    const unavailable = () => fail(409, "分布接口的原发布已停用或来源已变化", "DISTRIBUTION_RELEASE_UNAVAILABLE");
+    if (!first || version.scope !== this.scope || children.some(child => child.scope !== version.scope ||
+        child.outputContractId !== version.outputContractId || child.sourceReleaseRunId !== first.sourceReleaseRunId))
+      throw unavailable();
+    let proof;
+    try {
+      proof = this.#distribution(this.releaseRunFor(first.sourceReleaseRunId));
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      throw unavailable();
+    }
+    if (proof?.outputContractId !== version.outputContractId || !proof.sourceEvidence ||
+        children.some(child => !child.sourceEvidence ||
+          serviceHash(child.sourceEvidence) !== serviceHash(proof.sourceEvidence))) throw unavailable();
+  }
+
   #assertReleaseRun(run) {
     if (this.scope === "PRIVATE_CLOUD_TEST") {
       if (typeof this.verifySource !== "function") throw fail(409,"缺少私有来源核验器","INVALID_RELEASE_PROVENANCE");
@@ -1297,6 +1320,7 @@ export class DataServiceManager {
   }
 
   async #execute(version, query, timeoutMs = version.timeoutMs, historyReleaseId) {
+    this.#assertDistributionServing(version);
     this.#assertFundVersion(version);
     const sync = this.#syncVersion(version, historyReleaseId);
     const task =
@@ -1317,6 +1341,7 @@ export class DataServiceManager {
       ]);
       if (!result || !Array.isArray(result.rows) || !result.pagination)
         throw fail(500, "数据服务执行结果格式不合法", "INVALID_RESULT");
+      this.#assertDistributionServing(version);
       if (sync) {
         this.#assertSyncResponse(version, query, result, sync, historyReleaseId);
         return { data: result.rows, pagination: result.pagination, sourceEvidence: sync.sourceEvidence };
