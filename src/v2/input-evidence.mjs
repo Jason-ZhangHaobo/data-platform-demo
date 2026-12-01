@@ -55,15 +55,19 @@ export function buildInputEvidence({store,project,bundle,readSnapshot,readReceip
   snapshot:snapshot===null?null:Object.fromEntries(['run_id','target_table','payload','snapshot_hash','byte_count'].map(k=>[k,snapshot[k]])),sourceCsvIncluded:false,immutableAuditVerified:false,fullLifecycleE2E:false};
  const value={...body,evidenceHash:hash(body)};checkInputEvidenceShape(value);checkBinding(value,bundle);return value;
 }
-export function inputEvidenceReaders(value,{bundle,project,actor}){
- checkInputEvidenceShape(value,{packageDigest:bundle.digest});const {evidenceHash,...body}=value;
+export function inputEvidenceReaders(value,{bundle,project,actor,referenceStore,packageId}){
+ checkInputEvidenceShape(value,{packageDigest:bundle.digest,packageId});const {evidenceHash,...body}=value;
  requireEvidence(hash(body)===evidenceHash&&value.projectId===project&&value.actorId===actor);
  if(value.protocol===mysqlInputEvidenceProtocol){
   const plan=validateDeliveryPackage(bundle,value.binding.packageDigest),input=plan.source.syncInput;
   requireEvidence(input&&plan.source.projectId===project&&input.actorId===actor&&hash(input)===value.binding.sourceInputHash);
-  return mysqlInputEvidenceReaders(value,{bundle,project,actor,input});
+  return mysqlInputEvidenceReaders(value,{bundle,project,actor,input,referenceStore});
  }
  checkBinding(value,bundle);
+ if(referenceStore)for(const [kind,record] of Object.entries(value.records)){
+  const original=referenceStore.get(kind,record.id,project);
+  requireEvidence(same(projectInputEvidenceRecord(kind,original),record));
+ }
  return {store:{get:(kind,id,selectedProject)=>selectedProject===project&&value.records[kind]?.id===id?value.records[kind]:undefined},
   readSnapshot:id=>value.snapshot?.run_id===id?value.snapshot:undefined};
 }
