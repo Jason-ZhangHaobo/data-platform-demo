@@ -29,6 +29,7 @@ import { V2Client, V2_OPERATIONS } from "../src/v2/client.mjs";
 import{readSqlRunComparison,readRunComparisonCandidates}from'../src/v2/run-comparison-client.mjs';
 import {readSyncSqlOutputSchema,readSyncedPositions,readSyncReviewEvidence} from "../src/v2/sync-sql-output-schema-client.mjs";
 import {submitPublishedReport,lookupPublishedReport,resumePublishedReport,readPublishedReportResult,readPublishedReportEvidence,readPublishedReportDevelopment,readPublishedReportConsumption} from '../src/v2/published-report-client.mjs';
+import { checkedDistributionReportLineage, downloadDistributionReportLineage } from '../src/v2/distribution-report-lineage-client.mjs';
 import {readCustomerAssetAnalysis} from '../src/v2/customer-asset-analysis-client.mjs';
 import {readReportIntent} from '../src/v2/report-intent-client.mjs';
 import {readReportProvenance,checkedReportProvenance,downloadReportProvenance} from '../src/v2/report-provenance-client.mjs';
@@ -335,6 +336,8 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo reports overview|datasets|list
   shuduo reports create-dataset --name 名称 --code holdings_dataset --asset-id landing:raw_positions --fields client_id,security_code,asset_class,industry,market_value,trade_date
   shuduo reports result|lineage|development|consumption|customer-analysis --request-id UUID [--source-file published-source.json]
+  shuduo reports lineage --request-id UUID --download-digest SHA256 --out-file evidence.json
+  shuduo reports verify-distribution-lineage --file evidence.json --digest SHA256
   shuduo reports quality --request-id UUID
   shuduo reports quality-run --request-id UUID --snapshot-id UUID --basis-digest SHA256 --confirm
   shuduo reports from-publication --name 财富顾问报告 --source-file published-source.json --request-id UUID
@@ -1894,6 +1897,26 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       result = await runFundReportQuality(client, { requestId: required(parsed.options, 'request_id'),
         snapshotId: required(parsed.options, 'snapshot_id'), basisDigest: required(parsed.options, 'basis_digest'),
         confirm: parsed.options.confirm === true });
+    else if (resource === 'reports' && action === 'lineage' &&
+       (parsed.options.download_digest !== undefined || parsed.options.out_file !== undefined)) {
+      const requestId = required(parsed.options, 'request_id');
+      const outFile = required(parsed.options, 'out_file');
+      if (lstatSync(outFile, {throwIfNoEntry:false})) throw Error("目标文件已存在，原文件未覆盖");
+      const {bytes, lineage} = await downloadDistributionReportLineage(client, {
+        requestId, downloadDigest:required(parsed.options, 'download_digest'),
+        ...(parsed.options.source_file ? {source:jsonObject(readFileSync(parsed.options.source_file,'utf8'),'报表发布来源')} : {}),
+      });
+      saveNewAttachment(outFile, bytes);
+      result = {saved:true, requestId, digest:lineage.digest, report:lineage.report};
+    }
+    else if (resource === 'reports' && action === 'verify-distribution-lineage') {
+      const lineage = await checkedDistributionReportLineage(
+        JSON.parse(readFileSync(required(parsed.options, 'file'), 'utf8')),
+        {digest:required(parsed.options, 'digest')},
+      );
+      result = {passed:true, requestId:lineage.requestId, digest:lineage.digest, report:lineage.report,
+        integrity:lineage.integrity, onlineAuthorityVerified:false};
+    }
     else if(resource==='reports'&&['result','lineage','development','consumption','customer-analysis'].includes(action))
       result=await ({result:readPublishedReportResult,lineage:readPublishedReportEvidence,development:readPublishedReportDevelopment,consumption:readPublishedReportConsumption,'customer-analysis':readCustomerAssetAnalysis}[action])(client,{requestId:required(parsed.options,'request_id'),
         ...(parsed.options.source_file?{source:jsonObject(readFileSync(required(parsed.options,'source_file'),'utf8'),'报表发布来源')}:{})});

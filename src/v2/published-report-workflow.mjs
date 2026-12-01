@@ -8,6 +8,8 @@ import { customerAssetAnalysis,customerAnalysisPlanCapability } from './customer
 import { requestsCustomerAnalysis,hasCustomerBalanceWidgets } from './customer-analysis-plan-contract.mjs';
 import { archivedSyncInputKind } from './sync-sql-selection.mjs';
 import { mysqlArchiveStrategies } from './mysql-holdings-archive.mjs';
+import { distributionReportLineage } from './distribution-reports.mjs';
+import { distributionMetadataById } from './output-contract-metadata.mjs';
 const fail=(status,code,message)=>Object.assign(Error(message),{status,code});
 export const publishedReportRequestKey=(project,actor,id)=>`${project}:published-report:v1:${actor}:${id}`;
 export function createPublishedReportWorkflow({store,project,reports,reportStore,resolveSource,ingestion,provenance,fundSignedExecutionFor,readSyncCalls,afterStep=()=>{}}){
@@ -183,6 +185,10 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
      return syncReportLineage({ ...current, resolved, calls, hash: publishedReportHash,
        batch: store.get("release_run",source.batchId,project) });
     });
+   }
+   if (distributionMetadataById(record.outputContractId)) {
+    const resolved = resolveSource(record.input.source, actor);
+    return distributionReportLineage({store, project, record, artifacts, resolved, hash:publishedReportHash});
    }
    return fundReportLineage({store,project,record,artifacts,timeUnitMs,fundSignedExecutionFor});
   },

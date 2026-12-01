@@ -2,6 +2,9 @@ import{checkedPublishedReportReceipt}from'../../src/v2/published-report-client.m
 import test from'node:test';import assert from'node:assert/strict';import{randomUUID}from'node:crypto';
 import{distributionPublicationFixture}from'./fixtures/distribution-publication.mjs';import{PROJECT}from'../../src/v2/server.mjs';
 import{boundPublishedReports}from'../../web/src/published-report-read.ts';import{resolvePublishedReportSource}from'../../src/v2/published-report-source.mjs';import{publishedReportPlanningContext,validatePublishedReportPlan}from'../../src/v2/published-report-plan.mjs';
+import { V2Client } from '../../src/v2/client.mjs';
+import { checkedDistributionReportLineage, downloadDistributionReportLineage } from '../../src/v2/distribution-report-lineage-client.mjs';
+import { reportEvidenceDigest } from '../../src/v2/report-provenance-client.mjs';
 async function setup(t,contextId='holdings-asset-class-t1'){
  const f=await distributionPublicationFixture(t),p=await f.packageSource(contextId,'local-engineer'),{release}=await f.publish(p);await f.runNext(release.id);await f.runNext(release.id);const batch=f.store.list('release_run',PROJECT).find(r=>r.releaseId===release.id),source={kind:'AGENT',taskId:p.agent.id,releaseId:release.id,packageDigest:p.pkg.digest,revisionId:p.revision.id,runId:p.run.id,batchId:batch.id};return{...f,p,release,batch,source};
 }
@@ -71,5 +74,47 @@ test('classic distribution export pins the selected run and rejects an inconsist
   const wrongContract = await f.call(pinned);
   assert.equal(wrongContract.status, 409);
   assert.equal(wrongContract.body.code, 'REPORT_RUN_CORRUPT');
+  assert.equal(f.calls(), 2);
+});
+
+test('distribution lineage binds the original owner, snapshot, report and scheduled batch', async t => {
+  const f = await setup(t, 'holdings-industry-t1');
+  const requestId = randomUUID();
+  const {body: receipt} = await f.call('/reports/published', {name:'行业分布溯源', source:f.source}, requestId);
+  assert.equal(receipt.status, 'SUCCEEDED');
+  const path = '/reports/published/requests/' + requestId + '/lineage';
+  const response = await f.call(path);
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const lineage = await checkedDistributionReportLineage(response.body, {receipt});
+  assert.equal(lineage.batch.id, f.batch.id);
+  assert.equal(lineage.batch.monitorEvent.type, 'BATCH_SUCCEEDED');
+  assert.equal(lineage.report.runId, receipt.reportRunId);
+  assert.equal(lineage.release.engineClassification, 'TEST_HARNESS');
+  assert.doesNotMatch(JSON.stringify(lineage), /CLIENT-|position_id|rows_json/);
+
+  const baseUrl = 'http://127.0.0.1:' + f.app.server.address().port + '/api/v2';
+  const client = new V2Client({baseUrl});
+  const attachment = await downloadDistributionReportLineage(client, {requestId, downloadDigest:lineage.digest});
+  assert.deepEqual(JSON.parse(attachment.bytes), lineage);
+  assert.equal((await f.call(path + '?download_digest=' + '0'.repeat(64))).status, 409);
+  await assert.rejects(checkedDistributionReportLineage({...lineage, digest:'0'.repeat(64)}, {receipt}));
+  const {digest, ...changed} = structuredClone(lineage);
+  changed.report.resultHash = '0'.repeat(64);
+  const rehashed = {...changed, digest:await reportEvidenceDigest(changed)};
+  await assert.rejects(checkedDistributionReportLineage(rehashed, {digest}));
+  await assert.rejects(checkedDistributionReportLineage(rehashed, {receipt}));
+
+  const account={email:'distribution-reader@example.invalid',password:'SyntheticDistributionReader!2026',displayName:'虚构其他工程师'};
+  f.app.auth.bootstrapAdmin(account);
+  const login=f.app.auth.sessionResponse(f.app.auth.login(account), false);
+  const cookie=login.cookies.map(line=>line.split(';',1)[0]).join('; ');
+  for (const suffix of ['', '?download_digest=' + digest]) {
+    assert.equal((await fetch(baseUrl + path + suffix, {headers:{cookie}})).status, 404);
+    assert.equal((await fetch(baseUrl + path + suffix, {headers:{Authorization:'Bearer sz_local_' + 'a'.repeat(32)}})).status, 403);
+  }
+  f.store.update('monitor_event', lineage.batch.monitorEvent.id, PROJECT, {schedulerTriggered:false});
+  assert.equal((await f.call(path)).status, 409);
+  assert.equal((await f.call(path + '?download_digest=' + digest)).status, 409);
+  assert.equal(f.store.list('report_run', PROJECT).length, 1);
   assert.equal(f.calls(), 2);
 });

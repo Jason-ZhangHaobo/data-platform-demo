@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { initialPythonCode } from "./python-template";
 import type{PublishedReportBinding}from'../../src/v2/published-report-request.mjs';
 import {
   Activity,
@@ -179,7 +180,7 @@ export function AgentCenter({
   modelConfigured: boolean;
   contextId: string;
   currentSql: string;
-  currentPythonCode: string;
+  currentPythonCode?: string;
   developmentLanguage: "SQL" | "PYTHON";
   onDevelopmentLanguageChange: (language: "SQL" | "PYTHON") => void;
   onOpenDestination: (id: string, handoffMessage?: string, editorHref?: string) => void;
@@ -526,7 +527,7 @@ export function AgentCenter({
                 developmentLanguage === "PYTHON" ? "PYTHON" : "SPARK_SQL",
               code:
                 developmentLanguage === "PYTHON"
-                  ? currentPythonCode
+                  ? (currentPythonCode ?? initialPythonCode)
                   : currentSql || "SELECT 1",
             }
           : tool.createMode === "DELIVERY_FROM_DEVELOPMENT"
