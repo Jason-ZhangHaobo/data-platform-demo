@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -55,7 +56,7 @@ async function setup(t) {
   const run = await ingestion.runServerMysqlTask(task.id);
   const resources = {store:app.store,project:PROJECT,ingestion,landingStore:app.landingStore};
   const read = () => archivedSyncSqlInput(resources,task.id,run.id);
-  return {app,resources,source,task,run,metadata,rows,read,mirrorFixture,mapping,reads:()=>reads,setType:value=>{amountType=value;}};
+  return {root,app,resources,source,task,run,metadata,rows,read,mirrorFixture,mapping,reads:()=>reads,setType:value=>{amountType=value;}};
 }
 
 test('an exclusive MySQL mirror rejects incomplete or changed origins and retains exact previous batches', async t => {
@@ -260,6 +261,23 @@ test('a delivery package verifies its original MySQL landing receipt and frozen 
   });
   assert.equal(prior.provenance.newSparkRuns,0);
   assert.equal(prior.provenance.fullLifecycleE2E,false);
+  const metadata=join(f.root,'.data','v2-platform.sqlite'),landing=join(f.root,'.data','v2-landing.sqlite'),packageFile=join(f.root,'package.json');
+  writeFileSync(packageFile,JSON.stringify({manifest:bundle.manifest,files:bundle.files,digest:bundle.digest}));
+  const offline=(...args)=>spawnSync(process.execPath,['scripts/verify-saved-sync-sql-lifecycle.mjs','--input-only',
+    '--metadata',metadata,'--package-file',packageFile,'--package-digest',bundle.digest,...args],
+    {encoding:'utf8',timeout:10000});
+  await t.test('offline input uses read-only MySQL snapshots without a CSV',()=>{
+    const snapshots=[metadata,landing],bytesBefore=snapshots.map(file=>readFileSync(file));
+    const result=offline('--landing-snapshots',landing);
+    assert.equal(result.status,0,result.stderr);
+    const receipt=JSON.parse(result.stdout);
+    assert.equal(receipt.status,'VERIFIED');
+    assert.deepEqual(receipt.input,prior.input);
+    assert.deepEqual(snapshots.map(file=>readFileSync(file)),bytesBefore);
+    const missing=offline();
+    assert.equal(missing.status,1);
+    assert.equal(JSON.parse(missing.stderr).code,'SYNC_SAVED_ARGUMENTS_REQUIRED');
+  });
   await t.test('HTTP, CLI, MCP and a downloaded receipt preserve this exact package and snapshot',async()=>{
     await new Promise(resolve=>f.app.server.listen(0,'127.0.0.1',resolve));
     const client=new V2Client({baseUrl:'http://127.0.0.1:'+f.app.server.address().port+'/api/v2'});
@@ -301,6 +319,9 @@ test('a delivery package verifies its original MySQL landing receipt and frozen 
   assert.deepEqual(check(),prior);
   landingStore.db.prepare('DELETE FROM landing_run_receipts WHERE run_id=?').run(f.run.id);
   assert.throws(()=>check(),{code:'SYNC_LANDING_RECEIPT_MISSING'});
+  const rejected=offline('--landing-snapshots',landing);
+  assert.equal(rejected.status,1);
+  assert.equal(JSON.parse(rejected.stderr).code,'SYNC_LANDING_RECEIPT_MISSING');
   assert.equal(f.reads(),readCount);
 });
 
