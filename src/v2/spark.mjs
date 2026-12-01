@@ -4,10 +4,14 @@ import {
   writeFileSync,
   readFileSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { resolve, join } from "node:path";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+
+const sparkWorkerEntry = "src/v2/worker.py";
+
 export function runtimeConfig(env = process.env, root = process.cwd()) {
   const javaHome = env.JAVA_HOME ?? join(root, ".runtime/java/Contents/Home");
   const python = env.V2_PYTHON ?? join(root, ".runtime/python/bin/python");
@@ -18,7 +22,8 @@ export function runtimeConfig(env = process.env, root = process.cwd()) {
     root,
     artifactRoot: env.V2_ARTIFACT_ROOT ?? root,
     retainArtifacts: env.V2_RETAIN_SPARK_ARTIFACTS !== "false",
-    available: existsSync(join(javaHome, "bin/java")) && existsSync(python),
+    available: existsSync(join(javaHome, "bin/java")) && existsSync(python) &&
+      statSync(join(root, sparkWorkerEntry), { throwIfNoEntry: false })?.isFile() === true,
   };
 }
 export function runSpark(
@@ -55,7 +60,7 @@ export function runSpark(
     };
     const child = spawn(
       config.python,
-      [join(config.root, "src/v2/worker.py"), input, output],
+      [join(config.root, sparkWorkerEntry), input, output],
       {
         cwd: directory,
         detached: process.platform !== "win32",
