@@ -6,7 +6,11 @@ import {tmpdir} from 'node:os';
 import {MetadataStore} from '../../src/v2/store.mjs';
 import {saveManualRevision,savedManualRevision} from '../../src/v2/manual-revisions.mjs';
 import {createV2Server,PROJECT} from '../../src/v2/server.mjs';
-import {referenceSql} from '../../src/v2/context.mjs';
+import {createHash,randomUUID} from 'node:crypto';
+import {getContext,referenceSql,referenceSqlForContext} from '../../src/v2/context.mjs';
+import {fundContextId} from '../../src/v2/fund-contexts.mjs';
+import {fundRequirementScope} from '../../src/v2/fund-requirement-contract.mjs';
+import {createFundPreparations} from '../../src/v2/fund-preparation.mjs';
 
 test('manual save is atomic, actor scoped, conflict safe and survives reopening metadata',()=>{
   const path=join(mkdtempSync(join(tmpdir(),'manual-revision-')),'state.sqlite');
@@ -73,4 +77,62 @@ test('invited save recovery enforces identity, CSRF, source ownership and contex
   const other=await call('/revisions/requests/save-one',undefined,b);assert.equal(other.body.status,'NOT_FOUND');assert.equal(other.body.revision,undefined);
   assert.equal((await call('/revisions/requests/save-one')).status,401);
   assert.equal(store.list('revision',PROJECT).length,1);assert.equal(store.list('run',PROJECT).length,0);assert.equal(store.get('agent',agent.id,PROJECT).status,'FAILED');
+});
+
+test('fund takeover pins the failed version and refuses a false Spark success',async t=>{
+  const store=new MetadataStore(':memory:'),root=mkdtempSync(join(tmpdir(),'fund-takeover-'));
+  const actor='local-engineer',context=getContext(fundContextId),requestId=randomUUID();
+  const message='按登记交易日核验虚构基金组合穿透';
+  const preparations=createFundPreparations({store,project:PROJECT});
+  const {receipt}=preparations.submit({contextId:context.id,businessDate:context.businessDate,message,
+    metrics:fundRequirementScope(context.id).metrics.map(item=>item.field)},actor,requestId);
+  const fund=preparations.bindExecution({requestId,basisDigest:receipt.basis.digest,confirm:true},actor,
+    {contextId:context.id,message,requestKey:requestId});
+  const origin=store.create('agent',PROJECT,{submittedBy:actor,contextId:context.id,message,status:'FAILED',fundPreparation:fund});
+  const brokenSql='SELECT 1',hash=createHash('sha256').update(brokenSql).digest('hex');
+  const revision=store.create('revision',PROJECT,{sql:brokenSql,hash,contextId:context.id,author:actor,fundPreparation:fund});
+  const failed=store.create('run',PROJECT,{status:'FAILED',agentTaskId:origin.id,contextId:context.id,
+    revisionId:revision.id,revisionHash:revision.hash,fundPreparation:fund});
+  const source={runId:failed.id,revisionId:revision.id,revisionHash:revision.hash};
+  const original=store.update('agent',origin.id,PROJECT,{runId:failed.id,revisionId:revision.id,attempts:[source]});
+  let executions=0;
+  const app=createV2Server({root,store,env:{V2_LOCAL_DEVELOPMENT:'true'},runner:async input=>{
+    executions++;
+    assert.equal(input.fundColumnPreflight,true);
+    assert.equal(input.context.id,context.id);
+    assert.equal(input.context.businessDate,context.businessDate);
+    return {status:'SUCCEEDED',validation:{passed:true},rows:context.expected,testDouble:true};
+  }});
+  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));store.close();});
+  const base=`http://127.0.0.1:${app.server.address().port}/api/v2`;
+  const call=async(path,body,key='fund-save')=>{
+    const response=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json','x-shuduo-client':'workbench','idempotency-key':key},
+      ...(body===undefined?{}:{body:JSON.stringify(body)})});
+    return {status:response.status,body:await response.json()};
+  };
+  const input={sql:referenceSqlForContext(context.id),contextId:context.id,originAgentTaskId:origin.id};
+  assert.equal((await call('/revisions',input)).status,409);
+  assert.equal((await call('/revisions',{...input,fundTakeover:{...source,revisionHash:'0'.repeat(64)}})).status,409);
+  assert.equal((await call('/revisions',{...input,fundTakeover:{...source,preparation:fund}})).status,400);
+  assert.equal(store.list('revision',PROJECT).length,1);
+  const body={...input,fundTakeover:source},saved=await call('/revisions',body);
+  assert.equal(saved.status,201);
+  assert.equal(saved.body.source,'MANUAL');
+  assert.equal(saved.body.manualProvenance.agentIndependentE2E,false);
+  assert.deepEqual(saved.body.manualProvenance.fundTakeover,{...source,preparation:fund});
+  assert.equal((await call('/revisions',body)).body.id,saved.body.id);
+  assert.equal((await call('/revisions/requests/fund-save')).body.revision.id,saved.body.id);
+  assert.equal(executions,0);
+  const started=await call('/runs',{revisionId:saved.body.id},'fund-run');
+  assert.equal(started.status,202);
+  const result=(await call('/runs/'+started.body.id)).body;
+  assert.equal(result.status,'FAILED');
+  assert.match(result.error,/独立断言/);
+  assert.equal(result.sourceKind,'MANUAL');
+  assert.equal(result.agentTaskId,undefined);
+  assert.equal((await call('/runs',{revisionId:saved.body.id},'fund-run')).body.id,result.id);
+  assert.equal(executions,1);
+  assert.deepEqual(store.get('agent',origin.id,PROJECT),original);
+  assert.deepEqual(store.get('run',failed.id,PROJECT),failed);
 });
