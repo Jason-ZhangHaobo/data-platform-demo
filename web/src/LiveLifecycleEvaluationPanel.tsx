@@ -73,10 +73,11 @@ const formalStages: Record<string,string> = {
   DELIVERY_UNCONFIRMED:"交付回执待核对", REHEARSAL_PENDING:"待文件演练", REHEARSAL_UNCONFIRMED:"演练回执待核对",
   REHEARSAL_FAILURE_UNSETTLED:"演练失败待结算", REVIEW_PENDING:"待工程师审阅", CANCELLED:"已取消",
   PUBLICATION_UNCONFIRMED:"发布回执待核对", MONITORING_PENDING:"原批次监控待核对", MONITORING_UNCONFIRMED:"监控回执待核对",
+  PUBLICATION_FAILURE_UNSETTLED:"原批次失败待结算",
   CONSUMPTION_PENDING:"待授权消费", CONSUMPTION_UNCONFIRMED:"原消费回执待核对", COMPLETION_RECEIPT_PENDING:"待核对完成回执",
 };
 const observedBatchStatus: Record<string,string> = {
-  SCHEDULED:"待调度", RUNNING:"运行中", SUCCEEDED:"已返回成功状态",
+  SCHEDULED:"待调度", RUNNING:"运行中", SUCCEEDED:"已返回成功状态", FAILED:"失败", CANCELLED:"已取消", INTERRUPTED:"已中断",
   SUBMITTING:"提交待确认", WAITING_FOR_WORKER_RESULT:"等待 Worker 结果",
   WORKER_RESULT_UNCONFIRMED:"结果待核对", UNCONFIRMED:"运行阶段待确认",
 };

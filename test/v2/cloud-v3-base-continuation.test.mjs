@@ -141,6 +141,21 @@ test("the first validated cloud receipt exposes its derived source in the offlin
     monitoringObservation:{observedAt:moment(5),batches:[{status:"SUCCEEDED"},{status:"RUNNING",stage:"WORKER_RESULT_UNCONFIRMED"}]}});
   assert.equal(JSON.stringify(waitingView).includes(publication.id),false);
   for (const batchId of publication.batchIds) assert.equal(JSON.stringify(waitingView).includes(batchId),false);
+  const observed=waitingPublication.monitoringObservation;
+  observed.failureConfirmed=false;
+  observed.batches[0].status="FAILED";
+  write(waitingPath,waiting);
+  assert.equal((await invitedCloudEvaluationOverview(manifest)).cases[0].stage,"MONITORING_UNCONFIRMED");
+  observed.failureConfirmed=true;
+  write(waitingPath,waiting);
+  assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
+  observed.batches[1]={id:publication.batchIds[1],status:"SUCCEEDED"};
+  write(waitingPath,waiting);
+  const failedView=await invitedCloudEvaluationOverview(manifest);
+  assert.equal(failedView.verifiedCaseCount,0);
+  assert.deepEqual(failedView.cases[0],{caseId:firstDefinition.id,status:"ORIGINAL_CHECKPOINT",stage:"PUBLICATION_FAILURE_UNSETTLED",
+    monitoringObservation:{observedAt:moment(5),batches:[{status:"FAILED"},{status:"SUCCEEDED"}]}});
+  assert.equal(JSON.stringify(failedView).includes("failureConfirmed"),false);
   waitingPublication.monitoringObservation.batches.reverse();
   write(waitingPath,waiting);
   assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
