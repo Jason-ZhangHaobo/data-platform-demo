@@ -8,6 +8,15 @@ export function invitedDeliveryWriteWindow(access:InvitedStartWindow,taskId:stri
     (!access.taskOnly||access.targetTaskId===taskId) && (!access.windowTaskId||access.windowTaskId===taskId);
 }
 
+export function invitedRehearsalAction(workflow:Workflow|undefined,requested:boolean){
+  const delivery=workflow?.delivery,bundle=workflow?.package;
+  if(!workflow?.backgroundRehearsalAvailable||!bundle||!delivery?.sourcePinned||
+    delivery.stage!=='PACKAGE_READY'||delivery.packageId!==bundle.id||delivery.packageDigest!==bundle.digest||
+    delivery.verificationId||workflow.verification)return;
+  if(delivery.rehearsalBackground?.state==='DELIVERY_UNKNOWN')return 'RESUME';
+  if(!delivery.rehearsalBackground)return requested?'RESUME':'START';
+}
+
 export function invitedRehearsalStatus(workflow:Workflow,requested:boolean){
   const delivery=workflow.delivery, result=workflow.verification;
   if(result?.workerResult==='PENDING')return 'Worker 结果待核对';
