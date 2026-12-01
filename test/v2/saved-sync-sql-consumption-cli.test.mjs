@@ -30,6 +30,10 @@ test("offline consumption handoff needs both original databases and does not acc
   const mysql=minimal.filter(value=>value!=="--source-csv"&&value!==path("positions.csv"));
   assert.equal(run("--consumption-only",...mysql),"SYNC_SAVED_ARGUMENTS_REQUIRED");
   assert.equal(run("--consumption-only",...mysql,"--landing-snapshots",path("landing.sqlite")),"SYNC_SAVED_RECORD_MISSING");
+  const evidence=["--input-evidence",path("input-evidence.json")];
+  assert.equal(run("--consumption-only",...mysql,...evidence),"SYNC_SAVED_RECORD_MISSING");
+  assert.equal(run("--consumption-only",...mysql.slice(2),...evidence),"SYNC_SAVED_ARGUMENTS_REQUIRED");
+  assert.equal(run("--consumption-only",...mysql,...evidence,"--landing-snapshots",path("landing.sqlite")),"SYNC_SAVED_ARGUMENTS_REQUIRED");
   assert.equal(run(...minimal),"SYNC_SAVED_ARGUMENTS_REQUIRED");
   assert.equal(run("--consumption-only",...minimal,"--verify-quality"),"SYNC_SAVED_ARGUMENTS_REQUIRED");
   assert.equal(run("--consumption-only",...minimal,"--lineage",path("lineage.json")),"SYNC_SAVED_ARGUMENTS_REQUIRED");

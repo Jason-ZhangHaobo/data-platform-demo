@@ -352,7 +352,7 @@ NODE
 
 #### 核对 MySQL 留存归档
 
-如果交付包绑定 MySQL 持仓归档，把同一时点的原落地 SQLite 快照 `landing.sqlite` 与元数据、业务快照和报表快照一同交接。下列命令读取保存的原同步回执、字段映射和落地快照。复核全量或按键增量时沿用原归档验证，并核对同版本的两批消费和溯源文件。源库无需启动。
+如果交付包绑定 MySQL 持仓归档，交接元数据、业务快照、报表快照和从原包下载的输入证明。下列命令核对输入证明中的原同步回执、字段映射和落地快照，并复核同版本的两批消费和溯源文件。全量和按键增量均沿用原归档验证，源库无需启动。
 
 ```sh
 (
@@ -360,7 +360,7 @@ NODE
   umask 077
   mkdir -p "$ACCEPTANCE_OUT"
   node scripts/verify-saved-sync-sql-lifecycle.mjs \
-    --metadata "$SYNC_DIR/metadata.sqlite" --landing-snapshots "$SYNC_DIR/landing.sqlite" \
+    --metadata "$SYNC_DIR/metadata.sqlite" --input-evidence "$SYNC_DIR/mysql-input-evidence.json" \
     --business-snapshots "$SYNC_DIR/business.sqlite" --report-snapshots "$SYNC_DIR/reports.sqlite" \
     --package-file "$SYNC_DIR/delivery-package.json" --release-id "$SYNC_RELEASE_ID" \
     --package-digest "$SYNC_PACKAGE_DIGEST" --agent-request-id "$SYNC_AGENT_REQUEST_ID" \
@@ -369,7 +369,7 @@ NODE
 )
 ```
 
-报告的 `input.proof.sourceType` 为 `SERVER_MYSQL`，`provenance.developmentMode` 保留真实模型或测试替身归因。此路径也适用于 `--input-only` 和 `--consumption-only`，两种模式仍各自使用对应的参数范围。MySQL 证明范围为原留存归档，实时源库覆盖率由另行验收记录。
+报告的 `input.proof.sourceType` 为 `SERVER_MYSQL`，`provenance.developmentMode` 保留真实模型或测试替身归因。只有原落地库时，将 `--input-evidence` 替换为 `--landing-snapshots "$SYNC_DIR/landing.sqlite"`。同时提供两种落地材料会拒绝。输入证明与原发布的包编号及元数据核对后才参与完整复核。MySQL 证明范围为原留存归档，实时源库覆盖率由另行验收记录。
 
 交接质量证据时，给同一命令加 `--verify-quality`，并将输出保存为 `frozen-holdings-quality.json`。每批从原平台库读取绑定原资产、批次、发布版本、同步快照和输出摘要的质量回执。复核器按同一版本规则用原批次输出独立重算通过与失败计数。有单独交接的质量回执 JSON 时，对每份追加 `--quality-receipt "$SYNC_DIR/batch-1-quality.json"`，最多两份。文件按其批次编号比对原库，顺序不限。未交接单独文件时仍可复核库内回执。
 
@@ -398,7 +398,7 @@ NODE
 )
 ```
 
-逐批查看 `status`、`monitorEventId` 和 `versions`。版本行给出原应用、版本状态、总页数和已验证页码。接口换版后的原调用可在 `RETIRED` 版本下查看，当前版本的调用不能补旧版本的缺页。报表和质量材料未交接时，也可用这条命令核对原包、批准、双批监控和消费。
+逐批查看 `status`、`monitorEventId` 和 `versions`。版本行给出原应用、版本状态、总页数和已验证页码。接口换版后的原调用可在 `RETIRED` 版本下查看，当前版本的调用不能补旧版本的缺页。复核 MySQL 时，用 `--input-evidence "$SYNC_DIR/mysql-input-evidence.json"` 替换 CSV 参数。报表和质量材料未交接时，也可用这条命令核对原包、批准、双批监控和消费。
 
 | 退出码 | 消费交接结果 |
 | --- | --- |

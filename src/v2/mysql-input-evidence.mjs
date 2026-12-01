@@ -60,7 +60,7 @@ export function buildMysqlArchiveEvidence({store,project,bundle,input,ingestion,
     snapshots:readRows(readSnapshot,snapshotKeys),receipts:readRows(readReceipt,receiptKeys)};
 }
 
-export function mysqlInputEvidenceReaders(value,{bundle,project,actor,input}) {
+export function mysqlInputEvidenceReaders(value,{bundle,project,actor,input,referenceStore}) {
   const entries=Object.fromEntries(Object.entries(value.records).map(([kind,items])=>[kind,new Map(items.map(item=>[item.id,item]))]));
   const store={
     get:(kind,id,selected)=>selected===project?entries[kind]?.get(id):undefined,
@@ -83,7 +83,8 @@ export function mysqlInputEvidenceReaders(value,{bundle,project,actor,input}) {
   const ingestion={retainedRunSnapshot:(taskId,runId,options)=>readRetainedRunSnapshot({store,landingStore,project},
     taskId,runId,{...options,expectedRequestHash:entries.offline_sync_run.get(runId)?.requestHash})};
   const used=checkedArchive({store,project,actor,bundle,ingestion,input});
-  const selected=relatedRecords(store,project,input,used,row=>row.requestHash);
+  const selected=relatedRecords(referenceStore??store,project,input,used,
+    referenceStore?standardRunRequestHash:row=>row.requestHash);
   for(const [kind,items] of Object.entries(selected)){
     requireEvidence(items.length===value.records[kind].length&&items.every(item=>
       inputEvidenceCanonical(item)===inputEvidenceCanonical(entries[kind].get(item.id))));

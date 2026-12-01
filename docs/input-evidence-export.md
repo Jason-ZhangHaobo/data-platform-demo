@@ -23,7 +23,7 @@ node scripts/verify-saved-sync-sql-lifecycle.mjs \
   --actor local-engineer
 ```
 
-项目和作者必须对应原包。上述身份是虚构本机示例，不是公网访问凭证。JSON 模式不接受 `--metadata`、`--landing-snapshots` 或消费/发布/报表/质量参数；原数据库模式及完整生命周期命令保持。
+项目和作者必须对应原包。上述身份是虚构本机示例。`--input-only` 与 `--input-evidence` 同用时只接受输入核验参数，省略 `--metadata` 和 `--landing-snapshots`。
 
 成功结果仍为 `LOCAL_SAVED_INPUT_ONLY`，不表示已经生成代码、发布、调度、消费或完成自主 E2E。缺失、错批、损坏、跨身份或跨项目必须拒绝，不回退当前表或其他包。
 
@@ -39,7 +39,11 @@ node scripts/verify-saved-sync-sql-lifecycle.mjs \
   --package-digest "$SYNC_PACKAGE_DIGEST"
 ```
 
-项目或原作者与默认本机示例不同时，传入对应的 `--project` 和 `--actor`。命令独立复核原快照、标准落地回执和必要的历史归档关联，无需整库、源库或 CSV。报告范围为 `LOCAL_SAVED_INPUT_ONLY`，完整发布、消费和报表仍由[同版链路复核](company-replication-playbook.md#核对-mysql-留存归档)确认。
+项目或原作者与默认本机示例不同时，传入对应的 `--project` 和 `--actor`。命令独立复核原快照、标准落地回执和必要的历史归档关联，无需整库、源库或 CSV。报告范围为 `LOCAL_SAVED_INPUT_ONLY`。
+
+## 用输入证明复核同一发布
+
+复核完整发布或单独核对授权消费时，可用 `--input-evidence` 代替 `--landing-snapshots`。保留原项目的元数据和业务快照，以及对应模式要求的原包、报表快照和溯源材料。CSV 仍需原始文件。复核器将附件与原发布的包编号和原输入元数据核对，再用原运行与调用记录检查双批结果。[同版链路复核](company-replication-playbook.md#核对-mysql-留存归档)
 
 ## API、CLI 与 MCP
 

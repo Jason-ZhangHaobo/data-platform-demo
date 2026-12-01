@@ -7,6 +7,18 @@ test('the sidecar exports only five required records and exact snapshot, preserv
  const value=buildInputEvidence(f.args),text=JSON.stringify(value);assert.equal(value.records.offline_sync_run.finalCount,0);assert.equal(value.records.offline_sync_run.readCount,1);assert.equal(value.sourceCsvIncluded,false);assert.equal(value.fullLifecycleE2E,false);assert.equal(value.immutableAuditVerified,false);assert.equal(Object.keys(value.records).length,5);for(const secret of ['PRIVATE_USER_HASH','PRIVATE_SESSION_TOKEN','PRIVATE_NEVER_EXPORT','PRIVATE_PATH','PRIVATE_UNMAPPED_VALUE','fileName','credentialSecret'])assert.equal(text.includes(secret),false);assert.equal(JSON.stringify(f.bundle),before);
  const readers=inputEvidenceReaders(value,{bundle:f.bundle,project:PROJECT,actor:'local-engineer'}),result=verifySavedSyncSqlPackageInput({...readers,project:PROJECT,actor:'local-engineer',originalPackage:f.bundle,packageDigest:f.bundle.digest,csv:f.item.csv});assert.equal(result.input.rows,0);assert.equal(result.scope,'LOCAL_SAVED_INPUT_ONLY');assert.equal(result.provenance.fullLifecycleE2E,false);assert.equal(readers.store.get('session','anything',PROJECT),undefined);
 });
+test('a portable CSV proof used with saved lifecycle records matches the original metadata and package ID',t=>{
+ const f=prepared(t),value=buildInputEvidence(f.args);
+ const selection={bundle:f.bundle,project:PROJECT,actor:'local-engineer',packageId:f.bundle.id,referenceStore:f.app.store};
+ assert.doesNotThrow(()=>inputEvidenceReaders(value,selection));
+ assert.throws(()=>inputEvidenceReaders(value,{...selection,packageId:randomUUID()}));
+ const changed=structuredClone(value);
+ changed.records.offline_sync_run.finishedAt='2025-01-01T00:00:00.000Z';
+ const {evidenceHash,...body}=changed;
+ changed.evidenceHash=publishedReportHash(body);
+ assert.doesNotThrow(()=>inputEvidenceReaders(changed,{...selection,referenceStore:undefined}));
+ assert.throws(()=>inputEvidenceReaders(changed,selection),{code:'INPUT_EVIDENCE_UNAVAILABLE'});
+});
 test('digest, project, actor, extra records, nested fields and missing target data are rejected rather than substituting a current source',t=>{
  const f=prepared(t),value=buildInputEvidence(f.args),resign=change=>{const copy=structuredClone(value);change(copy);const {evidenceHash,...body}=copy;copy.evidenceHash=publishedReportHash(body);return copy;},read=v=>inputEvidenceReaders(v,{bundle:f.bundle,project:PROJECT,actor:'local-engineer'});
  for(const changed of [resign(v=>v.records.source_revision.password='NO_EXPORT'),resign(v=>v.records.session={}),resign(v=>v.actorId=randomUUID()),resign(v=>v.projectId='another-project'),resign(v=>v.binding.sourceInputHash='0'.repeat(64)),resign(v=>v.snapshot=null),resign(v=>v.snapshot.snapshot_hash='0'.repeat(64))])assert.throws(()=>read(changed));assert.throws(()=>read({...value,evidenceHash:'0'.repeat(64)}));assert.throws(()=>buildInputEvidence({...f.args,readSnapshot:()=>undefined}));assert.deepEqual(buildInputEvidence(f.args),value);

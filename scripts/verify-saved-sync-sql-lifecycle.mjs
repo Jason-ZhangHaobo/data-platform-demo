@@ -30,7 +30,8 @@ try {
   } });
   const consumptionOnly=values["consumption-only"],inputOnly=values['input-only'],evidenceFile=values['input-evidence'];
   const selectedRequired=inputOnly?[evidenceFile===undefined?'metadata':'input-evidence','package-file','package-digest']:consumptionOnly?required.filter(key=>key!=="report-snapshots"):required;
-  if (evidenceFile!==undefined&&(!inputOnly||values.metadata!==undefined||values['landing-snapshots']!==undefined)||[...selectedRequired,"project","actor"].some(key => !values[key]?.trim()) ||
+  if (evidenceFile!==undefined&&(inputOnly&&values.metadata!==undefined||values['landing-snapshots']!==undefined) ||
+      [...selectedRequired,"project","actor"].some(key => !values[key]?.trim()) ||
       (evidenceFile===undefined&&!values['source-csv']?.trim()&&!values['landing-snapshots']?.trim()) ||
       (inputOnly ? consumptionOnly || ['business-snapshots','report-snapshots','release-id','agent-request-id'].some(key=>values[key]!==undefined) || values.lineage.length>0 || values['verify-quality']
         : consumptionOnly ? values["report-snapshots"]!==undefined || values.lineage.length>0 || values["verify-quality"]
@@ -55,11 +56,18 @@ try {
     readSnapshot=runId=>landingStore.db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(runId);
   }
   const originalPackage=JSON.parse(text(values['package-file']));
-  const readers=evidenceFile===undefined?{store:open(MetadataStore,'metadata'),readSnapshot}:inputEvidenceReaders(JSON.parse(text(evidenceFile)),{bundle:originalPackage,project:values.project,actor:values.actor});
+  const store=values.metadata===undefined?undefined:open(MetadataStore,'metadata');
+  let readers={readSnapshot};
+  if(evidenceFile!==undefined){
+    const release=store?.get('release',values['release-id'],values.project);
+    if(store&&!release?.packageId)throw Object.assign(Error('SYNC_SAVED_RECORD_MISSING'),{code:'SYNC_SAVED_RECORD_MISSING'});
+    readers=inputEvidenceReaders(JSON.parse(text(evidenceFile)),{bundle:originalPackage,project:values.project,
+      actor:values.actor,referenceStore:store,packageId:release?.packageId});
+  }
   if(evidenceFile!==undefined&&!readers.ingestion&&!values['source-csv']?.trim())throw invalid();
-  const ingestion=readers.ingestion??(landingStore&&new IngestionManager({store:readers.store,landingStore,project:values.project,
+  const ingestion=readers.ingestion??(landingStore&&new IngestionManager({store,landingStore,project:values.project,
     fixtureRoot:dirname(values['landing-snapshots'])}));
-  const common={...readers,project:values.project,actor:values.actor,packageDigest:values['package-digest'],
+  const common={store:store??readers.store,readSnapshot:readers.readSnapshot,project:values.project,actor:values.actor,packageDigest:values['package-digest'],
     csv:values['source-csv']===undefined?undefined:text(values['source-csv'],5_000_000),originalPackage,ingestion};
   const result = inputOnly?verifySavedSyncSqlPackageInput(common):await verifySavedSyncSqlLifecycle({ ...common,
     businessStore: open(BusinessQueryStore,"business-snapshots"),

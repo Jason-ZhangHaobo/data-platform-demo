@@ -344,8 +344,15 @@ test('a delivery package verifies its original MySQL landing receipt and frozen 
     const invalidSession = await fetch(client.baseUrl+'/delivery/packages/'+bundle.id+'/input-evidence?packageDigest='+bundle.digest,
       {headers:{'X-Shuduo-Client':'workbench','Cookie':'shuduo_session=invalid'}});
     assert.equal(invalidSession.status,403);
-    assert.deepEqual(verifySavedSyncSqlPackageInput({...inputEvidenceReaders(portable,{bundle,project:PROJECT,actor}),
+    const selectionWithReference={bundle,project:PROJECT,actor,referenceStore:store,packageId:bundle.id};
+    assert.deepEqual(verifySavedSyncSqlPackageInput({...inputEvidenceReaders(portable,selectionWithReference),
       project:PROJECT,actor,originalPackage:bundle,packageDigest:bundle.digest}).input,prior.input);
+    const changed=structuredClone(portable);
+    changed.records.source_metadata[0].bytes=(changed.records.source_metadata[0].bytes??0)+1;
+    const {evidenceHash,...portableBody}=changed;
+    changed.evidenceHash=publishedReportHash(portableBody);
+    assert.doesNotThrow(()=>inputEvidenceReaders(changed,{bundle,project:PROJECT,actor}));
+    assert.throws(()=>inputEvidenceReaders(changed,selectionWithReference),{code:'MYSQL_INPUT_EVIDENCE_UNAVAILABLE'});
     assert.equal(changes(),before);
   });
   assert.throws(()=>check(randomUUID()),{code:'INPUT_CHECK_ACCESS_DENIED'});
