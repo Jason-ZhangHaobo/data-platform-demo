@@ -1405,22 +1405,23 @@ export function createV2Server(options = {}) {
     serviceAgentEvents=createServiceAgentEvents({store,project:PROJECT,engine:privateServices.agentPlanner,profile:serviceAgentAccess,transport,config:eventConfig,persist:persistDevelopment,now:options.now??Date.now});
   }
   const sourceBoundServicePlansEnabled=local&&!privateDataServicesEnabled&&!serviceAccess&&!publicationAccess&&!developmentAccess;
-  const servicePlanActor=req=>auth.sessionFromHeaders(req.headers)?.user.id??'local-engineer';
-  const boundServiceContext=(binding,actorId)=>{
+  const boundServiceContext=(binding,actorId,req)=>{
     if(!sourceBoundServicePlansEnabled)throw Object.assign(fail(403,'此环境未开放同源Agent服务规划'),{code:'SOURCE_BOUND_SERVICE_PLANS_DISABLED'});
-    return resolveServicePlanSource({store,project:PROJECT,binding,actorId,services:dataServices.list()});
+    if(!actorId)throw Object.assign(fail(403,'请使用当前工作台账号核对同源规划'),{code:'SERVICE_PLAN_ACCESS_DENIED'});
+    return resolveServicePlanSource({store,project:PROJECT,binding,actorId,services:dataServices.list(),
+      ...(syncSqlLocal&&isLoopbackRequest(req)?{certifySyncSource:certifySyncService}:{})});
   };
   const ownedServicePlan=(plan,req)=>{
     if(!plan.sourceBinding)return plan;
     if(!sourceBoundServicePlansEnabled)throw Object.assign(fail(403,'此环境未开放同源Agent服务规划'),{code:'SOURCE_BOUND_SERVICE_PLANS_DISABLED'});
-    if(plan.projectId!==PROJECT||plan.scope!=='LOCAL_TEST_ONLY'||plan.submittedBy!==servicePlanActor(req))throw Object.assign(fail(403,'规划任务仅属于原创建者'),{code:'SERVICE_PLAN_ACCESS_DENIED'});
+    if(plan.projectId!==PROJECT||plan.scope!=='LOCAL_TEST_ONLY'||plan.submittedBy!==workspaceReadActor(req))throw Object.assign(fail(403,'规划任务仅属于原创建者'),{code:'SERVICE_PLAN_ACCESS_DENIED'});
     servicePlanSourceBinding(plan.sourceBinding);
     if(plan.proposal&&hash(JSON.stringify(plan.proposal))!==plan.proposalHash)throw Object.assign(fail(409,'原规划方案摘要不一致'),{code:'SERVICE_PLAN_CHANGED'});
     return plan;
   };
   const checkedServicePlan=(plan,req)=>{
     ownedServicePlan(plan,req);if(!plan.sourceBinding)return plan;
-    boundServiceContext(plan.sourceBinding,plan.submittedBy);
+    boundServiceContext(plan.sourceBinding,plan.submittedBy,req);
     assertServicePlanVersions({store,project:PROJECT,binding:plan.sourceBinding,refs:plan.selectedVersions??plan.resourceVersions});
     return plan;
   };
@@ -5571,22 +5572,22 @@ export function createV2Server(options = {}) {
       const servicePlanRequest=path.match(/^\/api\/v2\/data-services\/agent\/requests\/([a-f0-9-]+)$/);
       if(servicePlanRequest&&method==='GET'){
         if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(servicePlanRequest[1]))throw fail(422,'原规划请求编号不合法');
-        const id=store.deduplicatedId(`${PROJECT}:source-service-agent-plan:${servicePlanActor(req)}:${servicePlanRequest[1]}`);
+        const id=store.deduplicatedId(`${PROJECT}:source-service-agent-plan:${workspaceReadActor(req)}:${servicePlanRequest[1]}`);
         if(!id)throw fail(404,'未找到原规划请求，未重新提交');
         return json(res,200,readableServicePlan(get('service_agent_plan',id),req));
       }
       if (path === "/api/v2/data-services/agent/plans" && method === "GET"){
-        const binding=servicePlanSourceQuery(url.searchParams),actorId=servicePlanActor(req);
-        if(binding)boundServiceContext(binding,actorId);
+        const binding=servicePlanSourceQuery(url.searchParams),actorId=workspaceReadActor(req);
+        if(binding)boundServiceContext(binding,actorId,req);
         const plans=store.list('service_agent_plan',PROJECT).filter(plan=>binding?plan.sourceBinding&&plan.submittedBy===actorId&&
           JSON.stringify(servicePlanSourceBinding(plan.sourceBinding))===JSON.stringify(binding):!plan.sourceBinding);
         return json(res,200,plans.map(plan=>readableServicePlan(plan,req)));
       }
       if (path === "/api/v2/data-services/agent/plans" && method === "POST") {
         const body = await readBody(req),
-          message = text(body.message, 4, 2000),actorId=servicePlanActor(req);
+          message = text(body.message, 4, 2000),actorId=workspaceReadActor(req);
         if(Object.keys(body).some(key=>!['message','sourceBinding'].includes(key)))throw fail(422,'服务规划只接受需求与可选确切来源');
-        const context=Object.hasOwn(body,'sourceBinding')?boundServiceContext(servicePlanSourceBinding(body.sourceBinding),actorId):undefined;
+        const context=Object.hasOwn(body,'sourceBinding')?boundServiceContext(servicePlanSourceBinding(body.sourceBinding),actorId,req):undefined;
         if (!options.servicePlanner && !modelSettings(env).configured)
           throw new ModelUnavailable();
         const key = text(req.headers["idempotency-key"], 1, 100);
@@ -5612,7 +5613,7 @@ export function createV2Server(options = {}) {
           schedule("service_agent_plan", task, async (signal) => {
             let frozenContext;
             if(task.sourceBinding){
-              const current=boundServiceContext(task.sourceBinding,task.submittedBy);
+              const current=boundServiceContext(task.sourceBinding,task.submittedBy,req);
               assertServicePlanVersions({store,project:PROJECT,binding:task.sourceBinding,refs:task.resourceVersions,current:true});
               frozenContext={...current,services:current.services.filter(service=>task.resourceVersions.some(ref=>ref.serviceId===service.id)),resourceVersions:task.resourceVersions};
             }
@@ -5637,7 +5638,7 @@ export function createV2Server(options = {}) {
             const proposal = dataServices.validateAgentPlan(generated.plan);
             let selectedVersions;
             if(frozenContext){
-              boundServiceContext(task.sourceBinding,task.submittedBy);
+              boundServiceContext(task.sourceBinding,task.submittedBy,req);
               selectedVersions=bindServicePlanProposal(proposal,frozenContext);
               assertServicePlanVersions({store,project:PROJECT,binding:task.sourceBinding,refs:selectedVersions,current:true});
             }
@@ -5657,7 +5658,7 @@ export function createV2Server(options = {}) {
       if (serviceAgentPlan) {
         const rawPlan=get('service_agent_plan',serviceAgentPlan[1]),action=serviceAgentPlan[2];
         if(rawPlan.sourceBinding&&action==='cancel'){
-          if(!sourceBoundServicePlansEnabled||rawPlan.submittedBy!==servicePlanActor(req))throw Object.assign(fail(403,'无权取消此规划任务'),{code:'SERVICE_PLAN_ACCESS_DENIED'});
+          if(!sourceBoundServicePlansEnabled||rawPlan.submittedBy!==workspaceReadActor(req))throw Object.assign(fail(403,'无权取消此规划任务'),{code:'SERVICE_PLAN_ACCESS_DENIED'});
           servicePlanSourceBinding(rawPlan.sourceBinding);
         }
         const plan=action==='cancel'||method==='GET'&&!action?rawPlan:checkedServicePlan(rawPlan,req);

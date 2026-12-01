@@ -6,6 +6,96 @@ import {prepared}from'./fixtures/native-sync-release.mjs';
 import {nativeBatchServiceHref} from '../../web/src/native-sync-service-handoff.ts';
 import {serviceSourceFromLocation,serviceSourcesPath,sourceBoundServices,defaultBoundSourceRun} from '../../web/src/service-source-binding.ts';
 import {serviceBatchFromLocation} from '../../web/src/service-batch-scope.ts';
+import {setTimeout as pause} from 'node:timers/promises';
+
+test('source-bound DAPI and XAPI planning reuse one verified frozen batch and its own versions', async t=>{
+  const inputs=[];
+  let proposal;
+  const f=await prepared(t,{servicePlanner:async input=>{
+    inputs.push(input);
+    return {plan:proposal(input),model:'synthetic-service-planner',usage:{total_tokens:20}};
+  }});
+  const publication=await submitNativeSyncPublication(f.client,f.request,{confirm:true});
+  const [first,second]=publication.monitor.runs;
+  const binding={taskId:f.agent.id,releaseId:publication.monitor.releaseId,packageDigest:f.binding.packageDigest,sourceReleaseRunId:second.id};
+  const request={message:'基于这批冻结持仓生成虚构客户的服务方案',sourceBinding:binding};
+  const create=key=>f.http('/data-services/agent/plans',request,key);
+  assert.equal((await create(randomUUID())).status,409);
+  assert.equal(inputs.length,0);
+  for(const batch of [first,second]){
+    f.setClock(Date.parse(batch.scheduledTriggerAt));
+    await f.app.releaseScheduler.enqueue(batch.id);
+  }
+
+  const badSession=await fetch(f.client.baseUrl+'/data-services/agent/plans',{
+    method:'POST',headers:{'Content-Type':'application/json','X-Shuduo-Client':'workbench',
+      'Idempotency-Key':randomUUID(),'Cookie':'shuduo_session=invalid'},
+    body:JSON.stringify(request),
+  });
+  assert.equal(badSession.status,403);
+  assert.equal(inputs.length,0);
+
+  async function settled(id){
+    for(let index=0;index<100;index++){
+      const item=(await f.http('/data-services/agent/plans/'+id)).value;
+      if(!['QUEUED','RUNNING'].includes(item.status))return item;
+      await pause(10);
+    }
+    assert.fail('Plan did not settle');
+  }
+  const approve=async service=>{
+    const path='/data-services/dapis/'+service.id;
+    assert.equal((await f.http(path+'/test',{})).status,200);
+    assert.equal((await f.http(path+'/publish',{configHash:service.currentVersion.configHash})).status,200);
+    return service;
+  };
+  const publishDraft=async (batch,slug,fields)=>{
+    const made=await f.http('/data-services/dapis',{sourceReleaseRunId:batch.id,name:slug,slug,fields},randomUUID());
+    assert.equal(made.status,201,made.value.message);
+    return approve(made.value);
+  };
+  const other=await publishDraft(first,'frozen-other',['client_id','total_assets']);
+  proposal=input=>({serviceType:'DAPI',name:'原批持仓',slug:'frozen-agent-holdings',
+    sourceReleaseRunId:input.releaseRuns[0].id,fields:['client_id','holding_market_value']});
+  const key=randomUUID(),created=await create(key);
+  assert.equal(created.status,202);
+  const dapi=await settled(created.value.id);
+  assert.equal(dapi.status,'SUCCEEDED');
+  assert.deepEqual(inputs[0].releaseRuns.map(run=>run.id),[second.id]);
+  assert.deepEqual(inputs[0].services,[]);
+  assert.ok(!Object.hasOwn(inputs[0].releaseRuns[0],'rows'));
+  assert.equal((await f.http('/data-services/agent/requests/'+key)).value.id,dapi.id);
+  assert.equal((await create(key)).value.id,dapi.id);
+  assert.equal(inputs.length,1);
+  const applyPath='/data-services/agent/plans/'+dapi.id+'/apply';
+  const applied=await f.http(applyPath,{});
+  assert.equal(applied.status,201);
+  assert.equal(applied.value.status,'DRAFT');
+  assert.equal(applied.value.currentVersion.sourceEvidence.sourceReleaseRunId,second.id);
+  assert.equal((await f.http(applyPath,{})).value.id,applied.value.id);
+  const holdings=await approve(applied.value);
+  const cash=await publishDraft(second,'frozen-cash',['client_id','available_cash']);
+
+  proposal=()=>({serviceType:'XAPI',name:'原批资产查询',slug:'frozen-agent-view',
+    steps:[{alias:'holdings',dapiId:holdings.id},{alias:'cash',dapiId:cash.id}]});
+  const combined=await create(randomUUID());
+  assert.equal(combined.status,202);
+  const xapi=await settled(combined.value.id);
+  assert.equal(xapi.status,'SUCCEEDED',xapi.error);
+  assert.equal(inputs[1].services.some(service=>service.id===other.id),false);
+  assert.deepEqual(xapi.proposal.steps.map(step=>step.dapiVersionId),[holdings.currentVersion.id,cash.currentVersion.id]);
+  const composed=await f.http('/data-services/agent/plans/'+xapi.id+'/apply',{});
+  assert.equal(composed.status,201);
+  assert.equal(composed.value.status,'DRAFT');
+  assert.deepEqual(composed.value.currentVersion.steps,xapi.proposal.steps);
+
+  const event=f.app.store.list('monitor_event',PROJECT).find(item=>item.releaseRunId===second.id&&item.type==='BATCH_SUCCEEDED');
+  f.app.store.update('monitor_event',event.id,PROJECT,{packageDigest:'0'.repeat(64)});
+  assert.equal((await f.http('/data-services/agent/plans/'+xapi.id)).value.sourceCheck,'UNAVAILABLE');
+  assert.equal((await create(randomUUID())).status,409);
+  assert.equal(inputs.length,2);
+  assert.equal(f.calls(),2);
+});
 
 test('a completed native monitor opens services on the chosen original batch', async t=>{
   const f=await prepared(t), origin='http://127.0.0.1/v2/';
