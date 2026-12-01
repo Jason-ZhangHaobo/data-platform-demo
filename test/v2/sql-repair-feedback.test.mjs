@@ -74,8 +74,46 @@ test("the model request includes bounded real check outcomes but cannot receive 
   const prompt = JSON.parse(body.messages[1].content);
   assert.equal(prompt.repairFeedback.passedCaseCount, 4);
   assert.equal(prompt.repairFeedback.failedCaseCount, 1);
+  assert.equal(prompt.repairFocus.check, "stock-cash-duplicate-position");
+  assert.equal(prompt.repairFocus.field, "holding_market_value");
+  assert.match(prompt.repairFocus.instruction, /SELECT DISTINCT position_id.*SUM\(market_value\).*直接读此 CTE.*同额持仓/);
+  assert.match(body.messages[0].content, /按 repairFocus 核对/);
+  assert.equal(Object.hasOwn(prompt, "cashOnlyRepairFocus"), false);
   assert.doesNotMatch(body.messages[1].content, /SYNTHETIC_EXPECTED|SYNTHETIC_CLIENT|SYNTHETIC_ROW|SYNTHETIC_ACTUAL/);
   assert.equal(Object.hasOwn(prompt.context, "expected"), false);
+});
+test("holding and cash guidance follow exact failed fields in the original validation family", async () => {
+  const unrelated = receipt();
+  unrelated.validation.regressions.find(row => !row.passed).issues = ["security_count 结果不符"];
+  const otherContextId = "stock-cash-cash-change";
+  const differentContext = buildSqlRepairFeedback({ ...receipt(), contextId: otherContextId }, otherContextId);
+  assert.ok(differentContext);
+  const cash = receipt();
+  for (const row of cash.validation.regressions) {
+    row.passed = row.contextId !== "stock-cash-cash-only-client";
+    row.issues = row.passed ? [] : ["total_assets 结果不符"];
+  }
+  for (const [repairFeedback,cashOnly] of [[undefined,false],[buildSqlRepairFeedback(unrelated, contextId),false],
+    [differentContext,false],[buildSqlRepairFeedback(cash, contextId),true]]) {
+    let body;
+    await generateSql({ message: "核验虚构持仓", context: getContext(contextId), currentSql: "SELECT client_id FROM accounts",
+      error: "重复持仓：holding_market_value 结果不符", repairFeedback, remainingBudget: 16000 },
+    { DASHSCOPE_API_KEY: "sk-synthetic-test-only" }, async (_url, options) => {
+      body = JSON.parse(options.body);
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+        sql: referenceSqlForContext(contextId), explanation: "合成响应，仅验证请求契约",
+      }) } }], usage: { total_tokens: 1000 } }));
+    });
+    const prompt=JSON.parse(body.messages[1].content);
+    assert.equal(Object.hasOwn(prompt, "repairFocus"), false);
+    assert.doesNotMatch(body.messages[0].content, /按 repairFocus 核对/);
+    assert.equal(Object.hasOwn(prompt, "cashOnlyRepairFocus"), cashOnly);
+    if (cashOnly) {
+      assert.equal(prompt.cashOnlyRepairFocus.field, "total_assets");
+      assert.match(prompt.cashOnlyRepairFocus.instruction, /COALESCE.+COALESCE/);
+      assert.match(body.messages[0].content, /按 cashOnlyRepairFocus/);
+    }
+  }
 });
 test('current-code value dependencies are summarized without expressions, values or other input fields',async()=>{
  const currentSql=referenceSqlForContext(contextId),digest=createHash('sha256').update(currentSql).digest('hex'),run=receipt();run.engine='Apache Spark';run.mainSqlExecuted=true;run.revisionHash=digest;
