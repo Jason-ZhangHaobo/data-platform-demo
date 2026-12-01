@@ -5,14 +5,16 @@ import {localServiceSources} from './local-service-sources.mjs';
 import {fundAgentTaskConsumption} from './fund-agent-task-consumption.mjs';
 import {readSyncSqlPaginationCoverage} from './sync-sql-service-source.mjs';
 const fail=()=>Object.assign(new Error('任务、交付包与本机发布来源不一致'),{status:409,code:'LOCAL_CONSUMPTION_SOURCE_MISMATCH'});
+const unsupportedBatch=()=>Object.assign(new Error('此类本机发布尚未开放精确批次消费读取'),{status:422,code:'LOCAL_BATCH_SCOPE_UNSUPPORTED'});
 const agentSource=record=>record&&[undefined,'AGENT'].includes(record.sourceKind)&&record.sourceAttribution===undefined;
 
 // The HTTP route is local-only; every relationship is rebuilt from stored records.
 // No mutations, credential creation, model calls or Spark execution occur here.
 export async function localTaskConsumption({store,project,agent,packageDigest,releaseId,callIdDigest,batchId,nativeVersionHistory=false,manager,timeUnitMs,fundSignedExecutionFor,syncSourcesFor}) {
- if(batchId && !agent.syncInput && !nativeVersionHistory) throw Object.assign(Error('本机精确批次仅适用于冻结持仓发布'),{status:422,code:'LOCAL_BATCH_SCOPE_UNSUPPORTED'});
+ if(batchId && !releaseId) throw fail();
  if(nativeVersionHistory && (!batchId || !releaseId || agent.syncInput || agent.fundPreparation)) throw fail();
  if(agent.fundPreparation){
+  if(batchId) throw unsupportedBatch();
   if(!releaseId)throw Object.assign(Error('基金消费须指定原发布编号和包摘要'),{status:422,code:'FUND_AGENT_RELEASE_REQUIRED'});
   return fundAgentTaskConsumption({store,project,agent,packageDigest,releaseId,callIdDigest,manager,timeUnitMs,fundSignedExecutionFor});
  }
@@ -22,13 +24,14 @@ export async function localTaskConsumption({store,project,agent,packageDigest,re
   if(!stored||agent.status!=='SUCCEEDED'||!agentSource(agent)||JSON.stringify(agent.attempts)!==JSON.stringify(stored.attempts))throw fail();
   const selectedRelease=store.get('release',releaseId,project),selectedPackage=selectedRelease&&store.get('delivery_package',selectedRelease.packageId,project);
   if(selectedPackage?.manifest?.source?.outputContract){
+   if(batchId) throw unsupportedBatch();
    if(callIdDigest!==undefined)throw Object.assign(new Error('分布消费使用原固定批次核验'),{status:422,code:'EXACT_DISTRIBUTION_CALL_UNSUPPORTED'});
    return distributionTaskConsumption({store,project,agent,packageDigest,releaseId,manager});
   }
   const sync = selectedPackage?.manifest?.source?.syncInput;
   if (Boolean(agent.syncInput) !== Boolean(sync)) throw fail();
   const selection={taskId:agent.id,packageDigest,releaseId},sources=sync ? syncSourcesFor(selection) : localServiceSources({store,project,selection}),ids=new Set(sources.map(source=>source.id));
-  if ((sync || nativeVersionHistory) && (sources.length !== 2 || batchId && !ids.has(batchId))) throw fail();
+  if (((sync || nativeVersionHistory) && sources.length !== 2) || (batchId && !ids.has(batchId))) throw fail();
   const getRelease=id=>id===releaseId&&sources.length?{...store.get('release',id,project),sourceAgentTaskId:agent.id,sourceKind:'AGENT'}:undefined;
   const report = await privateTaskConsumption({taskId:agent.id,packageDigest,releaseId,callIdDigest,batchId,
    includeRetiredBatchVersions:Boolean(sync&&batchId)||nativeVersionHistory,registeredBatchCatalog:nativeVersionHistory,scope:'LOCAL_TEST_ONLY',services:manager.list(),
