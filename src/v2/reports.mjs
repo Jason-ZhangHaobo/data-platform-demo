@@ -478,8 +478,11 @@ export class ReportManager {
       run = report.runs.find((item) => item.id === (runId ?? report.lastRunId));
     if (!run || run.status !== "SUCCEEDED")
       throw fail(409, "报表尚无成功运行，不能导出", "REPORT_RUN_REQUIRED");
-    const partitioned=Boolean(run.outputContractId), fund=run.outputContractId===fundReportContractId;
-    if ((fund || isSyncReportEvidence(run.sourceEvidence)) && stableHash(run.widgets) !== run.resultHash)
+    const version = report.versions.find((item) => item.id === run.reportVersionId);
+    const partitioned = Boolean(run.outputContractId), fund = run.outputContractId === fundReportContractId;
+    if ((partitioned || version?.outputContractId) && run.outputContractId !== version?.outputContractId)
+      throw fail(409, "报表运行口径与原版本不一致", "REPORT_RUN_CORRUPT");
+    if ((partitioned || isSyncReportEvidence(run.sourceEvidence)) && stableHash(run.widgets) !== run.resultHash)
       throw fail(409, "报表结果摘要与原运行不一致", "REPORT_RUN_CORRUPT");
     const rows = [partitioned?["widget_id","title",fund?"portfolio_slice":"customer_slice",fund?"portfolio_label":"client_label","trade_date","group","value"]:["widget_id", "title", "group", "value"]];
     for (const widget of run.widgets) {

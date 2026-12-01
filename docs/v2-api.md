@@ -459,7 +459,7 @@ FC 公网入口启用时，`GET /contexts` 通过入口、来源和项目检查�
 | GET /reports/:id | 无 | 当前/历史版本与全部聚合运行 |
 | POST /reports/:id/versions | 组件/说明 + 幂等键 | 创建固定当前数据集快照的新版本 |
 | POST /reports/:id/run | 空对象 + 幂等键 | 实际执行KPI/BAR/PIE受限聚合并保存摘要 |
-| GET /reports/:id/export | 无 | 导出最后成功运行的聚合CSV，不含明细行 |
+| GET /reports/:id/export | 可选 `run_id`，对应当前账号报表的一次成功运行 | 导出指定运行的聚合 CSV。省略时取最后成功版本。分布报表的口径或结果摘要失配时返回 409。 |
 | GET/POST /reports/agent/plans | 列表或自然语言需求 | 真实模型基于字段和快照摘要生成报表方案 |
 | GET /reports/agent/plans/:id/clarification | 本人原问题 | 读取来源、原需求、问题摘要与可答复轮数 |
 | POST /reports/agent/plans/:id/clarify | 问题摘要、答复、幂等键 | 对同一来源规划后续方案。独立会话按父问题固定答复编号，专业工作台可有独立分支 |

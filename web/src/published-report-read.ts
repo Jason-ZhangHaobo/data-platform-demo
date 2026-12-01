@@ -116,7 +116,8 @@ export function boundPublishedReports(value: unknown, source: PublishedReportSou
   }
   return results;
 }
-export async function checkedPublishedReportExport(value: unknown, result: PublishedReportResult, { originalRequest = false } = {}) {
+export async function checkedPublishedReportExport(value: unknown,
+  result: Pick<PublishedReportResult, "exportable" | "reportId" | "versionId" | "runId">, { originalRequest = false } = {}) {
   if ((!result.exportable && !originalRequest) || !record(value) || value.reportId !== result.reportId || value.reportVersionId !== result.versionId || value.runId !== result.runId ||
     typeof value.content !== "string" || value.contentType !== "text/csv; charset=utf-8" || !hash(value.contentHash) ||
     typeof value.fileName !== "string" || !/^[a-z][a-z0-9_]*-[a-f0-9]{8}\.csv$/.test(value.fileName)) throw invalid();

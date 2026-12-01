@@ -4112,8 +4112,13 @@ export function createV2Server(options = {}) {
           });
         }
         if (method === "GET" && !action) return json(res, 200, report);
-        if (method === "GET" && action === "export")
-          return json(res, 200, reports.exportReport(report.id));
+        if (method === "GET" && action === "export") {
+          const query = url.searchParams;
+          if (query.size > 1 || (query.size === 1 && !query.has("run_id")))
+            throw fail(422, "导出只接受一个确切报表运行编号");
+          const runId = query.has("run_id") ? publishedReportSourceBatchId(query.get("run_id")) : undefined;
+          return json(res, 200, reports.exportReport(report.id, runId));
+        }
         if (method === "POST" && action === "versions") {
           const body = await readBody(req),
             key = text(req.headers["idempotency-key"], 1, 100),

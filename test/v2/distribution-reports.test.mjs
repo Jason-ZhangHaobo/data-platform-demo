@@ -40,3 +40,36 @@ test('both distribution families retain registered values across all ten frozen 
   const grain=structuredClone(overview);grain.datasets[0].snapshots[0].fields=['asset_class','holding_market_value'];assert.throws(()=>boundPublishedReports(grain,source));assert.equal(f.calls(),2);
  });
 });
+
+test('classic distribution export pins the selected run and rejects an inconsistent stored result', async t => {
+  const f = await setup(t, 'holdings-industry-t1');
+  const requestId = randomUUID();
+  const {body: report} = await f.call('/reports/published', {name:'行业分布导出核验', source:f.source}, requestId);
+  assert.equal(report.status, 'SUCCEEDED');
+  const base = '/reports/' + report.reportId;
+  const path = base + '/export';
+  const pinned = path + '?run_id=' + report.reportRunId;
+  const {body: original} = await f.call(pinned);
+  assert.equal(original.runId, report.reportRunId);
+  assert.equal((await f.call(base + '/run', {}, randomUUID())).status, 201);
+  assert.notEqual((await f.call(path)).body.runId, report.reportRunId);
+  assert.deepEqual((await f.call(pinned)).body, original);
+  assert.equal((await f.call(path + '?run_id=' + randomUUID())).status, 409);
+  assert.equal((await f.call(pinned + '&run_id=' + randomUUID())).status, 422);
+
+  const record = f.store.get('report_run', report.reportRunId, PROJECT);
+  const widgets = structuredClone(record.widgets);
+  widgets[0].series[0].value = '9999.00';
+  f.store.update('report_run', record.id, PROJECT, {widgets});
+  const inconsistent = await f.call(pinned);
+  assert.equal(inconsistent.status, 409);
+  assert.equal(inconsistent.body.code, 'REPORT_RUN_CORRUPT');
+  assert.equal((await f.call('/reports/published/requests/' + requestId + '/export')).status, 409);
+  assert.equal((await f.call(path)).status, 200);
+
+  f.store.update('report_run', record.id, PROJECT, {widgets:record.widgets, outputContractId:undefined});
+  const wrongContract = await f.call(pinned);
+  assert.equal(wrongContract.status, 409);
+  assert.equal(wrongContract.body.code, 'REPORT_RUN_CORRUPT');
+  assert.equal(f.calls(), 2);
+});
