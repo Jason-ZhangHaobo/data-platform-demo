@@ -527,6 +527,16 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
         {workflow.package && <Suspense fallback={<p role="status">正在读取原包调度说明…</p>}><FrozenSchedulePanel key={workflow.package.digest} api={api} packageId={workflow.package.id} packageDigest={workflow.package.digest} current={current}/></Suspense>}
         {workflow.package && packageInput && <Suspense fallback={<p role="status">正在加载原包输入证明…</p>}><InputEvidencePanel key={workflow.package.digest} api={api} packageId={workflow.package.id} packageDigest={workflow.package.digest} knownMysql={knownMysql} packageInput={packageInput} current={current} reviewTarget={!manual&&!assisted&&delivery&&workflow.verification?.status==="SUCCEEDED"?{taskId,deliveryId:delivery.id,verificationId:workflow.verification.id,enabled:canWrite&&current&&fileVerified&&!working,mayPublish:canPublish!==false}:undefined}/></Suspense>}
         {workflow.package && <DeliveryFilePreview key={workflow.package.digest} bundle={workflow.package} current={current} onDownload={download} />}
+        {evidenceRead==="READY" && workflow.fundSqlReview && <details className="delivery-version-details">
+          <summary>原版本的模型 SQL 阶段</summary>
+          <p>以下三段由模型生成。平台补充去重、独立市值分母、未穿透计算和占比，完整查询见同包 main.sql。</p>
+          <small>原代码版本 {workflow.fundSqlReview.revisionId}</small>
+          {[
+            ["持仓读取",workflow.fundSqlReview.stages.positionRows],
+            ["权重读取",workflow.fundSqlReview.stages.allocationRows],
+            ["已穿透金额计算",workflow.fundSqlReview.stages.coveredAmounts],
+          ].map(([label,sql])=><div key={label}><strong>{label}</strong><pre className="agent-delivery-file" tabIndex={0} aria-label={label}>{sql}</pre></div>)}
+        </details>}
         {checkedBatch && (evidenceRead==="READY" || checkedBatch.pending) && <p role="status">{checkedBatch.message}</p>}
         {workflow.verification && <><p className={fileVerified ? "passed" : ""}>{preparationUnknown?'历史文件演练：':'文件演练：'}{fileVerified ? (fund?"主 SQL、测试 SQL 与登记基金断言通过":"主SQL、测试SQL与五场景回归全部通过") : workflow.verification.status} · {workflow.verification.engine} {workflow.verification.engineVersion}</p>
           <dl className="delivery-review-source" aria-label="交付演练来源"><dt>文件演练编号</dt><dd>{workflow.verification.id}</dd><dt>源代码版本</dt><dd>{delivery?.sourceRevisionId ?? "未确认"}</dd><dt>源运行批次</dt><dd>{delivery?.sourceRunId ?? "未确认"}</dd></dl>

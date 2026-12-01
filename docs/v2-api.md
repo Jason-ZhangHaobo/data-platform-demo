@@ -183,6 +183,8 @@ GET `/quality/rules/:id/version-requests/:requestId`仅按原UUID回读，404 QU
 
 默认关闭的 `V2_INVITED_FUND_SQL_STAGES` 可在满足前述受邀开发约束时，为新基金任务选用分段编译。原请求正文保持兼容。任务回执的 `fundSqlProtocol` 固定创建时所选协议，代码版本的 `fundSqlGeneration` 保存三段模型 SQL 和编译摘要，交付清单的 `attribution.compilation` 与 `fundDevelopment` 分别绑定编译来源和签名 Worker 回执。
 
+原包的工作流 GET 对照保存版本、包内 `main.sql` 与编译摘要后，可返回 `fundSqlReview`。其中 `revisionId` 绑定原版本，`stages` 含持仓读取、权重读取和已穿透金额计算。工作台在交付文件旁展示这些模型阶段。读取权限沿用原任务及交付范围，CLI／MCP 同源。原编译或版本材料不符时，按原交付的一致性错误处理。
+
 CLI 使用 `shuduo agent prepare-delivery --id TASK_ID --source-file SOURCE_JSON --request-id UUID --confirm`，来源文件为工作流返回的 `preparationSource`。演练使用 `shuduo agent advance-delivery --id DELIVERY_ID --version VERSION --package-id UUID --package-digest SHA256 --confirm`，续接附 `--verification-id UUID`。MCP 对应 `agent_delivery_prepare` 的 `expectedSource`、`requestId`、`confirm` 与 `agent_delivery_advance` 的 `rehearsal`、`confirm`。
 
 基金接口使用确切的 `SERVICE_CONSUMPTION_ONLY` 窗口。消费计划增加 `outputContractId: "securities-fund-lookthrough-v1"`，同一批次依次配置金额 DAPI、占比 DAPI，均携带组合、交易日与资产类别键。组合 XAPI 固定两个子版本。调用应用仅授权金额 DAPI 和组合 XAPI，服务端校验原发布审阅、两条成功监控事件及各自签名结果。外部 GET 支持 `portfolio_id`、`trade_date`、`asset_class` 和分页。任务消费回执协议为 `shuduo-private-fund-agent-consumption/v1`；加 `release_batch_id` 读取单批结果，任务级状态须两批均通过。凭证撤销后仍能核验原成功记录。

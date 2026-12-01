@@ -3504,6 +3504,15 @@ async function fundPilotJourney(t,{publication=false,staged=false,reproduction}=
   if(staged){
     assert.equal(pack.manifest.source.attribution.compilation.sqlHash,revision.hash);
     assert.equal(pack.manifest.source.attribution.compilation.stageDigest,revision.fundSqlGeneration.stageDigest);
+    const review=workflowBefore.body.fundSqlReview;
+    assert.deepEqual(review,{revisionId:revision.id,stages:revision.fundSqlGeneration.stages});
+    const selection={taskId:created.body.id,contextId,revisionId:done.body.revisionId,
+      runId:run.id,fundPreparation:done.body.fundPreparation,manual:false};
+    const substituted=structuredClone(workflowBefore.body);
+    substituted.fundSqlReview.stages.positionRows='SELECT * FROM different_positions';
+    await assert.rejects(()=>checkedAgentWorkflow(substituted,selection));
+    substituted.fundSqlReview={...review,revisionId:randomUUID()};
+    await assert.rejects(()=>checkedAgentWorkflow(substituted,selection));
   }
   assert.equal(pack.manifest.source.fundDevelopment.testSqlDigest,sha256(pack.files['tests.sql']));
   assert.equal(pack.manifest.source.fundDevelopment.jobDigest,sha256(queued.serialized));
@@ -3546,8 +3555,14 @@ async function fundPilotJourney(t,{publication=false,staged=false,reproduction}=
   assert.equal(finalWorkflow.verification.id,pending.verificationId);
   assert.equal(finalWorkflow.verification.testSqlValidation.passed,true);
   assert.equal(finalWorkflow.publication.available,false);
-  assert.equal((await cli(['workflow','--id',created.body.id])).verification.id,pending.verificationId);
-  assert.equal((await mcp('agent_development_workflow',{taskId:created.body.id})).package.digest,pack.digest);
+  const cliWorkflow=await cli(['workflow','--id',created.body.id]);
+  const mcpWorkflow=await mcp('agent_development_workflow',{taskId:created.body.id});
+  assert.equal(cliWorkflow.verification.id,pending.verificationId);
+  assert.equal(mcpWorkflow.package.digest,pack.digest);
+  if(staged){
+    assert.deepEqual(cliWorkflow.fundSqlReview,finalWorkflow.fundSqlReview);
+    assert.deepEqual(mcpWorkflow.fundSqlReview,finalWorkflow.fundSqlReview);
+  }
   assert.equal((await f.call(publicationPreflightPath(created.body.id,{
     sourceKind:'AGENT',sourceRunId:run.id,packageDigest:pack.digest,verificationId:pending.verificationId}))).status,403);
   assert.equal((await f.call('/delivery/packages/'+pack.id)).status,200);

@@ -100,6 +100,18 @@ export function fundAgentDeliveryAttribution({ agent, run, revision }) {
     modelMode: agent.mode, preparation, agentIndependentE2E: false, ...(compilation ? { compilation } : {}) };
 }
 
+export function fundSqlReviewForPackage(bundle, revision) {
+  const source = bundle?.manifest?.source, compilation = source?.attribution?.compilation;
+  if (compilation === undefined) return;
+  const generation = revision?.fundSqlGeneration;
+  if (!revision || revision.id !== source.revisionId || revision.contextId !== source.contextId ||
+      revision.hash !== source.sqlHash || revision.sql !== bundle.files?.["main.sql"] ||
+      !same(verifiedFundSqlGeneration(generation, revision.sql, compilation?.basisDigest), compilation))
+    throw fail();
+  const { positionRows, allocationRows, coveredAmounts } = generation.stages;
+  return { revisionId: revision.id, stages: { positionRows, allocationRows, coveredAmounts } };
+}
+
 export function createFundTestSql(expected, contextId = fundContextId) {
   if (!same(expected, fundContext(contextId).expected)) throw fail();
   const checks = expected.map(row => {
