@@ -5,10 +5,10 @@ import {fundContext} from "./fund-lookthrough.mjs";
 import {distributionReportTemplate, distributionReportMetadata, fundReportContractId} from "./distribution-report-contract.mjs";
 import {getContext} from './context.mjs';import {verifyOutputRows} from './output-contracts.mjs';
 const fail=()=>Object.assign(Error('分布报表的确切来源、快照或分类结果未确认'),{status:409,code:'DISTRIBUTION_REPORT_UNPROVEN'});
-export function resolveDistributionReportSource({store,project,source,actorId,hash}){
+export function resolveDistributionReportSource({store,project,source,actorId,hash,historyReleaseId}){
  const get=(k,id)=>store.get(k,id,project),release=get('release',source.releaseId),bundle=get('delivery_package',release?.packageId),batch=get('release_run',source.batchId),agent=get('agent',source.taskId);
  if(source.kind!=='AGENT'||!agent||agent.submittedBy!==actorId&&!(actorId==='local-engineer'&&agent.submittedBy===undefined))throw Object.assign(Error('分布报表须属于原任务发起人'),{status:403,code:'REPORT_SOURCE_OWNER'});
- const proof=certifiedDistributionSource({store,project,run:batch});
+ const proof=certifiedDistributionSource({store,project,run:batch,historyReleaseId});
  if(!proof||proof.sourceEvidence.sourceTaskId!==source.taskId||proof.sourceEvidence.releaseId!==source.releaseId||proof.sourceEvidence.packageDigest!==source.packageDigest||proof.sourceEvidence.sourceRevisionId!==source.revisionId||proof.sourceEvidence.sourceRunId!==source.runId||bundle?.digest!==source.packageDigest)throw fail();
  const c=proof.outputContract,rows=normalizedDistributionRows(batch.rows,c.id),context=getContext(bundle.manifest.source.contextId);
  return {asset:{id:'dataset:'+c.id,versionId:batch.id,evidenceHash:hash(rows),fields:c.fields,outputContractId:c.id},rows,context:{id:context.id,name:context.name,definition:context.definition},source,sourceEvidence:proof.sourceEvidence};

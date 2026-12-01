@@ -172,7 +172,7 @@ GET `/quality/rules/:id/version-requests/:requestId`仅按原UUID回读，404 QU
 | `POST /reports/published`（基金组合） | 原本机工程师，`MANUAL` 来源指定发布、包、代码、开发运行和批次，可选 `fund_exposure_amount` 与 `fund_exposure_ratio` | 创建固定快照与按组合和交易日切片的报表。原幂等编号可查询或续接，`/reports/{id}/export` 返回同版本脱敏 CSV |
 | `GET /reports/published/requests/{requestId}/result` | 原本机工程师，原请求已成功，无附加查询参数 | 仅返回原请求的脱敏报表组件、固定版本、运行、快照及来源摘要。未完成或证据不一致时拒绝，读取无写入 |
 | `GET /reports/published/requests/{requestId}/lineage` | 原本机工程师，基金报表原请求已成功，无附加查询参数 | 重新核对报表、快照与原批次监控，返回快照字段、摘要、发布状态及该批次事件。已替换或停止的发布在证据完整时可回看，活跃消费资格保持关闭 |
-| 同一路径，持仓资产类别或行业分布 | 原本机任务发起人，原报表已成功且原批次可核验。附 `download_digest` 可取得固定摘要附件 | 重读原包、实际批次与监控，核对报表、快照及显示结果。返回 `shuduo-distribution-report-lineage/v1`，仅含编号、时间、字段与摘要。摘要已变化时返回 409 |
+| 同一路径，持仓资产类别或行业分布 | 原本机任务发起人，原报表已成功且原批次可核验。附 `download_digest` 可取得固定摘要附件 | 核对原包、批次、监控、报表与快照。发布停止后须核对同包停止事件与此前两个成功批次，附件摘要不变。证据或摘要不符时返回 409 |
 | `GET /reports/published/requests/{requestId}/development` | 原本机工程师，基金报表原请求已成功，无附加查询参数 | 核对同一发布包后返回原 SQL、代码版本、开发运行、独立断言及演练测试 SQL 摘要。SQL 和断言记录不一致时拒绝 |
 | `GET /data-services/task-evidence` | 必须有 `agent_task_id/package_digest`；可加 `release_id` 锁定发布，同时可用 `call_id_digest` 读取当前固定版本的原调用 | 固定服务版本及所有 XAPI 子版本必须来自相同发布和成功批次。原调用缺失时保留待核验状态 |
 

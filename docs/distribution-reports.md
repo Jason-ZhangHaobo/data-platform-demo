@@ -24,6 +24,8 @@ Agent交付页和经典报表模块共用数据集、不可变版本和实际结
 
 使用 `shuduo reports lineage --request-id UUID` 或 MCP 的 `report_published_lineage` 读取同一证据。命令行可加 `--download-digest SHA256 --out-file evidence.json` 保存固定摘要的附件。离线用 `shuduo reports verify-distribution-lineage --file evidence.json --digest SHA256` 复核，摘要须来自独立保存的原核验结果。离线通过证明文件与预期摘要吻合，平台授权及运行状态以在线校验为准。
 
+工程师停止本机发布后，已完成报表仍可按原请求下载同摘要溯源。服务端核对同包的停止事件及停止前两个批次的成功记录，任一证据失配会拒绝溯源。停用发布的 DAPI／XAPI 会拒绝查询。查询过程中停用时，服务端在返回数据前再检查一次发布状态。
+
 模型规划只获得字段、口径、源摘要和可用组件，不获得客户／持仓行或独立预期。规划、审阅及实际生成保持原有独立步骤；真实模型和云端全链路仍须另验。
 
 ## 验收

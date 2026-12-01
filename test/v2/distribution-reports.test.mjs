@@ -118,3 +118,68 @@ test('distribution lineage binds the original owner, snapshot, report and schedu
   assert.equal(f.store.list('report_run', PROJECT).length, 1);
   assert.equal(f.calls(), 2);
 });
+
+test('stopping a distribution release preserves original lineage and closes DAPI and XAPI reads', async t => {
+  const f = await setup(t, 'holdings-industry-t1');
+  const requestId = randomUUID();
+  const input = {name:'虚构停用前报表', source:f.source};
+  const {body: receipt} = await f.call('/reports/published', input, requestId);
+  assert.equal(receipt.status, 'SUCCEEDED');
+  const path = '/reports/published/requests/' + requestId + '/lineage';
+  const first = await f.call(path);
+  assert.equal(first.status, 200);
+  const lineage = await checkedDistributionReportLineage(first.body, {receipt});
+
+  const manager = f.app.dataServices;
+  const values = manager.createDapi({name:'虚构分布金额', slug:'stop-distribution-values',
+    sourceReleaseRunId:f.batch.id, fields:['holding_market_value']});
+  const ratios = manager.createDapi({name:'虚构分布比例', slug:'stop-distribution-ratios',
+    sourceReleaseRunId:f.batch.id, fields:['market_value_ratio']});
+  for (const service of [values, ratios]) {
+    await manager.test(service.id);
+    manager.publish(service.id);
+  }
+  const combined = manager.createXapi({name:'虚构分布组合', slug:'stop-distribution-combined',
+    steps:[{alias:'values',dapiId:values.id}, {alias:'ratios',dapiId:ratios.id}]});
+  await manager.test(combined.id);
+  manager.publish(combined.id);
+  const {token} = manager.createApplication({name:'虚构停用验收调用方', serviceIds:[values.id, combined.id]});
+  const baseUrl = 'http://127.0.0.1:' + f.app.server.address().port + '/api/v2';
+  const authorized = {headers:{Authorization:'Bearer ' + token}};
+  const endpoints = ['/open/dapis/' + values.slug, '/open/xapis/' + combined.slug];
+  for (const endpoint of endpoints) assert.equal((await fetch(baseUrl + endpoint, authorized)).status, 200);
+
+  const engine = manager.executeDapi;
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  manager.executeDapi = async (...args) => { entered.resolve(); await resume.promise; return engine.apply(manager, args); };
+  const inFlight = assert.rejects(manager.invoke('DAPI', values.slug, authorized.headers.Authorization),
+    error => error.code === 'DISTRIBUTION_RELEASE_UNAVAILABLE');
+  await entered.promise;
+  try {
+    const stopped = await f.call('/releases/' + f.release.id + '/cancel', {packageDigest:f.p.pkg.digest});
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.body.status, 'CANCELLED');
+  } finally {
+    resume.resolve();
+  }
+  await inFlight;
+  manager.executeDapi = engine;
+  for (const endpoint of endpoints) {
+    const stopped = await fetch(baseUrl + endpoint, authorized);
+    assert.equal(stopped.status, 409);
+    assert.equal((await stopped.json()).code, 'DISTRIBUTION_RELEASE_UNAVAILABLE');
+  }
+  assert.throws(() => manager.publish(combined.id), error => error.code === 'DISTRIBUTION_RELEASE_UNAVAILABLE');
+  assert.equal((await f.call('/reports/published', input, randomUUID())).status, 409);
+  assert.deepEqual((await f.call(path)).body, lineage);
+  const attachment = await downloadDistributionReportLineage(new V2Client({baseUrl}), {requestId, downloadDigest:lineage.digest});
+  assert.deepEqual(JSON.parse(attachment.bytes), lineage);
+  assert.equal((await fetch(baseUrl + path, authorized)).status, 403);
+
+  const stop = f.store.list('monitor_event', PROJECT).find(event => event.type === 'RELEASE_CANCELLED');
+  f.store.update('monitor_event', stop.id, PROJECT, {packageDigest:'0'.repeat(64)});
+  assert.equal((await f.call(path)).status, 409);
+  assert.equal((await f.call(path + '?download_digest=' + lineage.digest)).status, 409);
+  assert.equal(f.store.list('report_run', PROJECT).length, 1);
+  assert.equal(f.calls(), 2);
+});
