@@ -1,41 +1,12 @@
-import { layoutTokens } from "./sql-repair-progress.mjs";
+import { checkedPositionProjection } from "./authorized-position-rows.mjs";
 
 export const distributionRowsInstruction =
   "positionRowsSql 只写一个明细 SELECT，读取已限定在本次交易日和顾问范围的 authorized_positions。明细与最终结果是两个阶段。明细必须投影 position_id、client_id、security_code、market_value 及本次分类字段，沿用原字段名。分类整理、去重、汇总、空持仓和占比由平台组装。";
 
 export function compileDistributionRows(value, dimension) {
-  if (!["asset_class", "industry"].includes(dimension) || typeof value !== "string" || value.length > 1200)
+  if (!["asset_class", "industry"].includes(dimension))
     throw new Error("Invalid distribution position stage");
-  const sql = value.trim().replace(/;$/, "").trimEnd(), tokens = layoutTokens(sql);
-  if (tokens?.[0]?.[0].toUpperCase() !== "SELECT")
-    throw new Error("Invalid distribution position stage");
-  const words = tokens.map(([token]) => token.toUpperCase());
-  const from = words.indexOf("FROM");
-  const tail = words.slice(from + 1);
-  const alias = /^[A-Z_][A-Z0-9_]*$/;
-  const selectedPositions = tail[0] === "AUTHORIZED_POSITIONS" || tail[0] === "`AUTHORIZED_POSITIONS`";
-  if (from < 2 || words.lastIndexOf("FROM") !== from || words.lastIndexOf("SELECT") !== 0 || !selectedPositions ||
-      !(tail.length === 1 || tail.length === 2 && alias.test(tail[1]) ||
-        tail.length === 3 && tail[1] === "AS" && alias.test(tail[2])))
-    throw new Error("Invalid distribution position source");
-  const qualifier = tail.length === 1 ? "AUTHORIZED_POSITIONS" : tail.at(-1);
-  const columns = words.slice(1, from).join(" ").split(",").map(part => {
-    const projection = part.trim().split(" . ");
-    if (projection.length > 2 || projection.length === 2 && projection[0] !== qualifier)
-      throw new Error("Invalid distribution position column");
-    return projection.at(-1).replace(/^`([A-Z0-9_]+)`$/, "$1");
-  });
-  const expected = ["POSITION_ID", "CLIENT_ID", "SECURITY_CODE", "MARKET_VALUE", dimension.toUpperCase()];
-  if (columns.length !== expected.length || !expected.every(column => columns.includes(column)))
-    throw new Error("Invalid distribution position columns");
-  let depth = 0;
-  for (const [token] of tokens) {
-    if (token === ";" || token.startsWith("--") || token.startsWith("/*"))
-      throw new Error("Invalid distribution position stage delimiter");
-    if (token === "(") depth++;
-    if (token === ")" && --depth < 0) throw new Error("Invalid distribution position stage boundary");
-  }
-  if (depth !== 0) throw new Error("Invalid distribution position stage boundary");
+  const sql = checkedPositionProjection(value, ["position_id", "client_id", "security_code", "market_value", dimension]);
   return `WITH distribution_clients AS (
   SELECT DISTINCT client_id FROM accounts WHERE advisor_id = '{{advisor_id}}'
 ), authorized_positions AS (
