@@ -52,7 +52,12 @@ function sqlResponseFormat(basis, stagedFundSql) {
         explanation: text(95),
       }),
       object({
-        requirement: object({ kind: { const: "CLARIFICATION_REQUIRED" }, ...requestBinding, question: text(95) }),
+        requirement: object({
+          kind: { const: "CLARIFICATION_REQUIRED" },
+          ...requestBinding,
+          summary: text(120),
+          question: { type: "string", pattern: "^[^?？\\r\\n]{5,119}[?？]$" },
+        }),
         [stagedFundSql ? "fundStages" : "sql"]: { type: "null" },
         explanation: text(95),
       }),
@@ -172,7 +177,9 @@ export async function generateSql(
     requirementResponse:{notice:'同一次响应给出需求理解与代码，不额外调用。理解是可审阅提案，不得声称执行或验证成功。',
       development:{kind:'DEVELOPMENT',basisDigest:requirementBasis.digest,summary:'简述本次需求',grain:requirementBasis.grain,
         metrics:`逐项返回basis.metrics全部${requirementBasis.metrics.length}项：field、meaning（解释计算含义）、sourceFields（包含必需的真实字段引用）`,constraints:requirementBasis.constraints},
-      clarification:{kind:'CLARIFICATION_REQUIRED',basisDigest:requirementBasis.digest,summary:'说明不确定或超出登记范围之处',question:'一个必要的澄清问题'},
+      clarification:{kind:'CLARIFICATION_REQUIRED',basisDigest:requirementBasis.digest,
+        summary:'用一句短句指出缺失的数据或未确认的口径，不超过60个字。',
+        question:'向用户提出一个可直接回答的完整短问句，说明需要补什么或可按什么继续，不超过50个字，以问号结尾。示例：请补充每日行情，还是先按已登记口径继续？'},
       boundary:stagedFundSql ? "不确定或超出登记口径时返回澄清，fundStages 为 null。" : distribution?'只允许当前登记分布和粒度；未登记指标、穿透、空头或不同分母返回一个澄清问题，sql为null。':'用户需求若需要未登记字段、不同粒度或无法确定的口径，返回澄清，不以当前五字段冒充；澄清时sql为null。'},
     context: {
       name: context.name,
