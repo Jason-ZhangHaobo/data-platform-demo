@@ -1,4 +1,4 @@
-import type {ReportSourceEvidence} from "./published-report-read";
+import { checkedPublishedReportExport, type ReportSourceEvidence } from "./published-report-read";
 import {streamCitationValid, type StreamAssetCitation} from "./asset-read";
 import {distributionReportTemplate} from '../../src/v2/distribution-report-contract.mjs';
 const ReportProvenancePanel=lazy(async()=>({default:(await import('./ReportProvenancePanel')).ReportProvenancePanel}));
@@ -293,19 +293,20 @@ function ReportCatalog({ api, canWrite, handoffMessage }: WorkbenchProps) {
       "报表组件已在固定快照上实际聚合",
     );
   const download = async () => {
-    if (!selectedReport) return;
+    if (!selectedReport || !latestRun) return;
     setBusy("export");
     setError("");
     try {
-      const exported = await api<{
-        fileName: string;
-        contentType: string;
-        content: string;
-      }>(`/reports/${selectedReport.id}/export`),
-        url = URL.createObjectURL(
-          new Blob([exported.content], { type: exported.contentType }),
-        ),
-        anchor = document.createElement("a");
+      const raw = await api(
+        `/reports/${selectedReport.id}/export?run_id=${encodeURIComponent(latestRun.id)}`,
+      );
+      const exported = await checkedPublishedReportExport(raw, {
+        exportable: true, reportId: selectedReport.id, runId: latestRun.id, versionId: latestRun.reportVersionId,
+      });
+      const url = URL.createObjectURL(
+        new Blob([exported.content], { type: exported.contentType }),
+      );
+      const anchor = document.createElement("a");
       anchor.href = url;
       anchor.download = exported.fileName;
       anchor.click();
