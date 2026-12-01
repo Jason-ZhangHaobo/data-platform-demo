@@ -53,3 +53,29 @@ test("the field check accepts valid CTEs and leaves grouping validation to Spark
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), queries.map(() => null));
 });
+
+test("fund grouping locations require one unaggregated reference and a simple analyzer parameter", () => {
+  const harness = [
+    "import json, sys",
+    "sys.path.insert(0, 'src/v2')",
+    "from worker import fund_grouping_line",
+    "p = json.load(sys.stdin)",
+    "print(json.dumps([fund_grouping_line(sql, expression) for sql, expression in p]))",
+  ].join("\n");
+  const sql = "SELECT portfolio_id,\nmarket_value, SUM(market_value)\nFROM fund_positions GROUP BY portfolio_id";
+  const queries = [
+    [sql, '"market_value"'],
+    [sql, "`market_value`"],
+    [sql, "market_value"],
+    [sql, 'market_value || "PRIVATE_TEXT"'],
+    ["SELECT SUM(market_value) FROM fund_positions GROUP BY portfolio_id", '"market_value"'],
+    ["SELECT market_value, market_value FROM fund_positions GROUP BY portfolio_id", '"market_value"'],
+    ["SELECT market_value FROM fund_positions", '"market_value"'],
+  ];
+  const result = spawnSync(python, ["-c", harness], {
+    input: JSON.stringify(queries), encoding: "utf8", timeout: 5000,
+  });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), [2, 2, 2, null, null, null, null]);
+});

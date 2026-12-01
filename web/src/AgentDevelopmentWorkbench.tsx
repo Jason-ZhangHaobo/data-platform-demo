@@ -74,6 +74,10 @@ const driverLabels: Record<string, string> = {
 };
 const driverLabel = (trigger: string) => Object.hasOwn(driverLabels,trigger) ? driverLabels[trigger] : "未记录";
 const stageText: Record<string, string> = { READY_FOR_MODEL: "准备生成 / 修正", MODEL_IN_FLIGHT: "正在编写代码", MODEL_OUTCOME_UNKNOWN: "模型结果待确认", MODEL_NOT_SENT:"模型请求未发送，等待修复后重试", READY_FOR_RUN: "代码已保存，待执行", WAITING_FOR_RUN: "Spark 执行与校验中", CANCELLING: "正在停止", SUCCEEDED: "SQL 验证通过", FAILED: "需要处理", CANCELLED: "已停止", QUEUED: "等待执行", RUNNING: "执行中", INTERRUPTED: "执行中断，记录保留", VALIDATION_FAILED: "业务断言未通过", NO_SQL_CHANGE:"模型未修改代码（未重复执行）", FUND_REPAIR_SQL_UNCHANGED:"模型未修改代码（保留原失败运行）" };
+const preExecutionAttemptText: Record<string, { status: string; action: string }> = {
+  FUND_SQL_FIELD_UNRESOLVED: { status: "提交前字段检查未通过", action: "字段检查" },
+  FUND_SQL_GROUPING_ANALYSIS_FAILED: { status: "Spark 分析未通过", action: "分析" },
+};
 Object.assign(stageText,{REQUIREMENT_CLARIFICATION_REQUIRED:'等待需求澄清（未执行）',REQUIREMENT_EVIDENCE_INVALID:'需求理解未确认（未执行）'});
 stageText.CLARIFICATION_SOURCE_CHANGED='澄清依据已变化，原记录保留';
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -974,7 +978,17 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
               {task.error && <p className="agent-dev-error-text">{task.error}</p>}
               {task.attempts.filter(a=>a.diagnostic).map(a=><p key={`diagnostic-${a.attempt}`} className="agent-dev-error-text">第{a.attempt}次安全诊断：{a.diagnostic!.code} · 阶段 {a.diagnostic!.phase}{a.diagnostic!.httpStatus?` · HTTP ${a.diagnostic!.httpStatus}`:""} · {a.diagnostic!.elapsedMs}ms。{a.diagnostic!.requestMayHaveBeenSent?"请求可能已发送，不能据此确认是否计费。":"失败发生在请求发送前；原预算预留仍保留。"}</p>)}
               {task.sourceRunId && <button className="button" disabled={working} onClick={()=>void readAttemptRun(task.sourceRunId!,undefined,"这里是本次修正引用的原始失败批次。",true)}>查看修正依据 · {task.sourceRunId.slice(0,8)}</button>}
-              <ol className="agent-dev-attempts">{task.attempts.map(a => <li key={a.attempt}><span>第{a.attempt}次</span><strong>{a.code === "FUND_SQL_FIELD_UNRESOLVED" ? "提交前字段检查未通过" : a.status === "FAILED" ? "执行失败（记录保留）" : a.status === "GENERATED" ? "代码已生成" : stageText[a.status] ?? a.status}</strong>{a.model && <small>{task.mode==="SYNTHETIC_MODEL"?"模型替身":`模型：${a.model}`}</small>}{a.status === "NO_SQL_CHANGE" ? a.sourceRunId && <button disabled={working} onClick={()=>void readAttemptRun(a.sourceRunId!,undefined,"本次模型未修改代码，正在查看原失败批次。",true,"校验")}>查看原失败批次 · {a.sourceRunId.slice(0,8)}</button> : a.runId && <button disabled={working} onClick={()=>void readAttemptRun(a.runId!,a.revisionId,"正在查看这次尝试的记录。")}>查看第{a.attempt}次{a.code === "FUND_SQL_FIELD_UNRESOLVED" ? "字段检查" : "执行"} · {a.runId.slice(0,8)}</button>}</li>)}</ol>
+              <ol className="agent-dev-attempts">{task.attempts.map(a => {
+                const preExecution = preExecutionAttemptText[a.code ?? ""];
+                const status = preExecution?.status ?? (a.status === "FAILED" ? "执行失败（记录保留）" : a.status === "GENERATED" ? "代码已生成" : stageText[a.status] ?? a.status);
+                return <li key={a.attempt}>
+                  <span>第{a.attempt}次</span><strong>{status}</strong>
+                  {a.model && <small>{task.mode === "SYNTHETIC_MODEL" ? "模型替身" : `模型：${a.model}`}</small>}
+                  {a.status === "NO_SQL_CHANGE"
+                    ? a.sourceRunId && <button disabled={working} onClick={() => void readAttemptRun(a.sourceRunId!, undefined, "本次模型未修改代码，正在查看原失败批次。", true, "校验")}>查看原失败批次 · {a.sourceRunId.slice(0,8)}</button>
+                    : a.runId && <button disabled={working} onClick={() => void readAttemptRun(a.runId!, a.revisionId, "正在查看这次尝试的记录。")}>查看第{a.attempt}次{preExecution?.action ?? "执行"} · {a.runId.slice(0,8)}</button>}
+                </li>;
+              })}</ol>
               <small>版本 {task.version} · {task.mode==="SYNTHETIC_MODEL"?"测试用量":"预算占用"} {task.usedTokens ?? 0} Token{task.mode==="SYNTHETIC_MODEL"?"":"（含未发送或未知结果的保留额度）"} · 结论仅对应当前代码版本</small>
               {task.developmentDrivers?.map(step => <p key={step.attempt}><small>
                 第 {step.attempt} 次 · 模型触发 {driverLabel(step.modelTrigger)}

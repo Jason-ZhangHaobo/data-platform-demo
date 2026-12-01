@@ -274,7 +274,36 @@ def execution_input_tables(context):
         input_tables.append({"name":name,"columns":table["columns"],"rows":normalized_rows})
     return input_tables
 
-def execute(spark, sql, context):
+def fund_grouping_line(sql, expression):
+    """Locate a simple Spark-reported field without forwarding its expression."""
+    if not isinstance(expression, str) or len(expression) > 66:
+        return None
+    field = re.fullmatch(r'(?:"([A-Za-z_]\w{0,63})"|`([A-Za-z_]\w{0,63})`|([A-Za-z_]\w{0,63}))', expression, re.ASCII)
+    if not field:
+        return None
+    name = next(value for value in field.groups() if value is not None).lower()
+    try:
+        tree = sqlglot.parse_one(sql, read="spark")
+        lines = [
+            col.this.meta.get("line") for select in tree.find_all(exp.Select) if select.args.get("group")
+            for output in select.expressions for col in output.find_all(exp.Column)
+            if col.name.lower() == name and col.find_ancestor(exp.AggFunc, exp.Select, exp.Window) is select
+        ]
+    except Exception:
+        return None
+    if len(lines) == 1 and type(lines[0]) is int and 1 <= lines[0] <= sql.count("\n") + 1:
+        return lines[0]
+    return None
+
+
+class FundGroupingAnalysisFailure(Exception):
+    def __init__(self, line):
+        super().__init__("Spark 分析发现未分组的表达式，查询未执行。")
+        self.line = line
+
+
+def execute(spark, sql, context, *, fund_analysis=False):
+    from pyspark.errors import AnalysisException
     from pyspark.sql.types import StructType, StructField, StringType
     input_tables = execution_input_tables(context)
     validated = validate_sql(sql, {**context, "tables": input_tables})
@@ -289,7 +318,13 @@ def execute(spark, sql, context):
             if kind not in allowed_types: raise ValueError("字段类型不支持")
             frame=frame.withColumn(col,frame[col].cast(kind))
         frame.createOrReplaceTempView(table["name"])
-    frame=spark.sql(validated)
+    try:
+        frame = spark.sql(validated)
+    except AnalysisException as error:
+        if not fund_analysis or not fund or error.getErrorClass() != "MISSING_AGGREGATION":
+            raise
+        parameters = error.getMessageParameters() or {}
+        raise FundGroupingAnalysisFailure(fund_grouping_line(validated, parameters.get("expression"))) from None
     data=frame.limit(1001).collect()
     if len(data)>1000: raise ValueError("查询结果超过 1000 行")
     spark.createDataFrame(data,frame.schema).createOrReplaceTempView("__shuduo_result")
@@ -401,13 +436,22 @@ def verify_context_rows(rows, context):
         return verify_fund_output(rows, context)
     return verify_output(rows, context) if registered_contract(context) else verify(rows, context["expected"])
 
-def execute_with_validation(spark,sql,context,validation_contexts=None,test_sql=None):
+def execute_with_validation(spark,sql,context,validation_contexts=None,test_sql=None,*,fund_analysis=False):
     if validation_contexts is not None and (not isinstance(validation_contexts,list) or len(validation_contexts)>5):
         raise ValueError("回归上下文数量不合法")
     if len({context["id"],*(item["id"] for item in validation_contexts or [])})>5:
         raise ValueError("回归上下文数量不合法")
     preflight_execution_contexts(context,validation_contexts)
-    result=execute(spark,sql,context)
+    try:
+        result = execute(spark, sql, context, fund_analysis=True) if fund_analysis else execute(spark, sql, context)
+    except FundGroupingAnalysisFailure as failure:
+        diagnostic = {"errorClass": "MISSING_AGGREGATION"}
+        if failure.line is not None:
+            diagnostic["line"] = failure.line
+        error = str(failure) if failure.line is None else f"Spark 分析在 SQL 第 {failure.line} 行发现未分组的表达式，查询未执行。"
+        return {"status": "FAILED", "code": "FUND_SQL_GROUPING_ANALYSIS_FAILED", "error": error,
+                "engine": "Apache Spark", "engineVersion": spark.version, "mainSqlExecuted": False,
+                "sparkAnalysis": diagnostic}
     result["mainSqlExecuted"]=True
     test_check=None
     if test_sql is not None:
@@ -440,15 +484,15 @@ if __name__=="__main__":
     try:
         preflight_execution_contexts(payload["context"],payload.get("validationContexts",[]))
         validated = validate_sql(payload["sql"],payload["context"])
-        field = unresolved_fund_field(validated, payload["context"]) if (
-            payload.get("fundColumnPreflight") is True and is_fund_context(payload["context"])) else None
+        fund_analysis = payload.get("fundColumnPreflight") is True and is_fund_context(payload["context"])
+        field = unresolved_fund_field(validated, payload["context"]) if fund_analysis else None
         if field:
             result = {"status": "FAILED", "engine": "Apache Spark", "mainSqlExecuted": False,
                       "code": "FUND_SQL_FIELD_UNRESOLVED", "preflightField": field,
                       "error": f"登记字段 {field} 在当前查询层无法解析，未提交 Spark。"}
         else:
             spark=create_spark();spark.sparkContext.setLogLevel("ERROR")
-            result=execute_with_validation(spark,payload["sql"],payload["context"],payload.get("validationContexts",[]),payload.get("testSql"))
+            result=execute_with_validation(spark,payload["sql"],payload["context"],payload.get("validationContexts",[]),payload.get("testSql"),fund_analysis=fund_analysis)
     except Exception as error:
         result={"status":"FAILED","error":str(error)[:5000],"engine":"Apache Spark"}
     finally:
