@@ -51,7 +51,6 @@ import {
   Save,
 } from "lucide-react";
 import "./styles.css";
-import { initialPythonCode } from "./python-template";
 import {agentDevelopmentReadiness} from "./agent-submission";
 import {workbenchEnvironment,mayWriteServices} from "./workbench-environment";
 import type { AuthSession, PublicationTarget } from "./AuthDialog";
@@ -421,7 +420,7 @@ function App() {
         "agent-center",
     ),
     [sql, setSql] = useState(""),
-    [pythonCode, setPythonCode] = useState(initialPythonCode),
+    [pythonCode, setPythonCode] = useState<string>(),
     [developmentLanguage, setDevelopmentLanguage] = useState<"SQL" | "PYTHON">("SQL"),
     [original, setOriginal] = useState(""),
     [diff, setDiff] = useState(false);
@@ -499,7 +498,7 @@ function App() {
     setModuleRead({ module: inputModuleRef.current, epoch: authEpoch.current, core: coreRequest.current, state: "LOADING", error: "" });
     setRuns([]); setRun(undefined); setRevisions([]);
     setAgentTask(undefined); setAgentDelivery(undefined); setAgentJourney(undefined); setAgentHandoff(undefined);
-    setSql(""); sqlRef.current = ""; setOriginal(""); setPythonCode(initialPythonCode);
+    setSql(""); sqlRef.current = ""; setOriginal(""); setPythonCode(undefined);
     setMessage(""); setDeliverySourceId(""); setAgentDraftDirty(false);
     setModal(null); setQuery(""); setExpanded(""); setModelKey(""); setModelSaveError(""); setModelSaved(false);
     updateBusy(false); updateError(""); updateNotice("");

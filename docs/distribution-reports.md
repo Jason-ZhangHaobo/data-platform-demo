@@ -18,6 +18,12 @@ Agent交付页和经典报表模块共用数据集、不可变版本和实际结
 
 经典报表页面导出时固定当前显示的运行编号，下载前核对返回的报表版本、运行及文件摘要。API 的 `run_id`、CLI 的 `--run-id`、MCP 的 `runId` 可读取同一历史运行。即使期间有新运行，导出的也是原页面所见结果。保存的分布组件或口径与原记录失配时，服务端拒绝导出。
 
+### 下载和离线核对溯源
+
+在 Data Agent 的报表回看打开“核对分布报表来源”，查看第几批、交易日、记录数和溯源摘要，再下载同批 JSON。服务端重新核对原任务、发布包、原监控成功事件、快照和显示结果。JSON 仅含证据编号、时间、字段和摘要，不含客户或持仓明细。测试替身与真实本机 Spark 保留各自标识。
+
+使用 `shuduo reports lineage --request-id UUID` 或 MCP 的 `report_published_lineage` 读取同一证据。命令行可加 `--download-digest SHA256 --out-file evidence.json` 保存固定摘要的附件。离线用 `shuduo reports verify-distribution-lineage --file evidence.json --digest SHA256` 复核，摘要须来自独立保存的原核验结果。离线通过证明文件与预期摘要吻合，平台授权及运行状态以在线校验为准。
+
 模型规划只获得字段、口径、源摘要和可用组件，不获得客户／持仓行或独立预期。规划、审阅及实际生成保持原有独立步骤；真实模型和云端全链路仍须另验。
 
 ## 验收

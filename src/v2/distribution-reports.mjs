@@ -13,6 +13,44 @@ export function resolveDistributionReportSource({store,project,source,actorId,ha
  const c=proof.outputContract,rows=normalizedDistributionRows(batch.rows,c.id),context=getContext(bundle.manifest.source.contextId);
  return {asset:{id:'dataset:'+c.id,versionId:batch.id,evidenceHash:hash(rows),fields:c.fields,outputContractId:c.id},rows,context:{id:context.id,name:context.name,definition:context.definition},source,sourceEvidence:proof.sourceEvidence};
 }
+
+export function distributionReportLineage({store, project, record, artifacts, resolved, hash}) {
+ const {report, version, run, snapshot, dataset, data} = artifacts;
+ const {source} = record.input;
+ const {asset, sourceEvidence} = resolved;
+ if (asset.outputContractId !== version.outputContractId || asset.versionId !== source.batchId ||
+     snapshot.assetId !== asset.id || snapshot.contextId !== resolved.context.id ||
+     snapshot.contentHash !== asset.evidenceHash || !same(snapshot.fields, asset.fields.map(field => field.name)) ||
+     ![dataset, snapshot, run].every(item => same(item.sourceEvidence, sourceEvidence)) ||
+     !same(data.rows, resolved.rows)) throw fail();
+ const replay = executeDistributionReport({version, snapshot:data, metadata:snapshot, hash});
+ if (!same(replay.widgets, run.widgets)) throw fail();
+
+ const batch = store.get('release_run', source.batchId, project);
+ const events = store.list('monitor_event', project).filter(event => event.releaseId === source.releaseId &&
+   event.releaseRunId === source.batchId && event.packageDigest === source.packageDigest &&
+   event.type === 'BATCH_SUCCEEDED' && event.status === 'SUCCEEDED' && event.schedulerTriggered === true);
+ const [event] = events;
+ const times = [batch.scheduledTriggerAt, batch.triggeredAt, batch.startedAt, batch.finishedAt, event?.observedAt].map(Date.parse);
+ const businessDate = getContext(resolved.context.id).businessDate;
+ if (events.length !== 1 || times.some((time, index) => !Number.isFinite(time) || index > 0 && time < times[index - 1]) ||
+     data.rows.some(row => row.trade_date !== businessDate)) throw fail();
+
+ const body = {
+  protocol:'shuduo-distribution-report-lineage/v1', scope:'LOCAL_TEST_ONLY', requestId:record.requestId,
+  source, report:{id:report.id, versionId:version.id, runId:run.id, resultHash:run.resultHash, configHash:version.configHash},
+  snapshot:{id:snapshot.id, datasetId:dataset.id, assetId:asset.id, contractId:asset.outputContractId,
+   rowCount:snapshot.rowCount, contentHash:snapshot.contentHash, fields:snapshot.fields},
+  release:{id:source.releaseId, packageDigest:source.packageDigest, businessDate, metadataHash:sourceEvidence.metadataHash,
+   modelClassification:sourceEvidence.modelClassification, engineClassification:sourceEvidence.engineClassification},
+  batch:{id:batch.id, sequence:batch.sequence, status:batch.status, engineVersion:batch.engineVersion,
+   scheduledAt:batch.scheduledTriggerAt, triggeredAt:batch.triggeredAt, startedAt:batch.startedAt, finishedAt:batch.finishedAt,
+   monitorEvent:{id:event.id, observedAt:event.observedAt, type:event.type}},
+  publicDeployed:false, agentIndependentE2E:false, integrity:'SHA256_LOCAL_RECORD_NOT_THIRD_PARTY_SIGNATURE',
+ };
+ return {...body, digest:hash(body)};
+}
+
 export function normalizeDistributionReportWidgets(widgets,contractId){
  const template=distributionReportTemplate(contractId);if(!template||!Array.isArray(widgets)||!widgets.length||widgets.length>3||new Set(widgets.map(w=>w.id)).size!==widgets.length)throw fail();
  return widgets.map(w=>{const expected=template.widgets.find(v=>v.id===w.id);if(!expected||!same(expected,w))throw fail();return structuredClone(expected);});

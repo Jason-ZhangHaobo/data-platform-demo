@@ -1,5 +1,6 @@
 import type{PublishedReportBinding}from'./published-report-request.mjs';
 import type { SqlValueLineage } from './sql-value-lineage-view.mjs';
+import type { DistributionReportLineage } from './distribution-report-lineage-client.mjs';
 type Client={request:(path:string,options?:{method?:string;body?:unknown;idempotencyKey?:string})=>Promise<unknown>};
 export type PublishedReportReceipt={protocol:'shuduo-published-report-creation/v1';id:string;requestId:string;status:'PREPARING'|'PARTIAL'|'SUCCEEDED';scope:'LOCAL_TEST_ONLY';source:PublishedReportBinding;name:string;stage:string;sourceEvidenceHash:string;outputContractId?:string;metricIds?:string[];datasetId?:string;snapshotId?:string;reportId?:string;reportVersionId?:string;reportRunId?:string;rowCount?:number;widgetCount?:number;resultHash?:string;error?:{code:string;message:string};agentIndependentE2E:false;publicDeployed:false};
 export function checkedPublishedReportReceipt(value:unknown,expected?:{requestId?:string;source?:PublishedReportBinding;name?:string;metricIds?:string[]}):PublishedReportReceipt;
@@ -33,7 +34,7 @@ export type SyncReportLineage = {
  calls:{callId:string;serviceType:"DAPI"|"XAPI";versionId:string;rowCount:number;coverage?:"SINGLE_CUSTOMER";applicationStatus:"ACTIVE"|"REVOKED"|"EXPIRED"}[];
 };
 export function checkedSyncReportLineage(value:unknown,expected?:LineageExpected):Promise<SyncReportLineage>;
-export function readPublishedReportEvidence(client:Client,args:LineageExpected&{requestId:string}):Promise<PublishedReportLineage|SyncReportLineage>;
+export function readPublishedReportEvidence(client:Client,args:LineageExpected&{requestId:string}):Promise<PublishedReportLineage|SyncReportLineage|DistributionReportLineage>;
 
 export type PublishedReportDevelopment={
   protocol:'shuduo-fund-report-development/v1';lineage:PublishedReportLineage;

@@ -1,6 +1,7 @@
 import {distributionReportTemplate,fundReportContractId} from './distribution-report-contract.mjs';
 import {publishedReportInput,publishedReportSource,reportRequestId} from './published-report-request.mjs';
 import {sqlValueLineageShapeValid} from './sql-value-lineage-view.mjs';
+import {checkedDistributionReportLineage} from './distribution-report-lineage-client.mjs';
 const hash=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 export function checkedPublishedReportReceipt(value,{requestId,source,name,metricIds}={}){
  const bad=()=>{throw Error('原报表请求的来源或产物回执尚未确认；保留原编号，不重新创建');};
@@ -142,6 +143,8 @@ export async function checkedSyncReportLineage(value, expected={}) {
 export async function readPublishedReportEvidence(client,args) {
  const requestId=reportRequestId(args.requestId);
  const value=await client.request('/reports/published/requests/'+requestId+'/lineage');
+ if (value?.protocol==='shuduo-distribution-report-lineage/v1')
+  return checkedDistributionReportLineage(value,{...args,requestId});
  return value?.protocol==="shuduo-sync-sql-report-lineage/v1"
   ? checkedSyncReportLineage(value,{...args,requestId}) : checkedPublishedReportLineage(value,{...args,requestId});
 }

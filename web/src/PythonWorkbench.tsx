@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { initialPythonCode } from "./python-template";
 import {
   AlertCircle,
   CheckCircle2,
@@ -47,14 +48,14 @@ export function PythonWorkbench({
   contextId,
   canWrite,
   available,
-  code,
+  code = initialPythonCode,
   onCodeChange,
 }: {
   api: Api;
   contextId: string;
   canWrite: boolean;
   available: boolean;
-  code: string;
+  code?: string;
   onCodeChange: (code: string) => void;
 }) {
   const [revisions, setRevisions] = useState<Revision[]>([]),

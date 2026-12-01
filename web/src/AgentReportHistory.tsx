@@ -3,6 +3,7 @@ const CustomerAssetAnalysis=lazy(()=>import("./CustomerAssetAnalysis"));
 import { fundReportContractId } from "../../src/v2/distribution-report-contract.mjs";
 import { FundReportLineage } from "./FundReportLineage";
 import { SyncReportLineage } from "./SyncReportLineage";
+import { DistributionReportLineage } from "./DistributionReportLineage";
 import type { PublishedReportReceipt } from "../../src/v2/published-report-client.mjs";
 import { readPublishedReportResult } from "../../src/v2/published-report-client.mjs";
 import { reportRequestId } from "../../src/v2/published-report-request.mjs";
@@ -107,6 +108,8 @@ function HistoricalResult({ result, receipt, api, canWrite }: { result: Publishe
     {result.outputContractId === fundReportContractId && <FundReportLineage key={result.key} api={api} receipt={receipt} canWrite={canWrite} />}
     {result.sourceEvidence?.protocol === "shuduo-sync-sql-consumption-source/v1" &&
       <SyncReportLineage key={result.key} api={api} receipt={receipt} />}
+    {result.sourceEvidence?.protocol === "shuduo-distribution-consumption-source/v1" &&
+      <DistributionReportLineage key={result.key} api={api} receipt={receipt} />}
     {result.outputContractId
       ? <DistributionReportResults key={result.key} contractId={result.outputContractId} widgets={result.widgets} sourceEvidence={result.sourceEvidence} />
       : <div className="report-widgets-v2">{result.widgets.map(widget => <ReportWidget key={widget.id} widget={widget} />)}</div>}

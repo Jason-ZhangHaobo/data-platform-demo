@@ -3842,7 +3842,8 @@ export function createV2Server(options = {}) {
           const lineage = await publishedReports.readLineage(requestId, actor, releaseTimeUnitMs);
           if (!downloadDigest) return json(res,200,lineage);
           if (lineage.digest !== downloadDigest) throw fail(409, "原溯源摘要已变化，请重新核对");
-          return json(res,200,lineage,{"Content-Disposition":`attachment; filename="shuduo-sync-report-${requestId.slice(0,8)}.json"`});
+          const family = lineage.protocol === "shuduo-distribution-report-lineage/v1" ? "distribution" : "sync";
+          return json(res,200,lineage,{"Content-Disposition":`attachment; filename="shuduo-${family}-report-${requestId.slice(0,8)}.json"`});
         }
         return json(res, 200, publishedReports.readResult(requestId, actor));
       }
