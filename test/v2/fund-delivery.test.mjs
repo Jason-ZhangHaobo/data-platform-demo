@@ -9,6 +9,9 @@ import { verifyDeliveryDirectory } from '../../src/v2/delivery-runner.mjs';
 import { fundContext, fundReferenceSql } from '../../src/v2/fund-lookthrough.mjs';
 import { fundContextIds, fundRehearsalAt } from "../../src/v2/fund-contexts.mjs";
 import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
+import { compileFundSqlStages } from '../../src/v2/fund-sql-stages.mjs';
+import { createFundPreparations } from '../../src/v2/fund-preparation.mjs';
+import { fundRequirementScope } from '../../src/v2/fund-requirement-contract.mjs';
 import { deliverySourceSelection } from '../../web/src/delivery-source.ts';
 import { createV2Server, PROJECT } from '../../src/v2/server.mjs';
 import { MetadataStore } from '../../src/v2/store.mjs';
@@ -123,6 +126,27 @@ test('fund Agent files freeze the exact successful proposal and preparation for 
     altered.manifest.source.attribution.preparation.assertionDigest = 'a'.repeat(64);
     altered.digest = computeManifestDigest(altered.manifest);
     assert.throws(() => validateDeliveryPackage(altered, altered.digest), { code: 'FUND_DELIVERY_CONTRACT_MISMATCH' });
+    if (mode === 'LIVE_MODEL') {
+      const compiled = compileFundSqlStages({
+        positionRows: "SELECT p.position_id, p.portfolio_id, p.fund_code, p.market_value FROM fund_positions p JOIN authorized_portfolios a ON a.portfolio_id = p.portfolio_id WHERE p.trade_date = '{{trade_date}}' AND p.currency = 'CNY'",
+        allocationRows: "SELECT fund_code, underlying_id, asset_class, allocation_weight FROM fund_allocations WHERE trade_date = '{{trade_date}}'",
+        coveredAmounts: "SELECT f.portfolio_id, w.asset_class, f.fund_value * w.weight AS amount FROM fund_values f JOIN category_weights w ON f.fund_code = w.fund_code",
+      }, basis.digest);
+      revision.sql = agent.sql = compiled.sql;
+      revision.hash = run.revisionHash = compiled.source.sqlHash;
+      agent.requirements = bindSqlRequirementRevision(agent.requirements, revision);
+      revision.requirementBinding = sqlRequirementBinding(agent.requirements);
+      revision.fundSqlGeneration = { ...compiled.source, stages: compiled.modelStages };
+      const staged = createDeliveryPackage({ agent, run, revision });
+      assert.deepEqual(validateDeliveryPackage(staged, staged.digest).source.attribution.compilation, compiled.source);
+      const tampered = { ...revision, fundSqlGeneration: { ...revision.fundSqlGeneration, stages: {
+        ...compiled.modelStages, allocationRows: compiled.modelStages.allocationRows.replace('SELECT ', 'SELECT DISTINCT '),
+      } } };
+      assert.throws(() => createDeliveryPackage({ agent, run, revision: tampered }), { code: 'FUND_DELIVERY_CONTRACT_MISMATCH' });
+      staged.manifest.source.attribution.compilation.sqlHash = '0'.repeat(64);
+      staged.digest = computeManifestDigest(staged.manifest);
+      assert.throws(() => validateDeliveryPackage(staged, staged.digest), { code: 'FUND_DELIVERY_CONTRACT_MISMATCH' });
+    }
   }
 });
 
@@ -137,6 +161,78 @@ test('a passing fund test SQL cannot override a mismatched file-run input', asyn
   });
   assert.equal(receipt.status, 'FAILED');
   assert.equal(receipt.published, false);
+});
+
+test('a saved local fund package can resume once before any file runner began', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'fund-resume-package-'));
+  const store = new MetadataStore(':memory:');
+  const context = fundContext(), message = '按登记交易日验收合成基金组合';
+  const { run, revision } = fixture(context);
+  const actor = 'local-engineer', requestId = randomUUID(), model = 'TEST_DOUBLE';
+  const preparations = createFundPreparations({ store, project: PROJECT });
+  const { receipt } = preparations.submit({ contextId: context.id, message, businessDate: context.businessDate,
+    metrics: fundRequirementScope(context.id).metrics.map(metric => metric.field) }, actor, requestId);
+  const basis = receipt.basis;
+  const fundPreparation = preparations.bindExecution({requestId, basisDigest: basis.digest, confirm: true}, actor,
+    { contextId: context.id, message, requestKey: requestId });
+  const mode = 'SYNTHETIC_MODEL';
+  delete revision.manualProvenance;
+  const saved = store.create('revision', PROJECT, { ...revision, author: actor, source: mode, fundPreparation });
+  const agent = store.create('agent', PROJECT, { language: 'SPARK_SQL', contextId: context.id, message, submittedBy: actor,
+    sql: saved.sql, status: 'SUCCEEDED', mode, fundPreparation });
+  const verified = store.create('run', PROJECT, { ...run, revisionId: saved.id, agentTaskId: agent.id, fundPreparation });
+  const requirement = { kind: 'DEVELOPMENT', basisDigest: basis.digest, summary: message, grain: basis.grain,
+    metrics: basis.metrics.map(({field,label,sourceFields}) => ({field,meaning:label,sourceFields})), constraints: basis.constraints };
+  const report = bindSqlRequirementRevision(sqlRequirementReport({ task: agent, message, context, attempt: 1,
+    generated: { model, requirement, requirementProtocol: basis.protocol } }), saved);
+  const sourceRequirementBinding = sqlRequirementBinding(report);
+  const linked = store.update('revision', saved.id, PROJECT, { requirementBinding: sourceRequirementBinding });
+  const developed = store.update('agent', agent.id, PROJECT, { requirements: report, runId: verified.id, revisionId: saved.id,
+    attempts: [{ attempt: 1, status: 'SUCCEEDED', model, runId: verified.id, revisionId: saved.id }] });
+  const bundle = createDeliveryPackage({agent: developed, run: verified, revision: linked, name: '客户资产 T+1 · Agent交付准备'});
+  let task = store.create('agent_delivery_task', PROJECT, { mode: 'VERIFIED_ARTIFACT_ORCHESTRATION',
+    sourceAgentTaskId: agent.id, sourceRevisionId: saved.id, sourceRunId: verified.id, sourceSqlHash: saved.hash,
+    sourceRequirementBinding, submittedBy: actor, status: 'FAILED', stage: 'PACKAGE_READY', error: 'Fictional early failure',
+  });
+  const artifacts = new LocalArtifactStore(join(root, 'objects'));
+  const artifact = await artifacts.put('delivery-package', bundle.digest, bundle);
+  const prepared = store.create('delivery_package', PROJECT, { ...bundle, artifact, sourceRunId: verified.id,
+    agentDeliveryTaskId: task.id, published: false });
+  task = store.update('agent_delivery_task', task.id, PROJECT, { packageId: prepared.id, packageDigest: bundle.digest });
+  let calls = 0;
+  const app = createV2Server({ root, store, artifactStore: artifacts, env: { V2_LOCAL_DEVELOPMENT: 'true' },
+    deliveryRunner: async () => { calls++; throw Error('Fictional worker failure after submission'); } });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    app.server.closeAllConnections();
+    await new Promise(resolve => app.server.close(resolve));
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.server.address().port}/api/v2/agent/tasks/${agent.id}/prepare-delivery`;
+  const workflow = async () => (await fetch(url.replace(/prepare-delivery$/, 'workflow'))).json();
+  assert.equal((await workflow()).localFundRehearsalResume,true);
+  const trigger = key => fetch(url, { method:'POST', body:'{}', headers:{'content-type':'application/json',
+    'x-shuduo-client':'workbench','idempotency-key':key} });
+  const opened = await trigger('recover-fund-files');
+  assert.equal(opened.status,202);
+  const resumed = await opened.json();
+  assert.equal(resumed.id,task.id);
+  assert.equal(resumed.status,'QUEUED');
+  assert.equal(resumed.packageId,prepared.id);
+  for (let i = 0; i < 100 && store.get('agent_delivery_task',task.id,PROJECT).status !== 'FAILED'; i++)
+    await new Promise(resolve => setTimeout(resolve,10));
+  const failed = store.get('agent_delivery_task',task.id,PROJECT);
+  assert.equal(failed.preRehearsalRecovery.previousVersion,task.version);
+  assert.equal(failed.status,'FAILED');
+  assert.equal(store.get('delivery_verification',failed.verificationId,PROJECT).status,'FAILED');
+  const again = await trigger('recover-fund-files-again');
+  assert.equal(again.status,200);
+  assert.equal((await again.json()).verificationId,failed.verificationId);
+  assert.equal((await workflow()).localFundRehearsalResume,undefined);
+  assert.equal(calls,1);
+  assert.equal(store.list('delivery_package',PROJECT).length,1);
+  assert.equal(store.list('agent_delivery_task',PROJECT).length,1);
 });
 
 async function publicationFixture(t) {

@@ -1000,6 +1000,14 @@ export function createV2Server(options = {}) {
   const fundRehearsalRecovery = fundSignedReceipts && createFundRehearsalRecovery({
     store, project: PROJECT, root, evidenceFor: fundSignedExecutionFor, assertSource: assertRequirementSource,
   });
+  const canResumeLocalFundRehearsal = (task, bundle, req) => localClassicSpark && !options.ingress &&
+    isLoopbackRequest(req) && isFundContext(bundle?.manifest?.source?.contextId) &&
+    task?.status === "FAILED" && task.stage === "PACKAGE_READY" &&
+    !task.preRehearsalRecovery && !task.verificationId && !task.signedPackageDigest &&
+    bundle.digest === task.packageDigest && bundle.agentDeliveryTaskId === task.id && bundle.published !== true &&
+    // The verification record is created before the worker is called.
+    !store.list("delivery_verification", PROJECT).some(item =>
+      item.agentDeliveryTaskId === task.id || item.packageId === bundle.id);
   if (fundRehearsalRecovery)
     for (const item of store.list("agent_delivery_task", PROJECT)) fundRehearsalRecovery.recover(item);
   const createAgentBundle = ({ agent, run, revision, calendarSelection }) => {
@@ -6892,6 +6900,7 @@ export function createV2Server(options = {}) {
             delivery?.sourcePinned === true && delivery.sourceKind !== "MANUAL" &&
             delivery.submittedBy === fileReviewer ? {eventDrivenRehearsal:true} : {}),
           ...(preparationSource ? {preparationSource} : {}),
+          ...(report.status === "PASSED" && canResumeLocalFundRehearsal(delivery, bundle, req) ? {localFundRehearsalResume: true} : {}),
           ...(localClassicSpark&&!options.ingress&&isLoopbackRequest(req)&&!source.retainedFailure&&report.status==='PASSED'&&agent.language==='SPARK_SQL'&&agent.executionMode!==durableSqlAgentMode&&!isFundContext(agent.contextId)&&!agent.sourceAttribution&&agent.sourceKind!=='MANUAL'&&agent.repairComparison===undefined&&agent.submittedBy===fileReviewer
             ?{calendarPreparation:{scope:'LOCAL_NATIVE_SQL',source:localAgentCalendarSource(agent,revision,run),businessDate:(syncContext??getContext(agent.contextId)).businessDate}}:{}),
           ...(fileReview?{fileReview:{id:fileReview.id,status:fileReview.status,packageId:fileReview.packageId,packageDigest:fileReview.packageDigest,verificationId:fileReview.verificationId,reviewedAt:fileReview.reviewedAt,scope:fileReview.scope,
@@ -7266,6 +7275,7 @@ export function createV2Server(options = {}) {
           JSON.stringify(item.calendarSelection)===JSON.stringify(calendarSelection)&&
           JSON.stringify(item.sourceRequirementBinding) === JSON.stringify(requirement) &&
           (fund || ["QUEUED", "RUNNING", "SUCCEEDED"].includes(item.status)));
+        let preparedBundle;
         if (existing?.packageId) {
           const existingBundle = get("delivery_package", existing.packageId);
           assertRequirementSource(existingBundle);
@@ -7273,6 +7283,7 @@ export function createV2Server(options = {}) {
           if(calendarSelection)validateDeliveryPackage(existingBundle,existingBundle.digest);
           if (signedPackageDigest && (existingBundle.digest !== signedPackageDigest || existingBundle.agentDeliveryTaskId !== existing.id))
             throw fail(409, "已登记的基金签名交付与原任务不一致");
+          preparedBundle = existingBundle;
         }
         if (existing && req.headers["idempotency-key"] === undefined) return json(res, 200, existing);
         const key = text(req.headers["idempotency-key"], 1, 100);
@@ -7291,12 +7302,21 @@ export function createV2Server(options = {}) {
           status:"QUEUED", stage:"QUEUED", mode:"VERIFIED_ARTIFACT_ORCHESTRATION",
           completionScope:"DELIVERY_PREPARATION", fullLifecycleE2E:false, agentIndependentE2E:false, publicDeployed:false,
         }));
-        const task = get("agent_delivery_task", dedup.id);
+        let task = get("agent_delivery_task", dedup.id);
+        const recoverBeforeRehearsal = task.id === existing?.id && candidate.digest === preparedBundle?.digest &&
+          canResumeLocalFundRehearsal(task, preparedBundle, req);
         if (existing) {
-          fundRehearsalRecovery?.recover(task);
-          return json(res, 200, get("agent_delivery_task", task.id));
+          if (!recoverBeforeRehearsal) {
+            fundRehearsalRecovery?.recover(task);
+            return json(res, 200, get("agent_delivery_task", task.id));
+          }
+          validateDeliveryPackage(preparedBundle, preparedBundle.digest);
+          task = store.update("agent_delivery_task", task.id, PROJECT, {
+            status: "QUEUED", error: undefined, finishedAt: undefined,
+            preRehearsalRecovery: { previousVersion: task.version, previousError: task.error },
+          }, { expectedVersion: task.version });
         }
-        if (!dedup.replayed)
+        if (!dedup.replayed || recoverBeforeRehearsal)
           schedule("agent_delivery_task", task, async (signal) => {
             if (signal.aborted) throw new Error("交付准备已取消");
             const sourceRun = get("run", task.sourceRunId),
@@ -8137,6 +8157,7 @@ export function createV2Server(options = {}) {
             let sql = currentCode,
               error=explicitRepair?String(explicitRepair.run.error||explicitRepair.run.validation?.issues?.join('；')||'独立业务校验未通过').slice(0,8000):undefined,
               usedTokens = 0;
+            let previousFundStages;
             const checkFundExecution = (attempt, generated) => {
               if (!fundPreparation) return true;
               const saved = get("agent", task.id);
@@ -8186,6 +8207,7 @@ export function createV2Server(options = {}) {
                     tables: context.tables.map(({ name, columns }) => ({ name, columns })) } : context,
                   ...(task.syncInput ? { outputColumns: syncSqlOutputColumns } : {}),
                   ...(fundPreparation ? { fundBasisDigest: fundPreparation.basisDigest } : {}),
+                  ...(previousFundStages ? { previousFundStages } : {}),
                   ...(task.clarification?{clarification:task.clarification}:{}),
                   currentSql: sql,
                   error,
@@ -8262,7 +8284,11 @@ export function createV2Server(options = {}) {
               }
               sql = generated.sql;
               const rev = revision(sql, context.id, mode, task.submittedBy, task.syncInput);
-              if (fundPreparation) store.update("revision", rev.id, PROJECT, { fundPreparation });
+              if (fundPreparation) {
+                const fundSqlGeneration = generated.fundSqlGeneration;
+                previousFundStages = fundSqlGeneration?.stages;
+                store.update("revision", rev.id, PROJECT, { fundPreparation, ...(fundSqlGeneration ? { fundSqlGeneration } : {}) });
+              }
               if(task.humanClarified)store.update('revision',rev.id,PROJECT,clarificationAttribution(task));
               if(requirements)store.update('revision',rev.id,PROJECT,{requirementBinding:sqlRequirementBinding(bindSqlRequirementRevision(requirements,rev))});
               if(requirements)store.update('agent',task.id,PROJECT,{usedTokens,requirements:bindSqlRequirementRevision(requirements,rev),revisionId:rev.id,

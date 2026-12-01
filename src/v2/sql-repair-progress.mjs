@@ -1,7 +1,7 @@
 // Conservative lexical comparison, not SQL equivalence or validation. Keep
 // token text/case, quoted content, comments and compound operators intact.
 // Ambiguous/incomplete input is comparable only when its original bytes match.
-function layoutTokens(sql) {
+export function layoutTokens(sql) {
   const tokens = [];
   let offset = 0, previousQuoted = false;
   while (offset < sql.length) {

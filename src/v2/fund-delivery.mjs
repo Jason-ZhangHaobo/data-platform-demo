@@ -3,6 +3,7 @@ import { verifiedWorkerResultDigest } from "./worker-result-evidence.mjs";
 import { fundContext, fundFamily } from "./fund-lookthrough.mjs";
 import { fundContextId, isFundContext } from "./fund-contexts.mjs";
 import { nonLiveModelLabel } from "./live-lifecycle-provenance.mjs";
+import { compileFundSqlStages, fundSqlStagesProtocol } from "./fund-sql-stages.mjs";
 
 const canonical = value => JSON.stringify(value, (_key, item) =>
   item && typeof item === "object" && !Array.isArray(item)
@@ -88,8 +89,17 @@ export function fundAgentDeliveryAttribution({ agent, run, revision }) {
       !matchesFundPreparation(preparation, agent.requirements?.basis?.digest, fundDeliveryBinding(agent.contextId)) ||
       !same(preparation, revision.fundPreparation) || !same(preparation, run.fundPreparation) ||
       !(run.isolation === "FUNCTION_PROCESS" ? fundRunMatchesRegisteredResult(run, agent.contextId) : verifiedFundRun(run, agent.contextId))) throw fail();
+  let compilation;
+  if (revision.fundSqlGeneration !== undefined) {
+    const { stages, ...saved } = revision.fundSqlGeneration ?? {};
+    let compiled;
+    try { compiled = compileFundSqlStages(stages, preparation.basisDigest); } catch { throw fail(); }
+    if (agent.mode !== "LIVE_MODEL" || run.isolation === "FUNCTION_PROCESS" ||
+        compiled.sql !== revision.sql || !same(saved, compiled.source)) throw fail();
+    compilation = compiled.source;
+  }
   return { kind: fundAgentAttributionKind, actorId: agent.submittedBy, originAgentTaskId: agent.id,
-    modelMode: agent.mode, preparation, agentIndependentE2E: false };
+    modelMode: agent.mode, preparation, agentIndependentE2E: false, ...(compilation ? { compilation } : {}) };
 }
 
 export function createFundTestSql(expected, contextId = fundContextId) {
@@ -157,6 +167,11 @@ export function validateFundDelivery({ source, proof, testSql, localTarget }) {
       (source.attribution.modelMode === "SYNTHETIC_MODEL" || !nonLiveModelLabel(proof.requirements.model))
     : source.requirement === undefined && source.attribution?.kind === "ENGINEER_AUTHORED" &&
       source.attribution.developmentReference === undefined;
+  const compilation = source.attribution?.compilation;
+  if (compilation !== undefined && (!agent || !localTarget || source.attribution.modelMode !== "LIVE_MODEL" ||
+      compilation?.protocol !== fundSqlStagesProtocol || Object.keys(compilation).length !== 4 ||
+      compilation.basisDigest !== source.requirement?.basisDigest || compilation.sqlHash !== source.sqlHash ||
+      !hashValue(compilation.stageDigest))) throw fail();
   const development = source.fundDevelopment;
   const correctTarget = localTarget ? proof.isolation === "LOCAL_PROCESS" && development === undefined :
     proof.isolation === "FUNCTION_PROCESS" && proof.engineVersion === "3.5.9" && signed === undefined && agent &&
