@@ -375,7 +375,6 @@ export function DataServicesWorkbench({
   let plannedXapiBody: ReturnType<typeof consumptionXapiInput> | undefined,plannedApplicationBody: ReturnType<typeof consumptionApplicationInput> | undefined;
   if(consumptionScope&&scopePlan){try{plannedXapiBody=consumptionXapiInput(consumptionScope,services);}catch{/* Wait for both approved DAPI versions. */}try{plannedApplicationBody=consumptionApplicationInput(consumptionScope,services);}catch{/* Wait for the approved three-service set. */}}
   const sourceContract=distributionMetadataById(eligibleRuns.find(run=>run.id===sourceRunId)?.outputContractId),selectedContract=distributionMetadataById(selected?.currentVersion?.outputContractId);
-  const frozenServiceRelease = Boolean(binding && eligibleRuns.some(run=>run.sourceEvidence?.protocol==="shuduo-sync-sql-consumption-source/v1"));
   const syncSource = eligibleRuns.find(run=>run.id===sourceRunId&&run.sourceEvidence?.protocol==="shuduo-sync-sql-consumption-source/v1")?.sourceEvidence;
   const isFundSource = eligibleRuns.some(run => run.id === sourceRunId && run.outputContractId === fundContractId);
   const isFundService = selected?.currentVersion?.outputContractId === fundContractId;
@@ -421,7 +420,7 @@ export function DataServicesWorkbench({
   const versionContext=`${scopeKey}:${selectedId}:${selected?.currentVersion?.id??""}`;
   const activeVersionRef=useRef(versionContext);activeVersionRef.current=versionContext;
   const planSourceCandidate=binding?{...(binding.manualDeliveryTaskId?{manualDeliveryTaskId:binding.manualDeliveryTaskId}:{taskId:binding.taskId}),packageDigest:binding.packageDigest,releaseId:binding.releaseId,sourceReleaseRunId:sourceRunId}:undefined;
-  const boundPlanSource=!syncSource&&!isFundSource&&boundPlannerAllowed&&validServicePlanSource(planSourceCandidate)&&eligibleRuns.some(run=>run.id===sourceRunId)?planSourceCandidate:undefined;
+  const boundPlanSource=!sourceContract&&!isFundSource&&boundPlannerAllowed&&validServicePlanSource(planSourceCandidate)&&eligibleRuns.some(run=>run.id===sourceRunId)?planSourceCandidate:undefined;
   const privateContextSource=privateContextAllowed&&validServicePlanSource(planSourceCandidate)&&sourceRead.key===scopeKey&&sourceRead.state==='READY'&&eligibleRuns.some(run=>run.id===sourceRunId)?planSourceCandidate:undefined;
   const privateContextKey=JSON.stringify([scopeKey,privateContextSource??null]),privateContextRef=useRef(privateContextKey);privateContextRef.current=privateContextKey;
   const privateContextState=privateContextRead?.key===privateContextKey?privateContextRead:undefined;
@@ -435,7 +434,7 @@ export function DataServicesWorkbench({
       setPrivateContextRead({key,state:'READY',value});}}
     catch(cause){if(alive.current&&privateContextRef.current===key)setPrivateContextRead({key,state:'ERROR',error:(cause as Error).message});}
   }
-  const recoveryPlanSource=boundPlannerAllowed&&!frozenServiceRelease?servicePlanRecoverySource(binding,typeof window==='undefined'?undefined:window.location.href):undefined,readablePlanSource=boundPlanSource??recoveryPlanSource;
+  const recoveryPlanSource=boundPlannerAllowed?servicePlanRecoverySource(binding,typeof window==='undefined'?undefined:window.location.href):undefined,readablePlanSource=boundPlanSource??recoveryPlanSource;
   const plannerKey=JSON.stringify([scopeKey,readablePlanSource??null]),activePlanner=useRef(plannerKey);activePlanner.current=plannerKey;
   const plannerCurrent=(key:string)=>alive.current&&activePlanner.current===key;
   function serviceSubmission(){
@@ -1093,7 +1092,7 @@ export function DataServicesWorkbench({
           <details><summary>查看来源标识</summary><p>发布 {privateContextState.value.sourceBinding.releaseId} · 批次 {privateContextState.value.sourceBinding.sourceReleaseRunId}</p></details></>}
         <p className="service-context-boundary" role="status">云端自动规划尚未开放。核对上下文不会调用模型、创建方案或发布接口。</p>
       </section>}
-      {!frozenServiceRelease&&!sourceContract&&!isFundSource&&(!privateCloud && !consumptionScope && !bindingDeclared || boundPlannerAllowed) && <section className="service-agent-studio">
+      {!sourceContract&&!isFundSource&&(!privateCloud && !consumptionScope && !bindingDeclared || boundPlannerAllowed) && <section className="service-agent-studio">
         <header>
           <div className="service-agent-icon">
             <Bot size={20} />

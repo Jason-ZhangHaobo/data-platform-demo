@@ -12,4 +12,6 @@ test('source-bound provider prompt carries registered field meaning without data
  assert.match(prompt.sourceContext.definition,/不等于客户全资产/);assert.equal(prompt.sourceContext.metricLabels.total_assets,'股票持仓＋可用现金');
  assert.equal(JSON.stringify(prompt).includes('DO_NOT_SEND_CUSTOMER'),false);assert.equal(JSON.stringify(prompt).includes('DO_NOT_SEND_KEY'),false);
  assert.equal(prompt.eligibleReleaseRuns[0].id,'synthetic-batch');assert.equal(result.plan.sourceReleaseRunId,'synthetic-batch');
+ assert.match(prompt.contract.XAPI,/每步仅有 alias,dapiId,dapiVersionId/);
+ assert.match(prompt.contract.XAPI,/同一候选的 id 和 versionId/);
 });

@@ -1,5 +1,6 @@
 import {isDeepStrictEqual as same} from 'node:util';
 import {localServiceSources} from './local-service-sources.mjs';
+import {syncSqlServiceSources} from './sync-sql-service-source.mjs';
 import {serviceVersionConfigValid} from './data-services.mjs';
 import {getContext,validationFamilyForContext} from './context.mjs';
 import {servicePlanSourceBinding} from './service-plan-request.mjs';
@@ -11,20 +12,26 @@ const fields=['client_id','holding_market_value','available_cash','total_assets'
 export function servicePlanVersionRef(service,version){
  return {serviceId:service.id,versionId:version.id,configHash:version.configHash,fields:[...version.fields]};
 }
-export function resolveServicePlanSource({store,project,binding,actorId,services}){
+export function resolveServicePlanSource({store,project,binding,actorId,services,certifySyncSource}){
  binding=servicePlanSourceBinding(binding);
  if(binding.manualDeliveryTaskId)throw fail('SERVICE_PLAN_SOURCE_SCOPE','独立手工来源仅使用私有持久服务规划，不回退本机Agent',403);
  const agent=store.get('agent',binding.taskId,project);
  if(!agent||agent.submittedBy!=='local-engineer'&&agent.submittedBy!==actorId)throw fail('SERVICE_PLAN_SOURCE_OWNER','规划来源不属于当前本机开发者',403);
- const runs=localServiceSources({store,project,selection:{taskId:binding.taskId,packageDigest:binding.packageDigest,releaseId:binding.releaseId}}),
-  run=runs.find(value=>value.id===binding.sourceReleaseRunId);
+ const selection={taskId:binding.taskId,packageDigest:binding.packageDigest,releaseId:binding.releaseId};
+ let run=localServiceSources({store,project,selection}).find(value=>value.id===binding.sourceReleaseRunId);
+ if(!run&&certifySyncSource&&agent.submittedBy===actorId){
+  [run]=syncSqlServiceSources({store,project,selection,certify:certifySyncSource,canRead:item=>
+    item.id===binding.sourceReleaseRunId&&
+    store.get('delivery_package',item.packageId,project)?.manifest?.source?.syncInput?.actorId===actorId});
+ }
  if(!run)throw fail('SERVICE_PLAN_SOURCE_UNAVAILABLE','原任务的确切发布批次尚未通过完整核验，不能改用其他来源');
  const published=[];
  for(const service of services){
   const version=service.publishedVersion;
   if(service.serviceType!=='DAPI'||service.status!=='PUBLISHED'||!version||version.sourceReleaseRunId!==run.id||
    version.sourceReleaseId!==binding.releaseId||version.sourcePackageDigest!==binding.packageDigest||version.scope!=='LOCAL_TEST_ONLY'||
-   !serviceVersionConfigValid(version)||!Array.isArray(version.fields)||version.fields.length===0||version.fields.some(field=>!fields.includes(field)))continue;
+   !serviceVersionConfigValid(version)||run.sourceEvidence&&!same(version.sourceEvidence,run.sourceEvidence)||
+   !Array.isArray(version.fields)||version.fields.length===0||version.fields.some(field=>!fields.includes(field)))continue;
   published.push({id:service.id,name:service.name,slug:service.slug,serviceType:'DAPI',status:'PUBLISHED',
    publishedVersion:{id:version.id,configHash:version.configHash,fields:[...version.fields]}});
  }
