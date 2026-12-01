@@ -144,6 +144,95 @@ test("cash grouping failures tell the model to sum cash in its own customer aggr
     }
   }
 });
+
+test("advisor scope failures fix the account join without relaying untrusted column diagnostics", async () => {
+  const context = getContext("stock-cash-cash-change");
+  const errors = [
+    "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `PRIVATE_ALIAS`.`advisor_id` cannot be resolved.\nPRIVATE_DIAGNOSTIC",
+    "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `account_type` cannot be resolved.",
+  ];
+  for (const [index, error] of errors.entries()) {
+    let body;
+    await generateSql({message:"核验虚构股票与现金口径", context, currentSql:"SELECT client_id FROM accounts", error, remainingBudget:16000},
+      {DASHSCOPE_API_KEY:"sk-synthetic-test-only"}, async (_url, options) => {
+        body = JSON.parse(options.body);
+        return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
+          sql:referenceSqlForContext(context.id), explanation:"仅核对本次模型输入",
+        })}}], usage:{total_tokens:1000}}));
+      });
+    const prompt = JSON.parse(body.messages[1].content);
+    assert.match(body.messages[0].content, /advisor_id 条件仅在 accounts 使用/);
+    if (index === 0) {
+      assert.equal(prompt.advisorScopeRepairFocus.field, "advisor_id");
+      assert.match(prompt.advisorScopeRepairFocus.instruction, /FROM accounts WHERE advisor_id.+通过 client_id.+LEFT JOIN/);
+      assert.doesNotMatch(JSON.stringify(prompt), /PRIVATE_ALIAS|PRIVATE_DIAGNOSTIC/);
+    } else {
+      assert.equal(prompt.advisorScopeRepairFocus, undefined);
+      assert.equal(prompt.error, error);
+    }
+  }
+});
+
+test("an ambiguous client id points the model to qualified projection and grouping", async () => {
+  const context = getContext("stock-cash-cash-change");
+  const errors = [
+    "[AMBIGUOUS_REFERENCE] Reference `client_id` is ambiguous, could be: [`cash`.`client_id`, `PRIVATE_ALIAS`.`client_id`].\nPRIVATE_DIAGNOSTIC",
+    "[AMBIGUOUS_REFERENCE] Reference `trade_date` is ambiguous.",
+  ];
+  for (const [index, error] of errors.entries()) {
+    let body;
+    await generateSql({message:"核验虚构股票与现金口径", context, currentSql:"SELECT client_id FROM accounts", error, remainingBudget:16000},
+      {DASHSCOPE_API_KEY:"sk-synthetic-test-only"}, async (_url, options) => {
+        body = JSON.parse(options.body);
+        return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
+          sql:referenceSqlForContext(context.id), explanation:"仅核对本次模型输入",
+        })}}], usage:{total_tokens:1000}}));
+      });
+    const prompt = JSON.parse(body.messages[1].content);
+    assert.ok(prompt.executionContract.grainReview.some(rule => /JOIN.+别名限定 client_id/.test(rule)));
+    if (index === 0) {
+      assert.equal(prompt.clientIdAliasRepairFocus.field, "client_id");
+      assert.match(prompt.clientIdAliasRepairFocus.instruction, /c\.client_id AS client_id.+GROUP BY.+c\.client_id/);
+      assert.doesNotMatch(JSON.stringify(prompt), /PRIVATE_ALIAS|PRIVATE_DIAGNOSTIC/);
+    } else {
+      assert.equal(prompt.clientIdAliasRepairFocus, undefined);
+      assert.equal(prompt.error, error);
+    }
+  }
+});
+
+test("stock cash SQL binds the registered stock predicate and directs broad holding drift to the missing filter", async () => {
+  const stockContext = getContext("stock-cash-t1"), fullContext = getContext("holdings-t1");
+  const run = receipt();
+  for (const row of run.validation.regressions) {
+    row.passed = false;
+    row.issues = ["holding_market_value 结果不符", "security_count 结果不符"];
+  }
+  const feedback = buildSqlRepairFeedback(run, stockContext.id);
+  for (const [context, currentSql] of [
+    [stockContext, "SELECT client_id FROM accounts"],
+    [stockContext, referenceSqlForContext(stockContext.id)],
+    [fullContext, "SELECT client_id FROM accounts"],
+  ]) {
+    let body;
+    await generateSql({message:"核验虚构持仓与现金", context, currentSql, repairFeedback:feedback, remainingBudget:16000},
+      {DASHSCOPE_API_KEY:"sk-synthetic-test-only"}, async (_url, options) => {
+        body = JSON.parse(options.body);
+        return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({
+          sql:referenceSqlForContext(context.id), explanation:"仅核对本次模型输入",
+        })}}], usage:{total_tokens:1000}}));
+      });
+    const prompt = JSON.parse(body.messages[1].content);
+    assert.equal(body.messages[0].content.includes("asset_class = '股票'"), context === stockContext);
+    if (context === stockContext && !currentSql.includes("asset_class")) {
+      assert.equal(prompt.stockHoldingRepairFocus.field, "positions.asset_class");
+      assert.match(prompt.stockHoldingRepairFocus.instruction, /asset_class = '股票'.+现金不使用资产类别筛选/);
+      assert.equal(prompt.repairFocus, undefined);
+    } else {
+      assert.equal(prompt.stockHoldingRepairFocus, undefined);
+    }
+  }
+});
 test('current-code value dependencies are summarized without expressions, values or other input fields',async()=>{
  const currentSql=referenceSqlForContext(contextId),digest=createHash('sha256').update(currentSql).digest('hex'),run=receipt();run.engine='Apache Spark';run.mainSqlExecuted=true;run.revisionHash=digest;
  run.columnLineage={protocol:'shuduo-sql-value-lineage/v1',contextId,sourceSqlHash:digest,schemaHash:sqlLineageSchemaHash(getContext(contextId)),analysis:'STATIC_VALUE_DEPENDENCIES',rowSetImpactAnalyzed:false,status:'COMPLETE',fields:['client_id','holding_market_value','available_cash','total_assets','security_count'].map(target=>({target,status:'RESOLVED',sources:[{table:'accounts',column:'client_id',actual:'SYNTHETIC_SOURCE_VALUE'}],expression:'SYNTHETIC_LITERAL_EXPRESSION',expected:'SYNTHETIC_EXPECTED'}))};

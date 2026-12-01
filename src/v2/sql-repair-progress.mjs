@@ -57,3 +57,10 @@ export function sameSqlIgnoringLayout(left, right) {
   const a = layoutTokens(left), b = layoutTokens(right);
   return a !== undefined && b !== undefined && JSON.stringify(a) === JSON.stringify(b);
 }
+
+export function isRetainableLocalSqlFailure(run) {
+  if (run?.engine !== "Apache Spark" || run.testDouble === true || run.remoteSubmission !== undefined) return false;
+  if (run.status === "VALIDATION_FAILED") return run.mainSqlExecuted === true && run.validation?.passed === false;
+  return run.status === "FAILED" && typeof run.error === "string" &&
+    /^\s*\[(?:AMBIGUOUS_REFERENCE|UNRESOLVED_COLUMN(?:\.[A-Z_]+)?|MISSING_AGGREGATION|PARSE_SYNTAX_ERROR)\]/.test(run.error.slice(0, 512));
+}

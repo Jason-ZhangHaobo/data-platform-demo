@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sameSqlIgnoringLayout } from "../../src/v2/sql-repair-progress.mjs";
+import { isRetainableLocalSqlFailure, sameSqlIgnoringLayout } from "../../src/v2/sql-repair-progress.mjs";
 
 test("SQL progress comparison recognizes exact text and unquoted layout changes", () => {
   for (const [left, right] of [
@@ -9,6 +9,19 @@ test("SQL progress comparison recognizes exact text and unquoted layout changes"
     ["SELECT client_id -- same comment\nFROM accounts", "SELECT\nclient_id -- same comment\r\nFROM\taccounts"],
     ["SELECT /* outer /* nested */ note */ client_id FROM accounts", "SELECT\n/* outer /* nested */ note */\nclient_id FROM accounts"],
   ]) assert.equal(sameSqlIgnoringLayout(left, right), true);
+});
+
+test("only known local Spark failures can block unchanged retry execution", () => {
+  const run = {engine:"Apache Spark",status:"FAILED",error:"\n[AMBIGUOUS_REFERENCE] Reference `client_id` is ambiguous."};
+  assert.equal(isRetainableLocalSqlFailure(run), true);
+  for (const change of [
+    {error:"Spark execution timed out"},
+    {error:"A message mentioned [AMBIGUOUS_REFERENCE] after unrelated text."},
+    {engine:"CPython"},
+    {status:"INTERRUPTED"},
+    {testDouble:true},
+    {remoteSubmission:{}},
+  ]) assert.equal(isRetainableLocalSqlFailure({...run,...change}), false);
 });
 
 test("comparison preserves string contents, escaped quotes, quoted identifiers, literal prefixes and token boundaries", () => {

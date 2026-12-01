@@ -5,6 +5,7 @@ import { createDeliveryPackage, validateDeliveryPackage, resolveDeliverySchedule
 import { getContext, validationContractId, validationFamilyForContext } from "./context.mjs";
 import { deliveryArtifactValue } from "./artifact-store.mjs";
 import { resolveExplicitSqlRepairSource } from "./sql-repair-source.mjs";
+import { isRetainableLocalSqlFailure } from "./sql-repair-progress.mjs";
 import { validationDetails, equalValidationNumber } from "./validation-details.mjs";
 import {assistedSqlDeliverySource} from './assisted-sql-delivery-source.mjs';
 import {sameAssistedDevelopmentReference} from './assisted-development-reference.mjs';
@@ -123,7 +124,7 @@ export function resolveEvidenceSource(agent, read, { allowLocal = false } = {}) 
   const previous = agent.attempts.slice(0, -1).findLast(item => item.runId === attempt.sourceRunId && item.revisionId === attempt.sourceRevisionId);
   const run = read("run", attempt.sourceRunId), revision = read("revision", attempt.sourceRevisionId);
   const executionMatches = local
-    ? run?.status === "VALIDATION_FAILED" && run.validation?.passed === false && run.remoteSubmission === undefined
+    ? isRetainableLocalSqlFailure(run)
     : run?.remoteSubmission?.prepared?.job?.jobId === run?.id;
   if (!previous || !["FAILED", "VALIDATION_FAILED"].includes(previous.status) || previous.computationSkipped === true ||
       run?.status !== previous.status || run.agentTaskId !== agent.id || run.contextId !== agent.contextId ||

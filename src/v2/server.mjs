@@ -22,7 +22,7 @@ import {resolveManualContinuation} from './manual-sql-continuation.mjs';
 import {resolveAssistedContinuation} from './assisted-sql-delivery-source.mjs';
 import {resolveSqlRepairComparison,repairComparisonAttribution,explicitRepairAttribution} from './sql-repair-comparison.mjs';
 import {resolveExplicitSqlRepairSource} from './sql-repair-source.mjs';
-import {sameSqlIgnoringLayout} from './sql-repair-progress.mjs';
+import {isRetainableLocalSqlFailure,sameSqlIgnoringLayout} from './sql-repair-progress.mjs';
 import {buildSqlRepairFeedback, fundSqlRepairMessage} from './sql-repair-feedback.mjs';
 import { ingressDenialReasons } from "./fc-ingress.mjs";
 import { createRequestLane } from "./request-lane.mjs";
@@ -8048,7 +8048,7 @@ export function createV2Server(options = {}) {
         );
         const task = get("agent", dedup.id);
         requireDurableAgentOwner(task, req);
-        const retainLocalValidationFailure = localClassicSpark && !options.ingress && isLoopbackRequest(req);
+        const retainLocalSqlFailure = localClassicSpark && !options.ingress && isLoopbackRequest(req);
         if (!dedup.replayed)
           schedule("agent", task, async (signal) => {
             if (language === "PYTHON") {
@@ -8234,7 +8234,7 @@ export function createV2Server(options = {}) {
               if(attempt>1){
                 const previous=get('agent',task.id).attempts.at(-1),failed=previous?.runId?get('run',previous.runId):undefined;
                 if(failed?.agentTaskId===task.id&&failed.contextId===context.id&&failed.revisionHash===hash(sql)&&failed.revisionId===previous.revisionId&&
-                  failed.status==='VALIDATION_FAILED'&&previous.status===failed.status)feedbackRun=failed;
+                  previous.status===failed.status&&(failed.status==='VALIDATION_FAILED'||isRetainableLocalSqlFailure(failed)))feedbackRun=failed;
               }
               const repairFeedback=feedbackRun?buildSqlRepairFeedback(feedbackRun,context.id,{currentSql:sql}):undefined;
               try {
@@ -8313,14 +8313,13 @@ export function createV2Server(options = {}) {
                 });
                 return;
               }
-              if (!fundPreparation && retainLocalValidationFailure && attempt > 1 && feedbackRun?.status === "VALIDATION_FAILED" &&
-                  feedbackRun.engine === "Apache Spark" && feedbackRun.mainSqlExecuted === true && feedbackRun.testDouble !== true &&
-                  feedbackRun.validation?.passed === false && feedbackRun.validationContractId === task.validationContractId &&
+              if (!fundPreparation && retainLocalSqlFailure && attempt > 1 && isRetainableLocalSqlFailure(feedbackRun) &&
+                  feedbackRun.validationContractId === task.validationContractId &&
                   sameSqlIgnoringLayout(generated.sql, sql)) {
                 const latest = get("agent", task.id), code = "AGENT_SQL_UNCHANGED_AFTER_FAILURE";
                 store.update("agent", task.id, PROJECT, {
                   status: "FAILED", stage: "FAILED", code, usedTokens,
-                  error: "模型未修改原失败 SQL，已保留业务校验失败的版本和批次。",
+                  error: "模型未修改原失败 SQL，已保留原版本和失败批次。",
                   attempts: [...latest.attempts, { attempt, status: "NO_SQL_CHANGE", code,
                     sourceRevisionId: feedbackRun.revisionId, sourceRunId: feedbackRun.id, computationSkipped: true,
                     model: generated.model, usage: generated.usage }],
