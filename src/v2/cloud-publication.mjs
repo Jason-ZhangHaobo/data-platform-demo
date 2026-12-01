@@ -479,12 +479,25 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     await persist();
     return summary;
   }
+  async function confirmOriginalSubmission(run) {
+    const prepared = run.remoteSubmission?.prepared;
+    const deadline = Date.parse(prepared?.job?.expiresAt);
+    if (run.stage !== "SUBMITTING" || !(deadline > now()) ||
+        typeof runner?.confirmSubmission !== "function" || !await runner.confirmSubmission(prepared)) return;
+    const current = get("release_run", run.id);
+    if (current.version !== run.version || get("release", run.releaseId).status === "CANCELLED" || now() >= deadline) return;
+    patch("release_run", current, {stage:"WAITING_FOR_WORKER_RESULT",
+      remoteSubmission:{...current.remoteSubmission,submitted:true}});
+    await persist();
+  }
   async function replayExactTick(releaseId,event) {
     if (event.batchId) {
       const original = get("release_run",event.batchId);
       if (original.releaseId !== releaseId) throw fail(409,"原调度事件与批次不一致");
       if (original.status === "RUNNING") {
         await reconcile(original,{passive:true});
+        const current = get("release_run", original.id);
+        if (current.version === original.version) await confirmOriginalSubmission(current);
         if (terminal.has(get("release_run",original.id).status))
           return {replayed:true,...await finishTick(releaseId,event)};
       }

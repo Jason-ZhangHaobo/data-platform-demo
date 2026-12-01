@@ -189,12 +189,17 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
   let loseArtifactAcknowledgement=false, loseWakeAcknowledgement=false, loseReleaseAcknowledgement=false,loseConsumptionAfter=undefined, packageWrites=0, warmWorkerReady=true;
   const signedCalls=()=>store.list('service_call',PROJECT).filter(record=>record.invocationEvidence?.channel==='SIGNED_AGENT_CONSUMPTION').length;
   let jobWriteAttempts=0, cancellationWrites=0, resultReads=0;
+  const submissionReads=[];
   const objects = new Map();
   const wakes=[];
   const config = { projectId: PROJECT, sharedSecret: 'synthetic-journey-signing-key-only-123456789', jobPrefix: SPARK_QUEUE_PREFIXES.jobs, resultPrefix: SPARK_QUEUE_PREFIXES.results, cancellationPrefix: SPARK_QUEUE_PREFIXES.cancellations, timeoutMs: queueTimeoutMs };
   const queueEvents=[];
   const queueTransport={
-    read: async key => { if(key.startsWith(config.resultPrefix+'/'))resultReads++;return objects.get(key); },
+    read: async key => {
+      if(key.startsWith(config.resultPrefix+'/'))resultReads++;
+      if(key.startsWith(config.jobPrefix+'/'))submissionReads.push(key);
+      return objects.get(key);
+    },
     create: async (key, body) => {
       if(key.startsWith(config.jobPrefix+'/'))jobWriteAttempts++;
       if(key.startsWith(config.cancellationPrefix+'/'))cancellationWrites++;
@@ -211,7 +216,8 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
   runner.assertWriteReady=()=>{
     if(!warmWorkerReady)throw Object.assign(Error('Simulated warm Worker readiness expiry'),{status:503,code:'REMOTE_SPARK_NOT_READY'});
   };
-  runner.durable = { prepare: (input, id) => queue.prepare(input, id), submit: (q,options) => queue.submitPrepared(q,options), read: (q,options) => queue.readPreparedResult(q,options), cancel: q => queue.cancelPrepared(q) };
+  runner.durable = { prepare: (input, id) => queue.prepare(input, id), submit: (q,options) => queue.submitPrepared(q,options),
+    confirmSubmission: q => queue.confirmPreparedSubmission(q), read: (q,options) => queue.readPreparedResult(q,options), cancel: q => queue.cancelPrepared(q) };
   const env = { V2_LOCAL_DEVELOPMENT: 'false', V2_HOST: '127.0.0.1', V2_PROVISIONING_ONLY: 'true', V2_PRIVATE_SMOKE_ENABLED: 'true', V2_ALLOW_INSECURE_PUBLIC_COOKIES: 'true', V2_PUBLIC_ORIGIN: 'https://journey.example.invalid', V2_DURABLE_SQL_AGENT_ENABLED: 'true', V2_FC_PUBLIC_WRITE_SCOPE: 'DEVELOPMENT_ONLY', V2_PUBLIC_DEVELOPMENT_STARTS_AT: new Date(now - 1000).toISOString(), V2_PUBLIC_DEVELOPMENT_EXPIRES_AT: new Date(now + 3600000).toISOString(), V2_BOOTSTRAP_ADMIN_EMAIL: 'owner@example.invalid', V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT: '4' };
   if(startupPreflight)Object.assign(env,{DASHSCOPE_API_KEY:'synthetic-no-provider-credential',V2_ACCOUNT_MONTHLY_SPEND_CNY:'20'});
   if(reproduction)Object.assign(env,{V2_MODEL_BASE_URL:reproduction.baseUrl,V2_MODEL:reproduction.model,
@@ -402,6 +408,7 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
       const key=event.events[0].oss.object.key, original=objects.get(key);objects.set(key,replace(original));return ()=>objects.set(key,original);
     },
     queueCounts:()=>({jobWriteAttempts,cancellationWrites,resultReads}),
+    submissionReads:()=>[...submissionReads],
     alignWallClock:()=>{now=Date.now();},
     privateCall:async body=>{const r=await fetch(base.replace(/\/api\/v2$/,'')+'/invoke',{method:'POST',headers:{'content-type':'application/octet-stream','x-fc-control-path':'/invoke',...(stableOrigin?{connection:'close'}:{})},body:JSON.stringify(body)});return{status:r.status,body:await r.json()};} };
 }
@@ -2614,7 +2621,8 @@ test('a killed publication CLI recovers both original batches through signed sch
   assert.equal(releaseRun(firstId).reservedDurationMs,30000);
   await f.restart();
   f.later(29999);
-  const lostQueue=f.queueCounts();
+  const beforeSubmissionCheck=f.queueCounts();
+  const originalReads=f.submissionReads().length;
   const waiting=(await cli('v3-publish',['--reconcile'])).publication;
   assert.equal(waiting.monitoringStatus,'PENDING');
   assert.deepEqual(waiting.batches,[{id:firstId,status:'RUNNING',stage:'SUBMITTING',reservedDurationMs:30000},{id:secondId,status:'SCHEDULED'}]);
@@ -2624,7 +2632,20 @@ test('a killed publication CLI recovers both original batches through signed sch
   assert.equal(privateReleasePendingLabel({...submissionPending.runs[0],stage:'unknown'}),'运行阶段待确认');
   assert.equal(privateReleasePendingLabel({...submissionPending.runs[0],schedulerTriggered:false}),'运行阶段待确认');
   assert.throws(()=>checkedAgentPublication({...submissionPending,runs:[{...submissionPending.runs[0],reviewDigest:'f'.repeat(64)},submissionPending.runs[1]]},publicationOptions));
+  assert.deepEqual(f.queueCounts(),beforeSubmissionCheck);
+  assert.equal(f.submissionReads().length,originalReads);
+  const storedClaim=releaseRun(firstId);
+  assert.equal((await f.privateCall(firstTimer)).status,200);
   const originalClaim=releaseRun(firstId);
+  assert.equal(originalClaim.stage,'WAITING_FOR_WORKER_RESULT');
+  assert.equal(originalClaim.remoteSubmission.submitted,true);
+  assert.deepEqual(originalClaim.remoteSubmission.prepared,storedClaim.remoteSubmission.prepared);
+  assert.equal(originalClaim.reservedDurationMs,storedClaim.reservedDurationMs);
+  assert.equal(releaseRun(secondId).status,'SCHEDULED');
+  assert.deepEqual(f.submissionReads().slice(originalReads),[first.jobKey]);
+  assert.deepEqual(f.queueCounts(),{...beforeSubmissionCheck,resultReads:beforeSubmissionCheck.resultReads+1});
+  const lostQueue=f.queueCounts();
+  const recoveredReadCount=f.submissionReads().length;
   f.later(1);
   const expiredSubmission=await pendingLabels();
   assert.equal(privateReleasePendingLabel(expiredSubmission.runs[0]),'结果待核对');
@@ -2652,6 +2673,7 @@ test('a killed publication CLI recovers both original batches through signed sch
   assert.equal(releaseRun(secondId).status,'SCHEDULED');
   assert.equal(f.queueCounts().jobWriteAttempts,lostQueue.jobWriteAttempts);
   assert.equal(f.queueCounts().cancellationWrites,0);
+  assert.equal(f.submissionReads().length,recoveredReadCount);
 
   const beforeEvent=f.queueCounts();
   assert.equal((await f.privateCall(f.resultEvent(first.resultKey.replace(firstId,secondId)))).body.code,'PUBLIC_PUBLICATION_SCOPE_DENIED');
