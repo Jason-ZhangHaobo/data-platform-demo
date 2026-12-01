@@ -566,6 +566,8 @@ export function createV2Server(options = {}) {
   const mayReadRevision = (item, session) =>
     (!isFundContext(item?.contextId) || localClassicSpark || item?.fundPreparation && item.author===session?.user.id) &&
     (!item?.syncInput || syncSqlLocal && item.author === (session?.user.id ?? "local-engineer")) &&
+    (!item?.manualProvenance?.fundTakeover || localClassicSpark && !options.ingress &&
+      item.author === (session?.user.id ?? "local-engineer")) &&
     (!item?.fundPreparation || (localClassicSpark && !options.ingress || !local && session) &&
       item.author === (session?.user.id ?? "local-engineer")) &&
     (local || session?.role === "ADMIN" || Boolean(session && item?.author === session.user.id));
@@ -575,6 +577,8 @@ export function createV2Server(options = {}) {
     (!item?.syncInput || mayReadRevision(store.get(kind, item.revisionId, PROJECT), session) &&
       syncSqlLocal && (item.agentTaskId === undefined || mayReadDurableAgent(store.get("agent", item.agentTaskId, PROJECT), session))) &&
     (!item?.fundPreparation || mayReadDurableAgent(store.get("agent", item.agentTaskId, PROJECT), session) &&
+      mayReadRevision(store.get("revision", item.revisionId, PROJECT), session)) &&
+    (!(isFundContext(item?.contextId) && item.sourceKind === "MANUAL") ||
       mayReadRevision(store.get("revision", item.revisionId, PROJECT), session)) &&
     ((local || session?.role === "ADMIN") || Boolean(session && mayReadRevision(store.get(kind, item.revisionId, PROJECT), session) &&
       (!item.agentTaskId || mayReadDurableAgent(store.get("agent", item.agentTaskId, PROJECT), session))));
@@ -893,6 +897,36 @@ export function createV2Server(options = {}) {
     throw new Error("本机发布调度时间单位不合法");
   const fundPreparations = createFundPreparations({ store, project: PROJECT });
   const cloudFundPreparations = createFundPreparations({ store, project: PROJECT, scope:"PRIVATE_CLOUD_TEST" });
+  const resolveFundTakeover = (origin, selection, actor, contextId) => {
+    if (!localClassicSpark || options.ingress || origin?.submittedBy !== actor)
+      throw fail(403, "仅原任务创建者可在本机接管基金任务");
+    if (!selection || !origin.fundPreparation || origin.status !== "FAILED" || origin.contextId !== contextId ||
+        typeof selection.runId !== "string" || typeof selection.revisionId !== "string" ||
+        typeof selection.revisionHash !== "string" ||
+        selection.runId !== origin.runId || selection.revisionId !== origin.revisionId ||
+        !origin.attempts?.some(attempt => attempt.runId === selection.runId && attempt.revisionId === selection.revisionId))
+      throw fail(409, "请选择基金任务当前失败的代码版本和运行");
+    const run = get("run", selection.runId), revision = get("revision", selection.revisionId);
+    if (!["FAILED", "VALIDATION_FAILED"].includes(run.status) || run.agentTaskId !== origin.id ||
+        run.revisionId !== revision.id || run.contextId !== contextId || revision.contextId !== contextId ||
+        revision.author !== actor || run.revisionHash !== revision.hash || selection.revisionHash !== revision.hash ||
+        hash(revision.sql) !== revision.hash)
+      throw fail(409, "原运行与失败代码版本不一致");
+    const { requestId, basisDigest } = origin.fundPreparation;
+    const preparation = fundPreparations.bindExecution({ requestId, basisDigest, confirm: true }, actor,
+      { contextId, message: origin.message, requestKey: requestId });
+    if (![origin, run, revision].every(item => isDeepStrictEqual(item.fundPreparation, preparation)))
+      throw fail(409, "原运行与已保存的基金需求或输入不一致");
+    return { runId: run.id, revisionId: revision.id, revisionHash: revision.hash, preparation };
+  };
+  const requireSavedFundTakeover = (revision) => {
+    const source = revision.manualProvenance?.fundTakeover;
+    if (!source) return false;
+    const origin = get("agent", revision.manualProvenance.originAgentTaskId);
+    if (!isDeepStrictEqual(source, resolveFundTakeover(origin, source, revision.author, revision.contextId)))
+      throw fail(409, "人工版本与原基金口径不一致");
+    return true;
+  };
   const packageRequirementSource=(run,revision)=>({run,revision,agent:(revision?.source==='LIVE_MODEL'||revision?.fundPreparation||revision?.syncInput)&&run?.agentTaskId?store.get('agent',run.agentTaskId,PROJECT):undefined});
   const syncDeliveryInputs = (run, revision) => {
     if (!revision?.syncInput && !run?.syncInput) return {};
@@ -1648,6 +1682,7 @@ export function createV2Server(options = {}) {
   const budgetedPlan = (kind, id, signal, invoke) => runBudgetedPlanning({store, project:PROJECT, kind, id, signal, budget, persist:persistDevelopment, invoke});
   const scheduleSourceReport=task=>schedule('report_agent_plan',task,signal=>runSourceReportPlan({store,project:PROJECT,id:task.id,bootId:privateRuntimeBootId,signal,contextFor:publishedPlanContext,planner:reportPlanner,budget,hash:publishedReportHash,planHash:publishedReportPlanHash,validate:validatePublishedReportPlan,now:options.now??Date.now,timeoutMs:options.reportPlanningTimeoutMs??60000}));
   const execute = async (run, rev, signal) => {
+    const fundTakeover = requireSavedFundTakeover(rev);
     const family=validationFamily(rev.contextId);
     const contractId = rev.syncInput ? syncSqlContractId : family.id;
     if(run.validationContractId!==contractId || JSON.stringify(run.syncInput) !== JSON.stringify(rev.syncInput))
@@ -1659,7 +1694,7 @@ export function createV2Server(options = {}) {
       sql: rev.sql,
       context,
       validationContexts: validationContextsFor(rev.contextId),
-      ...(run.fundPreparation && localClassicSpark ? { fundColumnPreflight: true } : {}),
+      ...((run.fundPreparation || fundTakeover) && localClassicSpark ? { fundColumnPreflight: true } : {}),
       signal,
       timeoutMs: Number(env.V2_RUN_TIMEOUT_MS ?? 90000),
     });
@@ -1695,7 +1730,7 @@ export function createV2Server(options = {}) {
       result.error = syncSqlOutputSchemaMessage;
       result.validation.passed = false;
     }
-    if (run.fundPreparation && result.status === "SUCCEEDED" && !verifiedFundRun({ ...result, contextId: rev.contextId }, rev.contextId))
+    if ((run.fundPreparation || fundTakeover) && result.status === "SUCCEEDED" && !verifiedFundRun({ ...result, contextId: rev.contextId }, rev.contextId))
       throw fail(409, "基金运行未返回登记交易日及独立断言的完整证据");
     if (signal.aborted)
       return store.update("run", run.id, PROJECT, {
@@ -7573,27 +7608,34 @@ export function createV2Server(options = {}) {
         const context = getContext(contextId);
         if (!context) throw fail(400, "请选择有效上下文");
         assertClassicSqlContext(context);
-        if (Object.keys(body).some(key=>!["sql","contextId","originAgentTaskId"].includes(key))) throw fail(400,"代码保存包含未支持字段");
+        if (Object.keys(body).some(key=>!["sql","contextId","originAgentTaskId","fundTakeover"].includes(key))) throw fail(400,"代码保存包含未支持字段");
         const session=auth.sessionFromHeaders(req.headers), actor=session?.user.id ?? (local ? "local-engineer" : undefined);
         if (!actor) throw fail(401,"请先登录后保存代码");
         const originAgentTaskId=body.originAgentTaskId === undefined ? undefined : text(body.originAgentTaskId,1,80);
         if (developmentAccess?.taskId && originAgentTaskId !== developmentAccess.taskId) throw targetDenied();
-        let syncInput;
+        let syncInput, fundTakeover;
         if (originAgentTaskId) {
           const origin=get("agent",originAgentTaskId);
           requireDurableAgentOwner(origin,req);
           if (ingressChannel === 'HTTP') assertScopedRecord(session, origin);
           if (!local && session?.role !== "ADMIN" && origin.submittedBy !== actor) throw fail(403,"无权引用该人工接管来源");
           if (origin.contextId !== contextId) throw fail(409,"接管来源与代码业务口径不一致");
+          if (origin.fundPreparation) {
+            if (!isLoopbackRequest(req)) throw fail(403, "基金接管仅支持本机回环");
+            if (body.fundTakeover && Object.keys(body.fundTakeover).some(key => !["runId", "revisionId", "revisionHash"].includes(key)))
+              throw fail(400, "基金接管只接受失败批次、代码版本和摘要");
+            fundTakeover = resolveFundTakeover(origin, body.fundTakeover, actor, contextId);
+          }
           if (origin.syncInput) {
             requireSyncSqlLocal(req);
             readSyncSqlInput({ ...syncSqlResources, actorId: actor, binding: origin.syncInput });
             syncInput = origin.syncInput;
           }
         }
+        if (!fundTakeover && body.fundTakeover !== undefined) throw fail(400, "基金接管须指定原基金任务");
         const key=req.headers["idempotency-key"] === undefined ? undefined : text(req.headers["idempotency-key"],1,100);
         if (key && !/^[A-Za-z0-9_-]+$/.test(key)) throw fail(400,"代码保存请求编号不合法");
-        const result=saveManualRevision({store,project:PROJECT,actor,key,sql,contextId,originAgentTaskId,syncInput});
+        const result=saveManualRevision({store,project:PROJECT,actor,key,sql,contextId,originAgentTaskId,syncInput,fundTakeover});
         return json(res,result.replayed ? 200 : 201,result.revision);
       }
       if (method === "POST" && path === "/api/v2/runs") {
@@ -7605,6 +7647,8 @@ export function createV2Server(options = {}) {
           readSyncSqlInput({ ...syncSqlResources, actorId: rev.author, binding: rev.syncInput });
         }
         assertClassicSqlContext(getContext(rev.contextId));
+        const fundTakeover = requireSavedFundTakeover(rev);
+        if (fundTakeover && !isLoopbackRequest(req)) throw fail(403, "基金接管仅支持本机回环");
         if (ingressChannel === 'HTTP') assertScopedRecord(auth.sessionFromHeaders(req.headers), rev);
         if (!options.runner && !runtime.available)
           throw fail(503, "Spark 尚未就绪，请运行 npm run v2:bootstrap");
@@ -7618,6 +7662,7 @@ export function createV2Server(options = {}) {
             return store.create("run", PROJECT, {
               validationContractId:rev.syncInput ? syncSqlContractId : validationFamily(rev.contextId).id,
               ...(rev.syncInput ? { syncInput: rev.syncInput } : {}),
+              ...(fundTakeover ? { sourceKind: "MANUAL" } : {}),
               revisionId: rev.id,
               revisionHash: rev.hash,
               contextId: rev.contextId,

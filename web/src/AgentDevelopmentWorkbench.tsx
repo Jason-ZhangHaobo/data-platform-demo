@@ -65,8 +65,14 @@ type DevelopmentDriver = { attempt: number; modelTrigger: string; spark?: { runI
 type Task = { requestBound?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; code?: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; explanation?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
 type Run = { syncInput?: SyncInput; id: string; status: string; agentTaskId?:string; contextId?:string; createdAt?: string; validationContractId?: string; validationDetails?:ValidationDetailsReport; syncOutputSchema?:unknown; revisionId?: string; revisionHash?: string; engine?: string; engineVersion?: string; mainSqlExecuted?:boolean;columnLineage?:unknown;testDouble?:boolean;sourceKind?:string;sourceAttribution?:unknown; rows?: Record<string, unknown>[]; columns?: { name: string; type: string }[]; error?: string; log?: string; stage?: string; validation?: { passed: boolean; contractId?:string; issues?: string[]; regressions?: { contextId: string; name: string; passed: boolean }[] } };
 type Api = <T>(path: string, body?: unknown, options?: { idempotencyKey?: string }) => Promise<T>;
-type SavedRevision = {syncInput?:SyncInput;id:string;sql:string;hash?:string;contextId:string;source?:string;manualProvenance?:{originAgentTaskId?:string;kind:string;agentIndependentE2E:boolean}};
+type FundTakeoverSource = { runId: string; revisionId: string; revisionHash: string };
+type SavedRevision = {syncInput?:SyncInput;id:string;sql:string;hash?:string;contextId:string;source?:string;manualProvenance?:{originAgentTaskId?:string;kind:string;agentIndependentE2E:boolean;fundTakeover?:FundTakeoverSource & { preparation:FundExecutionBinding }}};
 const terminal = (s?: string) => Boolean(s && ["SUCCEEDED", "FAILED", "CANCELLED", "VALIDATION_FAILED","INTERRUPTED"].includes(s));
+function confirmFundTakeoverReceipt(saved: SavedRevision, source?: FundTakeoverSource) {
+  const receipt = saved.manualProvenance?.fundTakeover;
+  if (source && (receipt?.runId !== source.runId || receipt?.revisionId !== source.revisionId || receipt?.revisionHash !== source.revisionHash))
+    throw Error("保存回执与原基金失败批次不一致，请查询原保存记录。");
+}
 const driverLabels: Record<string, string> = {
   SIGNED_BACKGROUND_EVENT: "签名后台事件",
   OWNER_ADVANCE: "任务创建者发起推进",
@@ -154,7 +160,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   const [manualUnconfirmed, setManualUnconfirmed] = useState(()=>Boolean(initialManual?.requestKey)), [originTaskId, setOriginTaskId] = useState<string>();
   const [manualDeliveryOpen, setManualDeliveryOpen] = useState(false);
   const [pendingSaveKey, setPendingSaveKey] = useState<string|undefined>(()=>typeof window==="undefined"?undefined:manualSaveRequest(window.location.href));
-  const revisionRequest = useRef<{key:string;sql:string;contextId:string;originAgentTaskId?:string} | undefined>(undefined);
+  const [fundTakeoverRunId, setFundTakeoverRunId] = useState<string>();
+  const [saveNotFound, setSaveNotFound] = useState(false);
+  const revisionRequest = useRef<{key:string;sql:string;contextId:string;originAgentTaskId?:string;fundTakeover?:FundTakeoverSource} | undefined>(undefined);
   const confirmedManualRevision = useRef<SavedRevision | undefined>(undefined);
   const [backgroundConsent,setBackgroundConsent]=useState(true);
   const [prepareFilesTask,setPrepareFilesTask]=useState<string>();
@@ -177,8 +185,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     return submission.current;
   }
   const fundTask = Boolean(task?.fundPreparation);
+  const fundScope = fundTask || fundContexts.some(item => item.id === contextId);
   const cloudFundScope = fundPilotAvailable || (fundTask && runtimeMode === "PUBLIC_INVITATION");
-  const context = (fundTask ? fundContexts : contexts).find(c => c.id === contextId), dirty = draft !== baseline;
+  const context = (fundScope ? fundContexts : contexts).find(c => c.id === contextId), dirty = draft !== baseline;
   const scopedLabels=context?.outputContract?context.validationFamily?.metricLabels:context?.validationFamily?.id==="securities-stock-cash-five-fixtures-v1"?context.validationFamily.metricLabels:undefined;
   const resultLabel=(field:string)=>context?.outputContract?context.outputContract.fields.find(f=>f.name===field)?.label??field:scopedLabels?.[field]
     ? scopedLabels[field]+(["holding_market_value","available_cash","total_assets"].includes(field)?"（元）":"")
@@ -238,6 +247,12 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   }
   const runPending = Boolean(run && !terminal(run.status));
   const working = automatic || busy, durable = task?.executionMode === "DURABLE_SQL_AGENT_V1";
+  const takeoverEligible = Boolean(fundTask && localManualDelivery && canWrite && !derivationActive &&
+    task?.status === "FAILED" && run && ["FAILED", "VALIDATION_FAILED"].includes(run.status) &&
+    task.runId === run.id && task.revisionId === run.revisionId && baselineRevisionId === run.revisionId && run.revisionHash && draft.trim());
+  const takeoverEditing = takeoverEligible && fundTakeoverRunId === run?.id;
+  const savedFundTakeover = !task && baselineRevisionId ? confirmedManualRevision.current?.manualProvenance?.fundTakeover : undefined;
+  const recoveringFundSave = Boolean(pendingSaveKey && new URLSearchParams(location.search).get("fund_takeover_save") === "1");
   const contextLocked=developmentContextLocked({readOnly,publicationOnly:Boolean(publicationTarget),taskOnly,working,hasTask:Boolean(task)||sourceReturnActive,hasSavedRevision:Boolean(baselineRevisionId||initialManual?.revisionId),pendingSubmission:Boolean(pendingAgentKey||pendingSaveKey||manualUnconfirmed),runPending});
   const submissionAccess=useRef({canWrite,ready,taskOnly});submissionAccess.current={canWrite,ready,taskOnly};
   const unknown = task?.stage === "MODEL_OUTCOME_UNKNOWN";
@@ -415,7 +430,8 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     setDerivationSource(undefined);derivationSourceRef.current=undefined;setDerivationError("");
     url.searchParams.delete("revision"); url.searchParams.delete("run");
     url.searchParams.delete("run_request"); url.searchParams.delete("origin_task");
-    url.searchParams.delete("save_request"); setPendingSaveKey(undefined); revisionRequest.current=undefined;
+    url.searchParams.delete("save_request"); url.searchParams.delete("fund_takeover_save"); setPendingSaveKey(undefined); revisionRequest.current=undefined;
+    setFundTakeoverRunId(undefined); setSaveNotFound(false);
     url.searchParams.delete("agent_request");setPendingAgentKey(undefined);
     manualRequest.current = undefined; setManualUnconfirmed(false); setOriginTaskId(undefined);
     setManualDeliveryOpen(false);
@@ -524,6 +540,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   }
   async function readAttemptRun(runId:string,revisionId:string|undefined,label:string,source=false,view?:string) {
     if(!task||working)return;
+    if (takeoverEditing && dirty) { setNotice("请先保存人工修改，或撤销修改后再查看其他批次。"); return; }
     const token=epoch.current,taskId=task.id,context=task.contextId;
     const active=()=>alive.current&&epoch.current===token&&selectedId.current===taskId;
     setBusy(true);setError("");
@@ -553,7 +570,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     if (manualUnconfirmed || pendingSaveKey || pendingAgentKey) { setNotice("请先确认原提交、保存或运行请求，再新建任务。"); return; }
     if (dirty && !confirm("当前代码有未保存修改，是否放弃并新建任务？")) return;
     epoch.current++; setAutomatic(false); rememberSelection(); setTask(undefined); setRun(undefined);
-    if (fundTask) setContextId(contexts[0]?.id ?? "holdings-t1");
+    if (fundScope) setContextId(contexts[0]?.id ?? "holdings-t1");
     useRegisteredPositions();
     setDraft(""); setBaseline(""); setBaselineRevisionId(undefined); setMessage(""); setError(""); setNotice(""); setDiff(false);
   }
@@ -665,7 +682,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     }
   }
   async function send(overrideMessage?: string, expectedRepairSourceId?: string, repairComparison?: import('../../src/v2/repair-comparison-client.mjs').RepairComparisonBasis) {
-    if (fundTask || frozenInput || syncSelectionPending) return;
+    if (fundScope || frozenInput || syncSelectionPending) return;
     const requestMessage = (overrideMessage ?? message).trim();
     if(derivationActive){
       if(derivationSubmitReason||!derivationDraft||!derivationSource||expectedRepairSourceId){setNotice(derivationSubmitReason||"口径变更不能混用失败修正来源。");return;}
@@ -749,18 +766,25 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     finally { setBusy(false); }
   }
   async function runDraft() {
-    if (derivationActive || !draft.trim() || !canWrite || working || runPending || manualUnconfirmed || pendingSaveKey || pendingAgentKey || fundTask || maySelectSync && syncRequested) return;
+    if (derivationActive || !draft.trim() || !canWrite || working || runPending || manualUnconfirmed || pendingSaveKey || pendingAgentKey || (fundTask && !takeoverEditing) || maySelectSync && syncRequested) return;
     const submittedSql = draft, saveEpoch = epoch.current;
+    const source = takeoverEditing ? run && {runId:run.id,revisionId:run.revisionId!,revisionHash:run.revisionHash!} : savedFundTakeover;
+    const fundTakeover = source && {runId:source.runId,revisionId:source.revisionId,revisionHash:source.revisionHash};
     setBusy(true); setError("");
     try {
       let revision: SavedRevision;
       if (!task && !dirty && mayReuseManualRevision(confirmedManualRevision.current, {id:baselineRevisionId,sql:baseline,contextId,originAgentTaskId:originTaskId})) revision=confirmedManualRevision.current!;
       else {
         const key=crypto.randomUUID(), origin=task?.id ?? originTaskId;
-        revisionRequest.current={key,sql:draft,contextId,originAgentTaskId:origin};
+        revisionRequest.current={key,sql:draft,contextId,originAgentTaskId:origin,fundTakeover};
+        setSaveNotFound(false);
         setPendingSaveKey(key);
-        history.replaceState(null,"",clearInvitedEditorSource(clearChatEditorSource(manualSaveLocation(location.href,key,origin))));
-        revision=await api<SavedRevision>("/revisions",{sql:draft,contextId,...(origin ? {originAgentTaskId:origin} : {})},{idempotencyKey:key});
+        history.replaceState(null,"",clearInvitedEditorSource(clearChatEditorSource(manualSaveLocation(location.href,key,origin,Boolean(fundTakeover)))));
+        revision=await api<SavedRevision>("/revisions",{sql:draft,contextId,...(origin ? {originAgentTaskId:origin} : {}),...(fundTakeover ? {fundTakeover} : {})},{idempotencyKey:key});
+        if (fundTakeover) {
+          verifiedManualOrigin(revision,origin);
+          confirmFundTakeoverReceipt(revision,fundTakeover);
+        }
         setPendingSaveKey(undefined); revisionRequest.current=undefined;
       }
       if (!alive.current || epoch.current !== saveEpoch) return;
@@ -810,9 +834,11 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     try {
       const result=await api<{status:string;revision?:SavedRevision}>(`/revisions/requests/${key}`);
       if (!alive.current || manualSaveRequest(location.href) !== key) return;
-      if (result.status !== "SAVED" || !result.revision) { setNotice("尚未查到原保存记录，保留编号与输入；可稍后再次查询。不会自动创建版本或执行。"); return; }
+      if (result.status !== "SAVED" || !result.revision) { setSaveNotFound(true); setNotice("尚未查到原保存记录，保留编号与输入；可稍后再次查询。不会自动创建版本或执行。"); return; }
       const saved=result.revision, pending=revisionRequest.current;
       const origin=verifiedManualOrigin(saved,pending?.originAgentTaskId??manualRunRecovery(location.href).originTaskId);
+      if (recoveringFundSave && !saved.manualProvenance?.fundTakeover) throw Error("原保存记录缺少基金接管来源。");
+      confirmFundTakeoverReceipt(saved,pending?.fundTakeover);
       confirmedManualRevision.current = saved;
       setDraft(current => !current || current === pending?.sql ? saved.sql : current);
       setBaseline(saved.sql);setBaselineRevisionId(saved.id);setContextId(saved.contextId);setTask(undefined);setRun(undefined);
@@ -824,11 +850,11 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   }
   async function retrySavedRevision() {
     const pending=revisionRequest.current ?? (pendingSaveKey && draft.trim() ? {key:pendingSaveKey,sql:draft,contextId,originAgentTaskId:manualRunRecovery(location.href).originTaskId} : undefined);
-    if (!pending || !canWrite || working) return;
+    if (!pending || !canWrite || working || (recoveringFundSave && !pending.fundTakeover)) return;
     revisionRequest.current=pending;
     setBusy(true);setError("");
     try {
-      await api<SavedRevision>("/revisions",{sql:pending.sql,contextId:pending.contextId,...(pending.originAgentTaskId ? {originAgentTaskId:pending.originAgentTaskId} : {})},{idempotencyKey:pending.key});
+      await api<SavedRevision>("/revisions",{sql:pending.sql,contextId:pending.contextId,...(pending.originAgentTaskId ? {originAgentTaskId:pending.originAgentTaskId} : {}),...(pending.fundTakeover ? {fundTakeover:pending.fundTakeover} : {})},{idempotencyKey:pending.key});
       await recoverSavedRevision(pending.key);
     } catch(e) { setError((e as Error).message + " 原内容与编号保留。不会用当前修改覆盖原请求。"); }
     finally { setBusy(false); }
@@ -887,7 +913,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
             setRun(undefined);
             setBaselineRevisionId(undefined);
           }}>
-            {(fundTask ? fundContexts : contexts).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            {(fundScope ? fundContexts : contexts).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
           {baselineRevisionId && <small>{cloudFundScope ? "交易日已绑定当前开发版本。" : "当前口径绑定已保存版本；新建任务后可另选口径。"}</small>}
         </label>}
@@ -914,7 +940,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
       busy={working} pending={Boolean(pendingAgentKey)} locked={Boolean(contextDerivationAccessReason({...derivationAccess,working:false,pending:false,dirty:false}))}
       onTarget={chooseDerivationTarget} onRead={()=>{if(derivationDraft)void restoreDerivation(derivationDraft);}} onExit={()=>void exitDerivation()}/>}
     {pendingAgentKey&&<AgentSubmissionRecovery requestKey={pendingAgentKey} recoveryHref={(derivationActive&&derivationDraft?contextDerivationLocation(location.href,derivationDraft,pendingAgentKey):agentSubmissionLocation(location.href,pendingAgentKey)).href} canRetry={!taskOnly&&originalCanWrite&&Boolean(submission.current?.snapshot().canRetry)} busy={working} onRead={()=>void recoverAgentSubmission()} onRetry={()=>void recoverAgentSubmission(true)}/>}
-    {pendingSaveKey && <div className="agent-dev-alert" role="alert"><div><strong>代码保存结果待确认</strong><p>只查询当前账号的原保存编号，不运行模型或 Spark。恢复链接不含代码；若服务端未收到保存且本页已关闭，需重新填写代码。同编号不同内容会被拒绝，不覆盖原记录。</p></div><div><button className="button" disabled={working} onClick={() => void recoverSavedRevision()}>查询原保存记录</button><button className="button" disabled={!canWrite || working || (!revisionRequest.current && !draft.trim())} onClick={() => void retrySavedRevision()}>{revisionRequest.current ? "按原编号重试保存" : "按原编号保存填写内容"}</button></div></div>}
+    {pendingSaveKey && <div className="agent-dev-alert" role="alert"><div><strong>代码保存结果待确认</strong><p>查询当前账号的原保存编号只会读取记录。{recoveringFundSave && !revisionRequest.current ? "如暂未查到，可返回原失败任务重新编辑。" : "恢复链接不含代码。同编号不同内容会被拒绝。"}</p></div><div><button className="button" disabled={working} onClick={() => void recoverSavedRevision()}>查询原保存记录</button>
+      {recoveringFundSave && !revisionRequest.current ? saveNotFound && initialManual?.originTaskId && <a className="button" href={`?module=agent-center&task=${initialManual.originTaskId}#agent-code`}>返回原失败任务</a> : <button className="button" disabled={!canWrite || working || (!revisionRequest.current && !draft.trim())} onClick={() => void retrySavedRevision()}>{revisionRequest.current ? "按原编号重试保存" : "按原编号保存填写内容"}</button>}
+    </div></div>}
     {manualUnconfirmed && <div className="agent-dev-alert" role="alert"><div><strong>手工运行结果待确认</strong><p>原提交编号已保留在恢复链接中。按原编号重试，不创建新的重试编号；未保存代码不会被覆盖。</p></div><button className="button" disabled={!canWrite || working} onClick={() => void resumeManualRun()}>按原编号重试提交</button></div>}
     {(localManualDelivery || fundPilotAvailable) && !readOnly && !taskOnly && !publicationTarget && fundContexts.length > 0 &&
       <Suspense fallback={<p role="status">正在加载基金准备…</p>}>
@@ -1015,13 +1043,14 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
             {task.status === "SUCCEEDED" && <p className="agent-dev-success"><CheckCircle2 size={16} />{fundTask?(durable?'隔离 Spark 已通过登记基金口径的独立校验。':'本机 Spark 已通过登记基金口径的独立校验。'):context?.capabilities?.delivery===false?'代码已通过当前分布口径核验；可查看五场景结果。调度交付尚未开放。':frozenInput?'代码已通过冻结持仓与登记场景核验，可编辑后使用同一批次重跑。':task.sourceKind==='MANUAL'?'代码已通过当前开发核验。人工辅助归因保留，交付仍需独立审阅。':'代码已通过执行校验。继续查看下方核验报告，并准备调度与部署交付。'}</p>}
           </>}
         </div>
-        {frozenInput ? <p className="agent-dev-notice">可在代码区修改并运行同一份冻结输入。需要重新委托 Agent 时，请新建任务并确认完整需求与同步批次。</p> : fundTask ? <p className="agent-dev-notice">基金开发基于已保存的口径。{durable ? "修改交易日或需求时，须使用对应的受邀开发窗口。" : "需要调整业务需求时，请新建基金准备。"}</p> : task?.stage==='REQUIREMENT_CLARIFICATION_REQUIRED' ? <AgentClarificationReply answer={message} onChange={setMessage} onReply={()=>void answerClarification()} disabled={Boolean(clarificationReason)||taskOnly||readOnly||Boolean(publicationTarget)||!ready||!canWrite||working||dirty||runPending} reason={clarificationReason??(dirty?'请先处理当前代码编辑，回答不会替换未保存代码。':readinessReason)} background={backgroundAvailable&&!taskOnly&&!readOnly&&!publicationTarget?{checked:backgroundConsent,onChange:setBackgroundConsent}:undefined}/> : (
+        {frozenInput ? <p className="agent-dev-notice">可在代码区修改并运行同一份冻结输入。需要重新委托 Agent 时，请新建任务并确认完整需求与同步批次。</p> : fundScope ? <p className="agent-dev-notice">基金开发基于已保存的口径。{durable ? "修改交易日或需求时，须使用对应的受邀开发窗口。" : "需要调整业务需求时，请新建基金准备。"}</p> : task?.stage==='REQUIREMENT_CLARIFICATION_REQUIRED' ? <AgentClarificationReply answer={message} onChange={setMessage} onReply={()=>void answerClarification()} disabled={Boolean(clarificationReason)||taskOnly||readOnly||Boolean(publicationTarget)||!ready||!canWrite||working||dirty||runPending} reason={clarificationReason??(dirty?'请先处理当前代码编辑，回答不会替换未保存代码。':readinessReason)} background={backgroundAvailable&&!taskOnly&&!readOnly&&!publicationTarget?{checked:backgroundConsent,onChange:setBackgroundConsent}:undefined}/> : (
         <form className="agent-dev-compose" onSubmit={e => { e.preventDefault(); void send(); }}><label htmlFor="agent-dev-message">{taskOnly ? "本窗口不创建新的需求任务" : derivationActive?"确认新口径任务的需求":task ? "基于当前代码提出下一次修改" : manualSuccessReady?"描述对手工版本的修改":"描述开发需求"}</label><textarea id="agent-dev-message" value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} placeholder="例如：计算客户总资产，检查现金是否被重复累计…" disabled={taskOnly||readOnly||Boolean(publicationTarget)||working} />{backgroundAvailable&&!taskOnly&&!readOnly&&!publicationTarget&&<label className="agent-dev-consent"><input type="checkbox" checked={backgroundConsent} disabled={working} onChange={e=>setBackgroundConsent(e.target.checked)}/>委托云后台推进本次开发（15分钟、最多20个事件；沿用模型与执行预算，不自动发布）</label>}<div><small>{taskOnly ? "使用上方原任务的继续／恢复操作，不会清零历史" : readOnly || publicationTarget ? "当前不会调用模型或开发计算" : syncSelectionPending ? "核对通过后才可使用该批次提交。" : derivationActive?"确认后才新建任务并调用模型与 Spark，原批准不继承":"本次将真实调用模型与隔离 Spark"}</small><button className="button primary" type="submit" disabled={taskOnly || !ready || !canWrite || working || runPending || Boolean(assistedChatReason) || syncSelectionPending || message.trim().length < 4 || derivationActive&&Boolean(derivationSubmitReason)}><Send size={14} />{derivationActive?"确认新建口径任务并验证":manualSuccessReady?"基于手工版本修改并验证":"按此口径生成并验证"}</button></div>{assistedChatReason&&<p role="status">{assistedChatReason}</p>}</form>
         )}
       </section>
       <section id="agent-code" className="agent-dev-artifacts"><header><div><FileCode2 size={16} /><strong>main.sql</strong><span>{dirty ? "修改待验证" : baselineRevisionId ? `版本 ${baselineRevisionId.slice(0,8)}` : "等待生成"}</span></div><div><button className="icon-button" aria-label="查看代码差异" disabled={!dirty && !task?.initialSql} title={!dirty && !task?.initialSql ? "没有原始草稿，不能重建历史差异" : "对照原始或未修改版本"} aria-pressed={diff} onClick={() => setDiff(!diff)}><GitCompareArrows size={16} /></button><button className="icon-button" disabled={working || !dirty} aria-label="撤销未保存修改" onClick={() => setDraft(baseline)}><Undo2 size={15} /></button></div></header>
-        <div className="agent-dev-editor"><Suspense fallback={<div className="agent-dev-empty">正在加载代码编辑器…</div>}><SqlEditor value={draft} original={codeOriginal} diff={diff} onChange={setDraft} readOnly={derivationActive||readOnly||!scopeEditable||Boolean(publicationTarget)||working||fundTask} /></Suspense></div>
-        <div className="agent-dev-code-actions"><small><Code2 size={14} />{fundTask?"此处展示与准备回执绑定的生成代码":derivationActive?"源SQL已冻结；新任务确认后才按目标口径生成新版本":readOnly ? "代码只读；编辑与执行尚未开放" : !scopeEditable ? "其他任务只读；请查看指定任务续接" : automatic ? "Agent 处理中，可随时停止后接管" : "可直接编辑；修改后需重新验证"}</small>{runPending && !automatic && <button className="button" disabled={!canWrite || busy} onClick={async () => { if (!run) return; setBusy(true); try { setRun(await api<Run>(`/runs/${run.id}/cancel`, {})); setNotice("取消标记已保存；迟到结果不会覆盖已取消状态。"); } catch(e) { setError((e as Error).message); } finally { setBusy(false); } }}><Square size={13} />停止运行</button>}{!fundTask&&<button className="button" disabled={derivationActive||!canWrite || working || runPending || manualUnconfirmed || Boolean(pendingSaveKey) || Boolean(pendingAgentKey) || (maySelectSync && syncRequested) || !draft.trim()} onClick={() => void runDraft()}><Play size={14} />保存并运行我的代码</button>}</div>
+        <div className="agent-dev-editor"><Suspense fallback={<div className="agent-dev-empty">正在加载代码编辑器…</div>}><SqlEditor value={draft} original={codeOriginal} diff={diff} onChange={setDraft} readOnly={derivationActive||readOnly||!scopeEditable||Boolean(publicationTarget)||working||(fundTask&&!takeoverEditing)} /></Suspense></div>
+        <div className="agent-dev-code-actions"><small><Code2 size={14} />{takeoverEditing?"人工接管 · 使用原准备回执核验":fundTask?"此处展示与准备回执绑定的生成代码":derivationActive?"源SQL已冻结；新任务确认后才按目标口径生成新版本":readOnly ? "代码只读；编辑与执行尚未开放" : !scopeEditable ? "其他任务只读；请查看指定任务续接" : automatic ? "Agent 处理中，可随时停止后接管" : "可直接编辑；修改后需重新验证"}</small>{runPending && !automatic && <button className="button" disabled={!canWrite || busy} onClick={async () => { if (!run) return; setBusy(true); try { setRun(await api<Run>(`/runs/${run.id}/cancel`, {})); setNotice("取消标记已保存；迟到结果不会覆盖已取消状态。"); } catch(e) { setError((e as Error).message); } finally { setBusy(false); } }}><Square size={13} />停止运行</button>}{takeoverEligible && !takeoverEditing && <button className="button" disabled={working || Boolean(pendingSaveKey)} onClick={() => { setFundTakeoverRunId(run!.id); setDiff(false); setNotice("已打开当前失败版本供修改。保存后会用同一交易日和输入运行 Spark。"); }}>接管这次失败</button>}
+          {(!fundTask||takeoverEditing)&&<button className="button" disabled={derivationActive||!canWrite || working || runPending || manualUnconfirmed || Boolean(pendingSaveKey) || Boolean(pendingAgentKey) || (maySelectSync && syncRequested) || !draft.trim() || takeoverEditing&&!dirty} onClick={() => void runDraft()}><Play size={14} />保存并运行我的代码</button>}</div>
         {selectedHistoryCode&&task&&run&&<section ref={historyCodeRegion} tabIndex={-1} className="agent-dev-history-code" aria-label="历史运行证据">
           <div className="agent-dev-history-code-title"><strong>历史运行 · {run.id.slice(0,8)}</strong>
             {task.runId&&<button type="button" className="button" disabled={working} onClick={()=>void readAttemptRun(task.runId!,task.revisionId,"已返回当前保存的运行。",false,"结果")}>返回当前运行</button>}
@@ -1039,7 +1068,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
           {tab === "结果" && (resultFields.length ? <><ValidationResultScope contextId={run.contextId} contextName={availableContexts.find(item=>item.id===run.contextId)?.name} runId={run.id} revisionId={run.revisionId} dirty={dirty} /><div className="agent-dev-table-scroll"><table><thead><tr>{resultFields.map(k => <th key={k} title={k}>{resultLabel(k)}</th>)}</tr></thead><tbody>{run.rows?.map((row,i) => <tr key={i}>{resultFields.map(k => <td key={k}>{String(row[k] ?? "—")}</td>)}</tr>)}</tbody></table></div><p>{run.engine} {run.engineVersion} · {run.rows?.length} 行 · 结果绑定版本 {run.revisionId?.slice(0,8)}</p></> : <p className="agent-dev-empty">{terminal(run.status) ? "本次未产生可展示的数据行。请查看校验和日志。" : "Spark 正在执行，结果完成后显示。"}</p>)}
           {tab === "字段来源" && <Suspense fallback={<p role="status">正在加载字段来源视图…</p>}><RunColumnLineagePanel key={run.id} run={run} revisionId={baselineRevisionId} sql={baseline} context={context} dirty={dirty}/></Suspense>}
           {tab === "运行对照" && <Suspense fallback={<p role="status">正在加载已保存运行对照…</p>}><RunComparisonPanel key={run.id} api={api} runId={run.id} revisionHash={run.revisionHash} contextId={run.contextId??contextId} snapshotHash={frozenInput?.snapshotHash} runStatus={run.status} dirty={dirty} repairReason={failedRunRepairAction(repairInput).request?undefined:failedRunRepairAction(repairInput).reason} onRepair={frozenInput ? undefined : basis=>send('参考所选成功基线的已核验差异，修正当前失败 SQL；以实际运行与独立断言验证，不继承发布批准。',basis.sourceRunId,basis)}/></Suspense>}
-          {tab === "校验" && <><h4>{run.validation?.passed ? "独立业务断言通过" : "校验尚未通过"}</h4>{run.validation?.issues?.map((x,i) => <p key={i}>{x}</p>)}{developmentValidationScenarios(run.validation?.regressions).map(r => <div className="agent-dev-check" key={r.contextId}><span>{r.name ?? r.contextId}</span><strong className={r.passed?undefined:"agent-dev-error-text"}>{r.passed ? "通过" : "未通过"}</strong></div>)}{!frozenInput&&!context?.outputContract&&<ValidationDetails details={run.validationDetails} expectedSource={{runId:run.id,revisionId:selectedHistoryCode?run.revisionId:baselineRevisionId,contextId,revisionHash:run.revisionHash,contractId:run.validationContractId}} dirty={dirty&&!selectedHistoryCode} historical={Boolean(selectedHistoryCode)} />}{context?.outputContract&&<p className="agent-dev-notice">{fundTask?"按组合、交易日、资产类别核对敞口金额与六位占比，查看每次运行可复核原结果。":"分布按客户/交易日/分类复合键与六位占比独立核验；具体失败见各场景摘要，不套用旧客户级差异表。"}</p>}</>}
+          {tab === "校验" && <><h4>{run.validation?.passed ? "独立业务断言通过" : "校验尚未通过"}</h4>{run.validation?.issues?.map((x,i) => <p key={i}>{x}</p>)}{developmentValidationScenarios(run.validation?.regressions).map(r => <div className="agent-dev-check" key={r.contextId}><span>{r.name ?? r.contextId}</span><strong className={r.passed?undefined:"agent-dev-error-text"}>{r.passed ? "通过" : "未通过"}</strong></div>)}{!frozenInput&&!context?.outputContract&&<ValidationDetails details={run.validationDetails} expectedSource={{runId:run.id,revisionId:selectedHistoryCode?run.revisionId:baselineRevisionId,contextId,revisionHash:run.revisionHash,contractId:run.validationContractId}} dirty={dirty&&!selectedHistoryCode} historical={Boolean(selectedHistoryCode)} />}{context?.outputContract&&<p className="agent-dev-notice">{fundScope?"按组合、交易日、资产类别核对敞口金额与六位占比，查看每次运行可复核原结果。":"分布按客户/交易日/分类复合键与六位占比独立核验；具体失败见各场景摘要，不套用旧客户级差异表。"}</p>}</>}
           {tab === "日志" && <pre>{developmentRunLog(run)}</pre>}
         </>}</div>
         {run&&!frozenInput&&tab!=='运行对照'&&<AgentRepairAction input={repairInput} onSubmit={request=>send(request.message,request.sourceRunId)} onExplain={setNotice} />}
@@ -1066,7 +1095,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     {task && !frozenInput && context?.capabilities?.delivery!==false && task.sourceKind!=='MANUAL' && <AgentDeliveryPanel key={task.id} localCalendarEntry={localManualDelivery&&!fundTask} pinPreparation={Boolean((task.requestBound === true || task.derivedFrom) && durable && runtimeMode === "PUBLIC_INVITATION")} fundPreparation={task.fundPreparation} api={api} taskId={task.id} contextId={task.contextId} revisionId={baselineRevisionId} runId={run?.id} dirty={dirty} canWrite={canWrite&&!pendingAgentKey} canPublish={canPublish&&!sourceReturnActive} publicationTarget={publicationTarget} expectedSourceBinding={expectedSourceBinding} codeBusy={working||Boolean(pendingAgentKey)} onOpenServices={onOpenServices} handoffBlocked={Boolean(message.trim())||Boolean(pendingAgentKey)} />}
     {!task && !frozenInput && !derivationActive && baselineRevisionId && context?.capabilities?.delivery!==false && <section id="agent-delivery" className="agent-delivery-panel" aria-label={manualDisclosure.region}><h3>{manualDisclosure.title}</h3><p>{manualDisclosure.description}</p><small>代码版本：{baselineRevisionId}{run ? ` · 运行批次：${run.id}` : " · 运行尚未确认"}</small>
       {originTaskId && <button className="button" disabled={working || manualUnconfirmed || Boolean(message.trim())} onClick={() => void selectTask(originTaskId)}>返回原 Agent 任务</button>}
-      {!localManualDelivery ? originTaskId && !expectedManualSource && run?.id ? <AgentDeliveryPanel key={`manual-${baselineRevisionId}-${run.id}`} manual api={api} taskId={originTaskId} contextId={contextId} revisionId={baselineRevisionId} runId={run.id} dirty={dirty} canWrite={canWrite&&!manualUnconfirmed&&!pendingSaveKey} canPublish={canPublish} publicationTarget={publicationTarget} codeBusy={working||runPending} onOpenServices={onOpenServices} handoffBlocked={Boolean(message.trim())} /> : run?.status==='SUCCEEDED'&&run.revisionId===baselineRevisionId?<Suspense fallback={<p role="status">正在读取手工交付流程…</p>}><StandaloneManualDeliveryPanel key={`standalone-${run.id}`} api={api} sourceRunId={run.id} revisionId={baselineRevisionId} revisionHash={run.revisionHash} dirty={dirty} expectedSource={expectedManualSource} onOpenServices={onOpenServices} canPublish={canPublish} canWrite={canWrite&&!manualUnconfirmed&&!pendingSaveKey&&!pendingAgentKey}/></Suspense>:<p>先保存并完整核验当前手工版本；成功后可直接准备文件与演练，模型不是必经步骤。</p> : <><button className="button" disabled={working || dirty || manualUnconfirmed || Boolean(message.trim()) || run?.status !== "SUCCEEDED" || run.revisionId !== baselineRevisionId || !run.validationContractId} onClick={() => setManualDeliveryOpen(true)}>打开本机人工交付流程</button><small>在本页继续生成包、文件演练和审阅；服务端仍核验实际执行与来源。不是自动批准或云端上线。</small>
+      {savedFundTakeover ? <p>原失败批次 {savedFundTakeover.runId.slice(0,8)} · 本次使用同一基金口径。此版本可供开发核验，调度与发布尚未开放。</p> : !localManualDelivery ? originTaskId && !expectedManualSource && run?.id ? <AgentDeliveryPanel key={`manual-${baselineRevisionId}-${run.id}`} manual api={api} taskId={originTaskId} contextId={contextId} revisionId={baselineRevisionId} runId={run.id} dirty={dirty} canWrite={canWrite&&!manualUnconfirmed&&!pendingSaveKey} canPublish={canPublish} publicationTarget={publicationTarget} codeBusy={working||runPending} onOpenServices={onOpenServices} handoffBlocked={Boolean(message.trim())} /> : run?.status==='SUCCEEDED'&&run.revisionId===baselineRevisionId?<Suspense fallback={<p role="status">正在读取手工交付流程…</p>}><StandaloneManualDeliveryPanel key={`standalone-${run.id}`} api={api} sourceRunId={run.id} revisionId={baselineRevisionId} revisionHash={run.revisionHash} dirty={dirty} expectedSource={expectedManualSource} onOpenServices={onOpenServices} canPublish={canPublish} canWrite={canWrite&&!manualUnconfirmed&&!pendingSaveKey&&!pendingAgentKey}/></Suspense>:<p>先保存并完整核验当前手工版本；成功后可直接准备文件与演练，模型不是必经步骤。</p> : <><button className="button" disabled={working || dirty || manualUnconfirmed || Boolean(message.trim()) || run?.status !== "SUCCEEDED" || run.revisionId !== baselineRevisionId || !run.validationContractId} onClick={() => setManualDeliveryOpen(true)}>打开本机人工交付流程</button><small>在本页继续生成包、文件演练和审阅；服务端仍核验实际执行与来源。不是自动批准或云端上线。</small>
       {manualDeliveryOpen && run?.validationContractId && run.revisionId === baselineRevisionId && <Suspense fallback={<p role="status">正在加载人工交付流程…</p>}><ManualDeliveryWorkbench key={run.id} api={api} runs={[{...run,revisionId:baselineRevisionId,contextId,createdAt:run.createdAt ?? ""}]} sourceRunId={run.id} contractId={run.validationContractId} lockSource canWrite={canWrite && !working && !dirty && !manualUnconfirmed && !message.trim()} onBack={() => setManualDeliveryOpen(false)} /></Suspense>}</>}
     </section>}
   </section>;
