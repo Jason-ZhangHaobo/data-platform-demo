@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { reconcileDurableDevelopment } from "./durable-development.mjs";
 import { safeModelDiagnostic, modelFailure as diagnosticFailure } from "./model-diagnostics.mjs";
 import { sameSqlIgnoringLayout } from "./sql-repair-progress.mjs";
-import { buildSqlRepairFeedback } from "./sql-repair-feedback.mjs";
+import { buildSqlRepairFeedback, fundSqlRepairMessage } from "./sql-repair-feedback.mjs";
 import { resolveExplicitSqlRepairSource } from "./sql-repair-source.mjs";
 import { resolveAgentContextDerivation } from "./agent-context-derivation.mjs";
 import {resolveSqlRepairComparison,repairComparisonAttribution,explicitRepairAttribution} from './sql-repair-comparison.mjs';
@@ -17,6 +17,7 @@ import {isFundContext} from "./fund-contexts.mjs";
 import {createFundTestSql} from "./fund-delivery.mjs";
 import {createFundPreparations} from "./fund-preparation.mjs";
 import {agentExecutionTrigger} from "./agent-execution-drivers.mjs";
+import {fundSqlStagesProtocol, verifiedFundSqlGeneration} from "./fund-sql-stages.mjs";
 
 export const durableSqlAgentMode = "DURABLE_SQL_AGENT_V1";
 const terminal = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
@@ -31,6 +32,16 @@ function assertFundPreparation(task,store,project) {
         {contextId:task.contextId,message:task.message,requestKey:binding.requestId}))) throw fundPreparationChanged();
 }
 
+function assertFundRevision(task, revision) {
+  if (task.fundSqlProtocol === undefined && revision?.fundSqlGeneration === undefined) return;
+  const generation = revision?.fundSqlGeneration;
+  if (task.fundSqlProtocol !== fundSqlStagesProtocol || task.mode !== "LIVE_MODEL" ||
+      revision?.id !== task.revisionId || revision?.sql !== task.sql || revision?.hash !== generation?.sqlHash ||
+      revision?.source !== task.mode || revision?.author !== task.submittedBy || revision?.contextId !== task.contextId ||
+      !verifiedFundSqlGeneration(generation, task.sql, task.fundPreparation?.basisDigest))
+    throw fail(409, "FUND_SQL_GENERATION_CHANGED", "原基金 SQL 阶段与保存版本不一致");
+}
+
 function settledDevelopmentPatch(task,run,now) {
   const attempts=task.attempts.map((attempt,index)=>index===task.attempts.length-1 ? {...attempt,status:run.status} : attempt);
   const finish=(status,error)=>({attempts,status,stage:status,error,finishedAt:new Date(now).toISOString()});
@@ -42,7 +53,9 @@ function settledDevelopmentPatch(task,run,now) {
   if (attempts.length>=task.maxAttempts || task.usedTokens>=task.tokenBudget)
     return finish("FAILED","已达到修正次数或预算上限，请人工检查");
   return {attempts,stage:"READY_FOR_MODEL",status:"QUEUED",
-    durable:{...task.durable,validationError:String(run.error ?? run.validation?.issues?.join("；") ?? "执行失败").slice(0,8000)}};
+    durable:{...task.durable,validationError:task.fundSqlProtocol === fundSqlStagesProtocol
+      ? fundSqlRepairMessage(run, task.contextId)
+      : String(run.error ?? run.validation?.issues?.join("；") ?? "执行失败").slice(0,8000)}};
 }
 
 // This event path can only settle a previously reserved development job. It
@@ -67,6 +80,7 @@ export async function settleAgentDevelopmentResult({id,key},{store,project,runne
   if (proof.synthetic || proof.nonNative || proof.unconfirmed) return;
   if (isFundContext(task.contextId)) {
     assertFundPreparation(task,store,project);
+    assertFundRevision(task,revision);
     if (!isDeepStrictEqual(task.fundPreparation,revision.fundPreparation) ||
         !isDeepStrictEqual(task.fundPreparation,run.fundPreparation)) throw fundPreparationChanged();
   }
@@ -102,7 +116,7 @@ export function publicDurableAgent(task) {
 // A background dispatcher is intentionally not implied by this implementation.
 export function createDurableSqlAgent({ store, project, runner, generator, persist,
   getContext, contextIds, contractId, resolveValidationFamily, assertModelBudget = () => {}, assertRunBudget = () => {}, assertExecutionScope = () => {},
-  tokenBudget = 32000, requestTokenLimit = 12000, maxAttempts = 3,
+  tokenBudget = 32000, requestTokenLimit = 12000, maxAttempts = 3, fundSqlStages = false,
   now = Date.now, modelLeaseMs = 90000 }) {
   for (const value of [tokenBudget, requestTokenLimit, maxAttempts, modelLeaseMs])
     if (!Number.isSafeInteger(value) || value < 1) throw new Error("持久 Agent 配置不合法");
@@ -197,6 +211,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         ...(chatSubmission?{chatChange:chatSubmission.marker}:{}),
         ...(requestBound ? {requestBound:true} : {}),
         ...(fundPreparation ? {fundPreparation} : {}),
+        ...(fundPreparation && fundSqlStages && mode === "LIVE_MODEL" ? {fundSqlProtocol:fundSqlStagesProtocol} : {}),
         ...(clarification?{clarification,...clarificationAttribution({clarification})}:derivedFrom?clarificationAttribution(store.get('agent',derivedFrom.taskId,project)):{}),
         ...(derivedFrom ? {derivedFrom} : {}),...(sourceRunId?explicitRepairAttribution(sourceRunId):{}),...(basis?{repairComparison:basis.binding,...basis.attribution}:{}),
         ...(continuation?{assistedContinuation:continuation.binding,...continuation.attribution}:{}),...(manual?{manualContinuation:manual.binding,...manual.attribution}:{}),
@@ -209,6 +224,8 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
 
   async function generate(task, trigger) {
     if (task.fundPreparation) assertFundPreparation(task,store,project);
+    const previousFundRevision = task.fundSqlProtocol && task.revisionId ? store.get("revision", task.revisionId, project) : undefined;
+    if (task.fundSqlProtocol && task.revisionId) assertFundRevision(task, previousFundRevision);
     if(task.clarification){try{assertSqlClarificationTask(task,{store,project});}catch(cause){return finish(change(task,{code:'CLARIFICATION_SOURCE_CHANGED'}),'FAILED',cause.message);}}
     if(task.manualContinuation)manualBasis(task);
     if(task.assistedContinuation)continuationBasis(task);
@@ -257,6 +274,8 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         return generator({ message: task.message, context: getContext(task.contextId),
           ...(task.clarification?{clarification:task.clarification}:{}),
           ...(task.fundPreparation?{fundBasisDigest:task.fundPreparation.basisDigest}:{}),
+          ...(task.fundSqlProtocol?{fundSqlProtocol:task.fundSqlProtocol,
+            ...(previousFundRevision ? {previousFundStages:previousFundRevision.fundSqlGeneration.stages} : {})}:{}),
           currentSql: task.sql, error: task.durable.validationError,
           repairFeedback: feedbackRun ? buildSqlRepairFeedback(feedbackRun, task.contextId,{currentSql:task.sql}) : undefined,
           ...(!task.runId&&comparison?{repairComparison:comparison.summary}:{}),
@@ -345,11 +364,17 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     }
     if(task.assistedContinuation){try{continuationBasis(task);}catch(cause){return modelFailure('ASSISTED_CONTINUATION_CHANGED',cause.message);}}
     if(task.manualContinuation){try{manualBasis(task);}catch(cause){return modelFailure('MANUAL_CONTINUATION_CHANGED',cause.message);}}
+    const fundSqlGeneration = generated.fundSqlGeneration;
+    if ((task.fundSqlProtocol !== undefined || fundSqlGeneration !== undefined) &&
+        (task.fundSqlProtocol !== fundSqlStagesProtocol ||
+          !verifiedFundSqlGeneration(fundSqlGeneration, generated.sql, task.fundPreparation?.basisDigest)))
+      return modelFailure("FUND_SQL_GENERATION_INVALID", "模型未提供与本次需求绑定的分段 SQL，未提交计算。");
     // Revision creation and task linkage share an atomic local transaction.
     const linked = store.deduplicate(`${project}:durable-agent-revision:${task.id}:${attempts.length}`,
       digest(generated.sql), () => {
         const rev = store.create("revision", project, { sql: generated.sql.trim(), contextId: task.contextId,
-          source: task.mode, author: task.submittedBy, ...(task.fundPreparation?{fundPreparation:task.fundPreparation}:{}), ...repairComparisonAttribution(task),...clarificationAttribution(task), hash: createHash("sha256").update(generated.sql.trim()).digest("hex") });
+          source: task.mode, author: task.submittedBy, ...(task.fundPreparation?{fundPreparation:task.fundPreparation}:{}),
+          ...(fundSqlGeneration ? {fundSqlGeneration} : {}), ...repairComparisonAttribution(task),...clarificationAttribution(task), hash: createHash("sha256").update(generated.sql.trim()).digest("hex") });
         if(requirements)store.update('revision',rev.id,project,{requirementBinding:sqlRequirementBinding(bindSqlRequirementRevision(requirements,rev))});
         change(task, { ...completedPatch, stage: "READY_FOR_RUN", sql: rev.sql, revisionId: rev.id,
           ...(requirements?{requirements:bindSqlRequirementRevision(requirements,rev)}:{}),
@@ -372,6 +397,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     if (task.stage === "READY_FOR_RUN") {
       const rev = store.get("revision", task.revisionId, project);
       if (!rev) throw fail(409, "AGENT_REVISION_MISSING", "任务代码版本缺失");
+      if (task.fundPreparation) assertFundRevision(task, rev);
       store.deduplicate(`${project}:durable-agent-run:${task.id}:${task.attempts.length}`,
         digest({ revisionId: rev.id, hash: rev.hash }), () => {
           assertRunBudget();
@@ -403,10 +429,16 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         if (!isDeepStrictEqual(current.fundPreparation,task.fundPreparation) || !isDeepStrictEqual(run.fundPreparation,task.fundPreparation))
           throw fundPreparationChanged();
         assertFundPreparation(current,store,project);
+        assertFundRevision(current,store.get("revision",run.revisionId,project));
+        if (current.fundSqlProtocol && JSON.parse(p.job.body).sql !== current.sql)
+          throw fail(409, "FUND_SQL_GENERATION_CHANGED", "原执行任务的 SQL 与保存版本不一致");
       }
       return runner.submit(p);
     }}:runner;
-    if (task.fundPreparation && !isDeepStrictEqual(run.fundPreparation,task.fundPreparation)) throw fundPreparationChanged();
+    if (task.fundPreparation) {
+      if (!isDeepStrictEqual(run.fundPreparation,task.fundPreparation)) throw fundPreparationChanged();
+      assertFundRevision(task, store.get("revision",run.revisionId,project));
+    }
     try{run = await reconcileDurableDevelopment(run, { runner:guarded, store, project, persist, contextIds:family.contextIds,
       contractId:family.id, agentSubmissionTrigger:trigger });}
     catch(cause){if(!String(cause.code??'').startsWith('CLARIFICATION_'))throw cause;

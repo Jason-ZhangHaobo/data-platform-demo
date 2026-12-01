@@ -1,6 +1,6 @@
 import {distributionMetadataForContext} from './output-contract-metadata.mjs';
 import {fundRequirementScope, fundConstraintLabels} from "./fund-requirement-contract.mjs";
-import { compileFundSqlStages, fundSqlStagesInstructions, fundSqlStagesSchema } from "./fund-sql-stages.mjs";
+import { compileFundSqlStages, fundSqlStagesInstructions, fundSqlStagesProtocol, fundSqlStagesSchema } from "./fund-sql-stages.mjs";
 import { modelFailure } from "./model-diagnostics.mjs";
 import { safeSqlRepairFeedback } from "./sql-repair-feedback.mjs";
 import {safeRepairComparisonSummary} from './sql-repair-comparison.mjs';
@@ -116,7 +116,7 @@ export async function generateAgentIntent(
   return { route, model: settings.model, usage: payload?.usage ?? {}, mode: "LIVE_MODEL" };
 }
 export async function generateSql(
-  { message, context, currentSql, error, repairFeedback, repairComparison, clarification, fundBasisDigest, previousFundStages, outputColumns, signal, remainingBudget },
+  { message, context, currentSql, error, repairFeedback, repairComparison, clarification, fundBasisDigest, fundSqlProtocol, previousFundStages, outputColumns, signal, remainingBudget },
   env = process.env,
   fetchImpl = fetch,
 ) {
@@ -151,8 +151,11 @@ export async function generateSql(
     failureCode = "MODEL_FUND_BASIS_MISMATCH";
     throw new Error("基金需求与已保存口径不一致，模型请求未发送");
   }
-  const stagedFundSql = Boolean(fund && env.V2_LOCAL_FUND_SQL_STAGES === "true" &&
-    env.V2_LOCAL_DEVELOPMENT === "true" && ["127.0.0.1", "[::1]"].includes(base.hostname));
+  if (fundSqlProtocol !== undefined && (!fund || fundSqlProtocol !== fundSqlStagesProtocol))
+    throw new Error("基金阶段 SQL 协议不一致");
+  const stagedFundSql = Boolean(fund && (fundSqlProtocol === fundSqlStagesProtocol ||
+    env.V2_LOCAL_FUND_SQL_STAGES === "true" && env.V2_LOCAL_DEVELOPMENT === "true" &&
+    ["127.0.0.1", "[::1]"].includes(base.hostname)));
   const priorStages = stagedFundSql && previousFundStages ?
     compileFundSqlStages(previousFundStages, requirementBasis.digest) : undefined;
   if (priorStages && priorStages.sql !== currentSql)
