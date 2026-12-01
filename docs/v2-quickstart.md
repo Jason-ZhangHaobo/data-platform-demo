@@ -170,6 +170,8 @@ V2_MODEL_OUTPUT_LIMIT=1900
 
 若要用本机模型验证登记的基金穿透案例，在同一隔离开发进程设置 `V2_LOCAL_FUND_SQL_STAGES=true`。工作台按所选登记交易日创建任务，模型编写三个 SELECT 阶段，平台编译为可编辑的完整 SQL。此配置只在本机开发的 HTTPS 回环模型地址生效。读取验证结果后可准备同版文件和测试演练。[基金阶段验证](acceptance.md#本机基金-agent-的分阶段-sql-与交付)
 
+从空检出运行同一基金案例的开发、文件演练、双批调度及 DAPI／XAPI，可按[真实模型基金复刻步骤](company-replication-playbook.md#从空项目复刻真实模型的基金链路)导出三份验收文件。
+
 这是本机开发与文件演练证据。正式受邀案例的工程师审阅、发布、监控和 DAPI／XAPI 消费按原编号继续验收。[完整目标清单](goal-acceptance-audit.md)
 
 ## 4. 复跑检查

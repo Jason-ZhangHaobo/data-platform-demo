@@ -27,6 +27,30 @@
 
 迁入成熟平台时，数据开发负责人对接已有连接器、计算与调度 API，给出与本案例任务、版本、包和批次一一对应的标识。审批负责人把文件审阅和发布同意分别绑定到确切版本，服务负责人把调用记录绑定到接口版本与批次。产品经理保留同一套独立金额和范围断言，用业务方实际操作的耗时、返工及人工接管记录评估试点。
 
+## 从空项目复刻真实模型的基金链路
+
+使用全新检出目录、独立虚构项目、Spark 3.5.9 和本机模型。保存检出提交号，按[本机安装步骤](v2-quickstart.md#1-启动)安装依赖和构建。模型服务按[本机模型设置](v2-quickstart.md#使用本机模型验证-sql-开发)配置，端点使用 HTTPS 回环地址。项目在命令退出时关闭。
+
+以权限为 `0600` 的独立 JSON 文件配置 `baseUrl`、`model`、`apiKey`。其中 `baseUrl` 使用该回环模型的 `/v1` 基础地址。填写本机服务的专用令牌，将文件放在检出目录外。另准备模型证书和一个尚不存在的结果目录。以下命令中的三个路径需要替换。
+
+```sh
+NODE_EXTRA_CA_CERTS=/path/to/loopback-ca.pem \
+SHUDUO_TEST_FUND_MODEL_CONFIG=/path/to/local-model.json \
+SHUDUO_TEST_FUND_OUTPUT_DIR=/path/to/new-fund-evidence \
+node --test --test-name-pattern='invited fund consumption serves both original batches' \
+  test/v2/public-development-journey.test.mjs
+```
+
+在 Linux 上同时设置 Java 17 的 `JAVA_HOME`。可以用 `V2_PYTHON` 指定已装好锁定依赖的 Python。结果目录只接受新路径。命令完成后，先确认 `acceptance.json` 已生成，再读验收结果。
+
+| 文件 | 研发或 Codex 核对 | 产品经理核对 |
+| --- | --- | --- |
+| `acceptance.json` | 原任务、版本、开发和演练批次、同一发布摘要、两个签名调度结果及重启读回 | 真模型生成后由真实 Spark 完成开发、文件演练和两个发布批次 |
+| `delivery-package.json` | 八个文件和不可变包摘要。使用现有交付包 CLI 的 `unpack` 核对原摘要 | 同版 SQL、独立断言、调度和部署清单 |
+| `fund-exposures.json` | 每批独立的接口版本、调用编号、分页结果和撤销状态 | 每批 DAPI 返回七条敞口，XAPI 按两个组合返回金额与占比。对照同一业务日和未穿透类别 |
+
+测试项目使用合成审阅与本机签名定时事件，Worker 实际执行 Spark，外部调用通过回环 HTTP。正式站还需由责任人审阅确切包，并用正式环境的调度、监控和授权消费证据完成验收。
+
 ## 一、先明确复刻的对象
 
 值得复刻的不是“做一个聊天框”，而是以下闭环：
