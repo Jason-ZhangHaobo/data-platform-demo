@@ -205,6 +205,23 @@ test("exact rehearsal uses one OSS PUT and can read a signed result after expiry
   assert.ok(requests.slice(1).every(request=>request.url.endsWith(prepared.resultKey)));
 });
 
+test("submission confirmation reads only the exact prepared object and preserves an absent or conflicting outcome", async () => {
+  let stored;
+  const reads=[];
+  const client=new RemoteSparkQueueClient(config,{
+    read:async key=>{reads.push(key);return stored;},
+    create:async()=>assert.fail("original submission confirmation cannot write queue objects"),
+  },{now:()=>1789900000000});
+  const prepared=client.prepare(input,"11111111-1111-4111-8111-111111111111");
+  assert.equal(await client.confirmPreparedSubmission(prepared),false);
+  stored=prepared.serialized;
+  assert.equal(await client.confirmPreparedSubmission(prepared),true);
+  stored=prepared.serialized+"\n";
+  await assert.rejects(client.confirmPreparedSubmission(prepared),{code:"SPARK_QUEUE_OBJECT_CONFLICT"});
+  await assert.rejects(client.confirmPreparedSubmission({...prepared,jobKey:prepared.resultKey}),{code:"SPARK_QUEUE_JOB_INVALID"});
+  assert.deepEqual(reads,[prepared.jobKey,prepared.jobKey,prepared.jobKey]);
+});
+
 test("OSS must reject overwriting the claim before allowing execution", async () => {
   const time=1789900000100, queued=createQueuedSparkJob(input,config,{now:time});
   for (const enforceCreateOnly of [true,false]) {

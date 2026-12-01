@@ -245,6 +245,15 @@ export class RemoteSparkQueueClient {
     return this.transport.create(queued.jobKey, queued.serialized, options);
   }
 
+  async confirmPreparedSubmission(queued) {
+    this.validatePrepared(queued, true);
+    const original = await this.transport.read(queued.jobKey);
+    if (original === undefined) return false;
+    if (original !== queued.serialized)
+      throw fail(409, "原 Spark 队列对象与已保留任务不一致", "SPARK_QUEUE_OBJECT_CONFLICT");
+    return true;
+  }
+
   async readPreparedResult(queued, {cancelOnTimeout=true} = {}) {
     this.validatePrepared(queued, true);
     const raw = await this.transport.read(queued.resultKey);

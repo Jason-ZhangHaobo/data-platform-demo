@@ -271,6 +271,7 @@ export function createRemoteSparkRunner(env = process.env, fetchImpl = fetch) {
         assertWriteReady();
         return client.submitPrepared(queued, options);
       },
+      confirmSubmission: queued => client.confirmPreparedSubmission(queued),
       read: (queued, options) => client.readPreparedResult(queued, writeReady() ? options : { cancelOnTimeout: false }),
       cancel: queued => client.cancelPrepared(queued),
     };
