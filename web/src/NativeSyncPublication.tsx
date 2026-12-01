@@ -28,9 +28,11 @@ export function NativeSyncPublication({api,binding,review,current,enabled,mysqlH
   {(!request||record?.phase==='NOT_FOUND')&&enabled&&current&&<fieldset disabled={!mayWrite||unknown}><legend>明确批准此版本</legend>{Object.entries(labels).map(([id,label])=><label key={id}><input type="checkbox" checked={Boolean(checked[id])} onChange={e=>setChecked(v=>({...v,[id]:e.target.checked}))}/>{label}</label>)}<button className="button primary" disabled={!mayWrite||!all||unknown} onClick={()=>void publish()}>批准并启动此版本两批本机测试</button></fieldset>}
   {record?.monitor&&<div className="native-sync-monitor" role="status"><strong>{record.monitor.completed?'两批结果及监控证据已核对':record.monitor.health==='RESULT_UNKNOWN'?'已有执行结果未知，不能当作成功':record.monitor.status==='CANCELLED'?'此发布已停止，历史批次保留':'两批测试尚未全部核验通过'}</strong><p>冻结业务日 {record.monitor.businessDate} · 监控事件 {record.monitor.monitorEventCount} · 未关闭告警 {record.monitor.openAlertCount}</p><ol>{record.monitor.runs.map(run=>{
     const serviceHref=!busy&&!error&&!unknown ? nativeBatchServiceHref(location.href,binding,review,record,run.id) : undefined;
+    const agentServiceHref=serviceHref ? nativeBatchServiceHref(location.href,binding,review,record,run.id,true) : undefined;
     return <li key={run.id}>
       <strong>第{run.sequence}批：{states[run.status]}</strong><small>{run.id}</small>
       <p>{run.schedulerTriggered?'已由本机计时器触发':'尚未证明触发'}{run.resultUnknown?' · 原执行结果仍未知':''}{run.status==='SUCCEEDED'?` · ${run.rowCount}行结果 · ${run.regressionCount}场景通过`:''}</p>
+      {agentServiceHref&&<a className="button" href={agentServiceHref}>在 Agent 内规划第 {run.sequence} 批接口</a>}
       {serviceHref&&<a className="button" href={serviceHref} target="_blank" rel="noopener" aria-label={`用第 ${run.sequence} 批开发接口（新标签页）`}>用第 {run.sequence} 批开发接口</a>}
       {serviceHref&&mysqlHoldings&&<a className="button" href={chatBatchFromServiceHref(serviceHref)} target="_blank" rel="noopener">在 Agent 对话中使用第 {run.sequence} 批</a>}
       {serviceHref&&mysqlHoldings&&<a className="button" href={wealthReportLocation(serviceHref)} target="_blank" rel="noopener" aria-label={`查看第 ${run.sequence} 批资产分析报表（新标签页）`}>查看第 {run.sequence} 批资产分析报表</a>}

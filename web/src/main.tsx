@@ -469,12 +469,13 @@ function App() {
     if(typeof window==='undefined')return 'development';
     const query=new URL(window.location.href).searchParams;
     if(!privatePreview && location.hash==='#agent-chat')return 'platform';
-    return ['service_plan_request','service_plan','service_plan_batch'].some(key=>query.has(key))&&serviceSourceFromLocation(location.href).status!=='ABSENT'?'services':'development';
+    return ['release_batch','service_plan_request','service_plan','service_plan_batch'].some(key=>query.has(key))&&serviceSourceFromLocation(location.href).status!=='ABSENT'?'services':'development';
   });
   const invitedChatLink=useRef<string|undefined>(undefined);
   function changeAgentTab(next:'development'|'platform'){
     if(agentDraftDirty)return;
     const url=new URL(location.href);
+    if(url.hash==='#agent-services'){location.assign('?module=agent-center'+(next==='platform'?'#agent-chat':''));return;}
     if(!privatePreview&&status?.mode==='PUBLIC_INVITATION'&&url.searchParams.has('task')){
       url.hash=next==='platform'?'agent-chat':'agent-code';
       const comparison=next==='platform'&&invitedChatLink.current?new URL(invitedChatLink.current):undefined;
@@ -506,7 +507,7 @@ function App() {
     // owner. Do not discard the only reference to an unconfirmed submission.
   };
   const setNav = (next: string) => {
-    if (next !== nav && agentDraftDirty && !confirm("Agent 工作台有未保存的输入或代码，是否放弃并切换模块？")) return;
+    if (next !== nav && agentDraftDirty && !confirm("放弃未保存的 Agent 草稿并切换模块？")) return;
     if(next==="services")setServiceLocation(serviceSourceFromLocation(window.location.href,true));
     setNavState(next);
   };
@@ -855,9 +856,9 @@ function App() {
   const serviceWorkspaceKey=`${session.user?.id??"anonymous"}:${serviceSourceKey(sourceBinding)||sourceBindingError||"legacy"}`;
   const serviceTaskId=session.consumptionOnly?session.consumptionTaskId:sourceBinding?.taskId??new URLSearchParams(window.location.search).get("task")??undefined;
   const openServiceHandoff=(binding:ServiceSourceBinding)=>{
-    if(agentDraftDirty||!validServiceSourceBinding(binding)||!sourceBindingEnvironmentMatches(binding,workbench.cloudServices,workbench.runtimeMode)){setNotice("请核对版本、环境和草稿后重试。");return;}
+    if(agentDraftDirty||!validServiceSourceBinding(binding)||!sourceBindingEnvironmentMatches(binding,workbench.cloudServices,workbench.runtimeMode)){setNotice("请核对来源和草稿。");return;}
     const url=serviceHandoffLocation(window.location.href,binding);history.replaceState(null,"",url);setServiceLocation({status:"VALID",binding});
-    setAgentWorkspaceMode("services");setNavState("services");setNotice("已打开同源接口目录，请选择成功批次。");
+    setAgentWorkspaceMode("services");setNavState("services");
   };
   const runRevision = revisions.find(
     (revision) => revision.id === run?.revisionId,
@@ -1030,7 +1031,7 @@ function App() {
         {!previewModuleAllowed(nav) ? <div className="workbench-loading">此模块尚未接入私有预览。<button onClick={() => setNav("development")}>返回数据开发</button></div> : nav === "agent-center" ? new URLSearchParams(location.search).has("report_request") ?
           <AgentReportHistory api={api} local={localWorkbench} canWrite={canWrite} /> : (
           <>
-          {(!privatePreview || privateServicesPreview) && <div className="development-language-v2" role="tablist" aria-label="Agent 工作台范围"><button role="tab" aria-selected={agentWorkspaceMode === "development"} disabled={agentDraftDirty} onClick={() => changeAgentTab("development")}>Agent 数据开发</button>{workbench.agentServiceHandoffAvailable && <button role="tab" aria-selected={agentWorkspaceMode === "services"} disabled={agentDraftDirty} onClick={()=>{setServiceLocation(serviceSourceFromLocation(window.location.href,true));setAgentWorkspaceMode("services");}}>发布结果 → 接口交付</button>}{!privatePreview && <button role="tab" aria-selected={agentWorkspaceMode === "platform"} disabled={agentDraftDirty} onClick={() => changeAgentTab("platform")}>{workbench.runtimeMode === "PUBLIC_INVITATION" ? "Agent 对话" : "全平台任务规划"}</button>}{workbench.runtimeMode === "LOCAL_DEVELOPMENT" && !agentDraftDirty &&
+          {(!privatePreview || privateServicesPreview) && <div className="development-language-v2" role="tablist" aria-label="Agent 工作台范围"><button role="tab" aria-selected={agentWorkspaceMode === "development"} disabled={agentDraftDirty} onClick={() => changeAgentTab("development")}>Agent 数据开发</button>{workbench.agentServiceHandoffAvailable && <button role="tab" aria-selected={agentWorkspaceMode === "services"} disabled={agentDraftDirty} onClick={()=>{setServiceLocation(serviceSourceFromLocation(window.location.href,true));setAgentWorkspaceMode("services");}}>接口交付</button>}{!privatePreview && <button role="tab" aria-selected={agentWorkspaceMode === "platform"} disabled={agentDraftDirty} onClick={() => changeAgentTab("platform")}>{workbench.runtimeMode === "PUBLIC_INVITATION" ? "Agent 对话" : "全平台任务规划"}</button>}{workbench.runtimeMode === "LOCAL_DEVELOPMENT" && !agentDraftDirty &&
           <a className="button" href="?module=agent-center&report_request=">历史报表</a>}</div>}
           {agentWorkspaceMode === "services" ? workbench.agentServiceHandoffAvailable ? <DataServicesWorkbench key={serviceWorkspaceKey} grantRecoveryScope={serviceWorkspaceKey} api={api} canWrite={servicesCanWrite} privateCloud={workbench.cloudServices} runtimeMode={workbench.runtimeMode} cloudAccess={workbench.cloudAccess} consumptionScope={consumptionScope} sourceAgentTaskId={serviceTaskId} sourceBinding={sourceBinding} sourceBindingError={sourceBindingError} sourceBoundAgentPlansEnabled={status?.dataServices?.sourceBoundAgentPlansEnabled===true} sourceBoundAgentContextEnabled={status?.dataServices?.sourceBoundAgentContextEnabled===true} modelConfigured={status?.model?.configured===true} durableServiceAgentEnabled={status?.dataServices?.durableServiceAgentEnabled===true} durableServiceAgentReadEnabled={status?.dataServices?.durableServiceAgentReadEnabled===true} servicePlanningTransport={privateServiceAgentPreview} servicePlanningOnly={session.servicePlanningOnly===true} servicePlanning={session.servicePlanning} /> : <div className="workbench-loading" role="status">{workbench.unavailableReason}<button className="button" onClick={()=>setAgentWorkspaceMode("development")}>返回原任务</button></div> : agentWorkspaceMode === "development" ? <AgentDevelopmentWorkbench key={session.user?.id ?? "anonymous"} api={api} initialContextId={openingContextId} contexts={contexts.concat(status?.agentDevelopment?.fundContexts??[])} canWrite={canWrite} canPublish={canPublish} publicationTarget={publicationTarget} ready={coreReady && contextsReady && agentDevelopmentReadiness(status).ready} readinessReason={contextReadinessReason ?? agentDevelopmentReadiness(status).reason} backgroundAvailable={Boolean(status?.agentDevelopment?.eventBackgroundAvailable)} readOnly={session.readOnly || session.publicationOnly || session.consumptionOnly} fundPilotAvailable={status?.agentDevelopment?.fundPilotAvailable} taskOnly={session.developmentTaskOnly} targetTaskId={session.developmentTaskId} expectedSourceBinding={sourceBinding?.sourceKind==="AGENT"?sourceBinding:undefined} expectedManualSource={sourceBinding?.manualDeliveryTaskId?sourceBinding:undefined} expectedSourceError={sourceBindingError||(sourceBinding?.sourceKind==="MANUAL"&&!sourceBinding.manualDeliveryTaskId?"人工服务来源须从返回原人工版本入口查看，不回退到 Agent 当前版本。":undefined)} loading={coreReadState === "LOADING" || coreReady && !moduleInputsReady && !moduleInputError} privatePreview={privatePreview} runtimeMode={workbench.runtimeMode} onLogin={() => setAuthOpen(true)} onDirtyChange={setAgentDraftDirty} invitedChatLink={invitedChatLink} onReturnToInvitedChat={()=>changeAgentTab("platform")} onOpenServices={workbench.agentServiceHandoffAvailable ? openServiceHandoff : undefined} /> :
           <AgentCenter

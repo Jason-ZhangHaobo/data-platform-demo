@@ -5,7 +5,7 @@ import {setup}from'./fixtures/native-sync-agent.mjs';import{PROJECT}from'../../s
 import {prepared}from'./fixtures/native-sync-release.mjs';
 import {nativeBatchServiceHref} from '../../web/src/native-sync-service-handoff.ts';
 import {serviceSourceFromLocation,serviceSourcesPath,sourceBoundServices,defaultBoundSourceRun} from '../../web/src/service-source-binding.ts';
-import {serviceBatchFromLocation} from '../../web/src/service-batch-scope.ts';
+import {nativeMonitorReturnHref,serviceBatchFromLocation,verifyNativeServiceMonitor} from '../../web/src/service-batch-scope.ts';
 import {setTimeout as pause} from 'node:timers/promises';
 
 test('source-bound DAPI and XAPI planning reuse one verified frozen batch and its own versions', async t=>{
@@ -125,6 +125,29 @@ test('a completed native monitor opens services on the chosen original batch', a
     assert.equal(defaultBoundSourceRun(location.binding,selected,[]),batch.id);
     assert.equal(defaultBoundSourceRun(location.binding,[],[]),undefined);
     assert.deepEqual(sourceBoundServices([],location.binding,selected),[]);
+
+    const embedded=new URL(nativeBatchServiceHref(origin,f.binding,review,done,batch.id,true),origin);
+    assert.equal(embedded.searchParams.get('module'),'agent-center');
+    assert.equal(embedded.hash,'#agent-services');
+    assert.deepEqual(serviceSourceFromLocation(embedded.href),location);
+    assert.equal(serviceBatchFromLocation(embedded.href,location.binding),batch.id);
+    await verifyNativeServiceMonitor(embedded.href,location.binding,batch.id,path=>f.client.request(path));
+    const forged=new URL(embedded);
+    forged.searchParams.set('sync_release',JSON.stringify({...f.request,requestId:randomUUID()}));
+    await assert.rejects(verifyNativeServiceMonitor(forged.href,location.binding,batch.id,path=>f.client.request(path)),/原发布监控不一致/);
+    const returned=new URL(nativeMonitorReturnHref(embedded.href,location.binding),origin);
+    assert.equal(returned.searchParams.get('task'),f.agent.id);
+    assert.equal(returned.searchParams.has('release_batch'),false);
+    assert.equal(returned.searchParams.has('service_plan_batch'),false);
+    assert.equal(returned.hash,'#agent-delivery');
+    assert.deepEqual(pendingNativePublication(returned.href,f.binding),f.request);
+    const wrong=new URL(embedded);
+    wrong.searchParams.set('release_batch',randomUUID());
+    assert.equal(serviceBatchFromLocation(wrong.href,location.binding),null);
+    assert.equal(nativeMonitorReturnHref(wrong.href,location.binding),returned.pathname+returned.search+returned.hash);
+    wrong.searchParams.append('sync_release',embedded.searchParams.get('sync_release'));
+    assert.equal(nativeMonitorReturnHref(wrong.href,location.binding),undefined);
+    assert.equal(serviceBatchFromLocation(wrong.href,location.binding),null);
   }
   assert.equal(nativeBatchServiceHref(origin,f.binding,review,done,randomUUID()),undefined);
   assert.equal(nativeBatchServiceHref(origin,{...f.binding,deliveryId:randomUUID()},review,done,second.id),undefined);

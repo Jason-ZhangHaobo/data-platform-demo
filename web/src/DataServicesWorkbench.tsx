@@ -15,7 +15,7 @@ import { applicationLifetimeOptions, applicationStatusText, confirmedApplication
 import type { ConsumptionScope } from "./service-consumption-scope";
 import {validServiceSourceBinding,serviceSourceKey,sourceBindingEnvironmentMatches,serviceSourcesPath,serviceReturnLocation,serviceReadCurrent,sourceRunMatches,sourceRunEligible,sourceBoundServices,sourceBoundCalls,sourceBoundSwitches,sourceBindingScopeCompatible,defaultBoundSourceRun} from "./service-source-binding";
 import type {ServiceSourceBinding} from "./service-source-binding";
-import {serviceBatchFromLocation} from "./service-batch-scope";
+import {nativeMonitorReturnHref,serviceBatchFromLocation,verifyNativeServiceMonitor} from "./service-batch-scope";
 import {validServicePlanSource,sourcePlanReceiptValid,boundServicePlansPath,servicePlanMarker,servicePlanLocation,createServicePlanSubmission,servicePlanRecoverySource,readPrivateServiceAgentContext} from "./service-plan-source";
 import type {ServicePlanSource,SourcePlan,ServiceAgentContext} from './service-plan-source';
 import {PrivateServiceAgentStudio} from './PrivateServiceAgentStudio';
@@ -250,6 +250,7 @@ export function DataServicesWorkbench({
   const scopePlan=consumptionPlanAvailable(consumptionScope)?consumptionScope.plan:undefined;
   const binding=validServiceSourceBinding(sourceBinding)?sourceBinding:undefined;
   const pinnedBatch=typeof window==="undefined"?undefined:serviceBatchFromLocation(window.location.href,binding);
+  const monitorHref=binding&&typeof window!=="undefined"?nativeMonitorReturnHref(window.location.href,binding):undefined;
   const bindingDeclared=sourceBinding!==undefined||Boolean(sourceBindingError)||pinnedBatch!==undefined;
   const scopeMismatch=(binding&&!sourceBindingScopeCompatible(binding,consumptionScope))||
     (pinnedBatch&&scopePlan&&pinnedBatch!==scopePlan.sourceReleaseRunId);
@@ -266,6 +267,7 @@ export function DataServicesWorkbench({
   const sourceRequest=useRef(0),alive=useRef(true);
   const [sourceRead,setSourceRead]=useState<{key:string;state:"LOADING"|"READY"|"ERROR";message?:string;loginRequired?:boolean}>({key:"",state:"LOADING"});
   const dataReady=sourceRead.key===scopeKey&&sourceRead.state==="READY";
+  const monitorVerified=!monitorHref||dataReady;
   const readFailed=sourceRead.key===scopeKey&&sourceRead.state==="ERROR";
   async function api<T>(path:string,body?:unknown,options?:{idempotencyKey?:string}):Promise<T>{const key=scopeKey;const result=await rawApi<T>(path,body,options);if(!alive.current||sourceContext.current!==key)throw Error("来源已切换，旧响应未用于当前工作区。");return result;}
   const [scopeClock,setScopeClock]=useState(Date.now);
@@ -420,7 +422,7 @@ export function DataServicesWorkbench({
   const versionContext=`${scopeKey}:${selectedId}:${selected?.currentVersion?.id??""}`;
   const activeVersionRef=useRef(versionContext);activeVersionRef.current=versionContext;
   const planSourceCandidate=binding?{...(binding.manualDeliveryTaskId?{manualDeliveryTaskId:binding.manualDeliveryTaskId}:{taskId:binding.taskId}),packageDigest:binding.packageDigest,releaseId:binding.releaseId,sourceReleaseRunId:sourceRunId}:undefined;
-  const boundPlanSource=!sourceContract&&!isFundSource&&boundPlannerAllowed&&validServicePlanSource(planSourceCandidate)&&eligibleRuns.some(run=>run.id===sourceRunId)?planSourceCandidate:undefined;
+  const boundPlanSource=monitorVerified&&!sourceContract&&!isFundSource&&boundPlannerAllowed&&validServicePlanSource(planSourceCandidate)&&eligibleRuns.some(run=>run.id===sourceRunId)?planSourceCandidate:undefined;
   const privateContextSource=privateContextAllowed&&validServicePlanSource(planSourceCandidate)&&sourceRead.key===scopeKey&&sourceRead.state==='READY'&&eligibleRuns.some(run=>run.id===sourceRunId)?planSourceCandidate:undefined;
   const privateContextKey=JSON.stringify([scopeKey,privateContextSource??null]),privateContextRef=useRef(privateContextKey);privateContextRef.current=privateContextKey;
   const privateContextState=privateContextRead?.key===privateContextKey?privateContextRead:undefined;
@@ -434,7 +436,7 @@ export function DataServicesWorkbench({
       setPrivateContextRead({key,state:'READY',value});}}
     catch(cause){if(alive.current&&privateContextRef.current===key)setPrivateContextRead({key,state:'ERROR',error:(cause as Error).message});}
   }
-  const recoveryPlanSource=boundPlannerAllowed?servicePlanRecoverySource(binding,typeof window==='undefined'?undefined:window.location.href):undefined,readablePlanSource=boundPlanSource??recoveryPlanSource;
+  const recoveryPlanSource=monitorVerified&&boundPlannerAllowed?servicePlanRecoverySource(binding,typeof window==='undefined'?undefined:window.location.href):undefined,readablePlanSource=boundPlanSource??recoveryPlanSource;
   const plannerKey=JSON.stringify([scopeKey,readablePlanSource??null]),activePlanner=useRef(plannerKey);activePlanner.current=plannerKey;
   const plannerCurrent=(key:string)=>alive.current&&activePlanner.current===key;
   function serviceSubmission(){
@@ -487,6 +489,7 @@ export function DataServicesWorkbench({
         privateCloud || consumptionScope || bindingDeclared ? Promise.resolve([] as ServiceAgentPlan[]) : api<ServiceAgentPlan[]>("/data-services/agent/plans"),
         runtimeMode === "LOCAL_DEVELOPMENT" && !privateCloud && !bindingDeclared ? api<ReleaseRun[]>("/data-services/fund-sources") : Promise.resolve([] as ReleaseRun[]),
         runtimeMode === "LOCAL_DEVELOPMENT" && !privateCloud && !bindingDeclared ? api<ReleaseRun[]>("/data-services/sources") : Promise.resolve([] as ReleaseRun[]),
+        verifyNativeServiceMonitor(location.href,binding,pinnedBatch,path=>api(path)),
       ]);
     if(!current())return;
     if(![releaseResults,nextDapis,nextXapis,nextApps,nextCalls,nextPlans,fundRuns,syncRuns].every(Array.isArray))throw Error("服务目录响应不完整；未确认服务、批次、应用或调用数量，请重新读取。");
@@ -1043,7 +1046,7 @@ export function DataServicesWorkbench({
                 <div><dt>发布版本</dt><dd><code>{binding.releaseId}</code></dd></div>
                 {pinnedBatch&&<div><dt>源发布批次</dt><dd><code>{pinnedBatch}</code></dd></div>}
               </dl>
-              {dataReady?<a className="button" href={serviceReturnLocation(typeof location==="undefined"?"http://localhost/v2/":location.href,binding).href}>返回原{binding.sourceKind==="MANUAL"?"人工版本":"Agent任务"}</a>:<small>返回原版本的链接将在同源核对后开放。</small>}
+              {monitorHref?<a className="button" href={monitorHref}>返回原两批监控</a>:dataReady?<a className="button" href={serviceReturnLocation(typeof location==="undefined"?"http://localhost/v2/":location.href,binding).href}>返回原{binding.sourceKind==="MANUAL"?"人工版本":"Agent任务"}</a>:<small>返回原版本的链接将在同源核对后开放。</small>}
             </>}
             <p>{bindingError||(!dataReady?readFailed?"来源尚未确认，请重新读取指定发布。":"正在核对确切发布来源；写入暂不开放。":"已核对可消费的批次。可用操作取决于当前账号和消费计划。")}</p>
             <button className="button" disabled={!!busy||Boolean(bindingError)} onClick={()=>void reload().catch(()=>{})}>重新读取指定来源</button>
@@ -1092,7 +1095,7 @@ export function DataServicesWorkbench({
           <details><summary>查看来源标识</summary><p>发布 {privateContextState.value.sourceBinding.releaseId} · 批次 {privateContextState.value.sourceBinding.sourceReleaseRunId}</p></details></>}
         <p className="service-context-boundary" role="status">云端自动规划尚未开放。核对上下文不会调用模型、创建方案或发布接口。</p>
       </section>}
-      {!sourceContract&&!isFundSource&&(!privateCloud && !consumptionScope && !bindingDeclared || boundPlannerAllowed) && <section className="service-agent-studio">
+      {monitorVerified&&!sourceContract&&!isFundSource&&(!privateCloud && !consumptionScope && !bindingDeclared || boundPlannerAllowed) && <section className="service-agent-studio">
         <header>
           <div className="service-agent-icon">
             <Bot size={20} />
