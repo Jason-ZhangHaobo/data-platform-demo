@@ -144,6 +144,7 @@ import {
   unpackDeliveryPackage,
 } from "./delivery.mjs";
 import { assertSyncSqlRehearsal, boundSyncSqlFileColumns, checkedSyncSqlFileRehearsal, syncSqlRehearsalSchemaDetails, verifyDeliveryDirectory } from "./delivery-runner.mjs";
+import { finishLocalAgentRehearsal, interruptedLocalAgentRehearsal, recoverLocalAgentRehearsal } from "./local-agent-rehearsal.mjs";
 import {
   createPythonDeliveryPackage,
   unpackPythonDeliveryPackage,
@@ -1009,8 +1010,12 @@ export function createV2Server(options = {}) {
     // The verification record is created before the worker is called.
     !store.list("delivery_verification", PROJECT).some(item =>
       item.agentDeliveryTaskId === task.id || item.packageId === bundle.id);
-  if (fundRehearsalRecovery)
-    for (const item of store.list("agent_delivery_task", PROJECT)) fundRehearsalRecovery.recover(item);
+  const localRehearsalRecovery = localClassicSpark && !options.ingress;
+  if (fundRehearsalRecovery || localRehearsalRecovery)
+    for (const item of store.list("agent_delivery_task", PROJECT)) {
+      fundRehearsalRecovery?.recover(item);
+      if (localRehearsalRecovery) recoverLocalAgentRehearsal({ store, project: PROJECT, task: item, assertSource: assertRequirementSource });
+    }
   const createAgentBundle = ({ agent, run, revision, calendarSelection }) => {
     const evidence = isFundContext(agent.contextId) ? fundSignedReceipts?.read(run.id) : undefined;
     const bundle = createDeliveryPackage({ agent, run, revision, ...syncDeliveryInputs(run, revision), ...(calendarSelection?{calendarSelection}:{}),
@@ -6914,7 +6919,10 @@ export function createV2Server(options = {}) {
           ...(rehearsalWake && (delivery?delivery.sourcePinned===true && !delivery.verificationId && delivery.stage==='PACKAGE_READY':Boolean(preparationSource)) &&
             (!invitedDelivery || canPrepareInvited && preparationSource) && !publicReadOnly && developmentSessionFor(scopeActor())?.readOnly===false ? {backgroundRehearsalAvailable:true}:{}),
           package: bundle ? { id: bundle.id, digest: bundle.digest, manifest: bundle.manifest, files: bundle.files } : undefined,
-          verification: verification ? { id: verification.id, status: verification.status, engine: verification.engine, engineVersion: verification.engineVersion, mainSqlExecuted: verification.mainSqlExecuted, durationMs: verification.durationMs, finishedAt: verification.finishedAt,
+          verification: verification ? { id: verification.id,
+            status: localRehearsalRecovery && verification.status === "SUCCEEDED" && interruptedLocalAgentRehearsal(delivery)
+              ? "INTERRUPTED" : verification.status,
+            engine: verification.engine, engineVersion: verification.engineVersion, mainSqlExecuted: verification.mainSqlExecuted, durationMs: verification.durationMs, finishedAt: verification.finishedAt,
             ...(invitedDelivery?invitedRehearsalChecks(verification,agent.contextId):{error:verification.error,testSqlValidation:verification.testSqlValidation,validation:validationWithoutRawComparisons(verification.validation)}),
             ...(workerResult?{workerResult}:{}), ...(settlementEvidence?{settlementEvidence}:{}),
             ...(fundReview ? {fundReview} : {}) } : undefined,
@@ -7279,7 +7287,9 @@ export function createV2Server(options = {}) {
           item.signedPackageDigest === signedPackageDigest &&
           JSON.stringify(item.calendarSelection)===JSON.stringify(calendarSelection)&&
           JSON.stringify(item.sourceRequirementBinding) === JSON.stringify(requirement) &&
-          (fund || ["QUEUED", "RUNNING", "SUCCEEDED"].includes(item.status)));
+          (fund || ["QUEUED", "RUNNING", "SUCCEEDED"].includes(item.status) ||
+            localRehearsalRecovery && isLoopbackRequest(req) && interruptedLocalAgentRehearsal(item) &&
+            !["FAILED", "CANCELLED", "VALIDATION_FAILED"].includes(store.get("delivery_verification", item.verificationId, PROJECT)?.status)));
         let preparedBundle;
         if (existing?.packageId) {
           const existingBundle = get("delivery_package", existing.packageId);
@@ -7465,6 +7475,10 @@ export function createV2Server(options = {}) {
                 assertRequirementSource(packageItem);
                 receipt = checkedSyncSqlFileRehearsal(plan, packageItem, receipt, scheduledFor);
                 actual = receipt.status === "SUCCEEDED";
+              }
+              if (actual && localRehearsalRecovery) {
+                finishLocalAgentRehearsal({ store, project: PROJECT, task: get("agent_delivery_task", task.id), verification, receipt });
+                return;
               }
               store.update("delivery_verification", verification.id, PROJECT, {
                 ...receipt,
