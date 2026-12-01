@@ -1,7 +1,7 @@
 import {agentConsumptionPath,agentConsumptionReceiptPath} from '../../src/v2/agent-consumption-request.mjs';
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 import {checkedAgentConsumptionReceipt} from './agent-consumption-view.ts';
-import {invitedConsumptionRequestId,issueInvitedApplication,readInvitedServiceCatalog,type Api,type Scope,type Source} from './invited-batch-services.ts';
+import {invitedConsumptionRequestId,issueInvitedApplication,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Scope,type Source} from './invited-batch-services.ts';
 import type {TaskConsumption} from './agent-journey';
 
 export function invitedPaginationStatus(proof:TaskConsumption){
@@ -97,11 +97,7 @@ export async function runInvitedConsumptionPages(api:Api,scope:Scope,source:Sour
       }
     }
   }finally{
-    // This request may have been revoked in another tab. Verify the same
-    // grant before cleanup and never issue another application after a loss.
-    assertOpen();
-    const revoked=await api<{id:string;status:string}>('/data-services/applications/'+applicationId+'/revoke',{});
-    if(revoked.id!==applicationId||revoked.status!=='REVOKED')throw Error('原应用的撤销回执待核对。');
+    await revokeInvitedApplication(api,applicationId,assertOpen);
   }
   const denied=await request('DAPI',1);
   if(denied.status!==401||!/^application\/json\b/i.test(denied.headers.get('content-type')??''))throw Error('应用已撤销，旧凭证的拒绝应答待核对。');

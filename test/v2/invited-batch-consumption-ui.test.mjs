@@ -45,7 +45,7 @@ test('the selected batch and original request survive an editor round trip witho
   }
 });
 
-function fixture(t,total=2){
+function fixture(t,total=2,{revokeFault}={}){
   const now=Date.now(),source={taskId:uuid(),packageDigest:'b'.repeat(64),releaseId:uuid(),runId:uuid(),revisionId:uuid(),
     scope:'PRIVATE_CLOUD_TEST',sourceKind:'AGENT'},batchId=uuid(),limits={timeoutMs:2000,rateLimitPerMinute:6},
     dapis=['holdings','cash'].map((slug,index)=>({slug,name:'测试 '+slug,fields:['client_id',index?'total_assets':'holding_market_value'],...limits})),
@@ -66,11 +66,14 @@ function fixture(t,total=2){
   for(const type of ['DAPI','XAPI'])rows[type]=Array.from({length:total},(_,i)=>({...rows[type][i%2],client_id:i<2?'AB'[i]:'CLIENT-'+i}));
   const app={id:uuid(),scope:source.scope,pilotId:scope.pilotId,pilotStartsAt:Date.parse(scope.startsAt),name:scope.plan.applicationName,
     expiresAt:scope.expiresAt,status:'ACTIVE',serviceIds:[all[0].id,all[2].id]};
-  let issued=false,requestId,posts=0,badRows=false,checks=0;
+  let issued=false,requestId,posts=0,badRows=false,checks=0,revokeAttempts=0,revocationReads=0;
   const api=async(path,body,options)=>{
     if(body===undefined){
       if(path.startsWith('/data-services/sources?'))return [run];
-      if(path.endsWith('applications'))return issued?[app]:[];
+      if(path.endsWith('applications')){
+        if(revokeAttempts)revocationReads++;
+        return issued?[app]:[];
+      }
       if(path.endsWith('dapis'))return all.slice(0,2);
       if(path.endsWith('xapis'))return all.slice(2);
     }else{
@@ -85,7 +88,13 @@ function fixture(t,total=2){
           calls:await Promise.all([all[0],all[2]].map(async s=>({type:s.serviceType,versionId:s.publishedVersion.id,serviceId:s.id,rowCount:total,
             rowsDigest:await reportEvidenceDigest(rows[s.serviceType]),callIdDigest:await reportEvidenceDigest(s.id),paginationDigest:'d'.repeat(64)})))};
       }
-      if(path==='/data-services/applications/'+app.id+'/revoke'){app.status='REVOKED';return app;}
+      if(path==='/data-services/applications/'+app.id+'/revoke'){
+        revokeAttempts++;
+        if(revokeFault==='BEFORE')throw new TypeError('The revoke request did not reach the service');
+        app.status='REVOKED';
+        if(revokeFault==='AFTER')throw new TypeError('The revocation response did not return');
+        return app;
+      }
     }
     throw Error('Unexpected management request');
   };
@@ -103,7 +112,8 @@ function fixture(t,total=2){
       data:badRows?[{client_id:'wrong'}]:rows[s.serviceType].slice((page-1)*pageSize,page*pageSize),pagination:{page,pageSize,total,totalPages}});
   });
   const perform=(transport=api)=>runInvitedConsumptionPages(transport,scope,source,batchId,()=>{},id=>{requestId=id;},()=>{});
-  return {source,scope,batchId,perform,app,api,services:all,counts:()=>[posts,checks],badRows:()=>{badRows=true;}};
+  return {source,scope,batchId,perform,app,api,services:all,counts:()=>[posts,checks],
+    revocationTraffic:()=>[revokeAttempts,revocationReads],badRows:()=>{badRows=true;}};
 }
 test('one short grant binds the signed request, four credential-only pages, revocation and refusal',async t=>{
   const f=fixture(t);
@@ -117,6 +127,22 @@ test('one short grant binds the signed request, four credential-only pages, revo
   assert.equal(invitedConsumptionWritable(f.scope,f.source,f.batchId,{canConsume:true,sessionExpiresAt:f.scope.expiresAt}),true);
   assert.equal(invitedConsumptionWritable(f.scope,f.source,uuid(),{canConsume:true,sessionExpiresAt:f.scope.expiresAt}),false);
   assert.equal(invitedConsumptionWritable(f.scope,f.source,f.batchId,{canConsume:true,sessionExpiresAt:f.scope.expiresAt},Date.parse(f.scope.expiresAt)),false);
+});
+
+test('the batch verifies the original token refusal after losing the committed revocation response',async t=>{
+  const f=fixture(t,2,{revokeFault:'AFTER'});
+  assert.deepEqual(await f.perform(),[{clientId:'A',assets:'8.00'},{clientId:'B',assets:'9.00'}]);
+  assert.equal(f.app.status,'REVOKED');
+  assert.deepEqual(f.counts(),[3,5]);
+  assert.deepEqual(f.revocationTraffic(),[1,1]);
+});
+
+test('a missing revoke leaves the exact application active and does not replay or run the denial probe',async t=>{
+  const f=fixture(t,2,{revokeFault:'BEFORE'});
+  await assert.rejects(f.perform(),{code:'SERVICE_REVOCATION_UNCONFIRMED'});
+  assert.equal(f.app.status,'ACTIVE');
+  assert.deepEqual(f.counts(),[3,4]);
+  assert.deepEqual(f.revocationTraffic(),[1,1]);
 });
 
 test('altered page rows stop the run and revoke the new grant; original requests cannot cross batches',async t=>{

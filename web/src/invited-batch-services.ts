@@ -1,4 +1,5 @@
 import {readAgentConsumption, type AgentConsumptionInput} from '../../src/v2/agent-consumption-request.mjs';
+import {revokeServiceApplication} from '../../src/v2/service-revocation-client.mjs';
 import {agentConsumptionTarget} from './agent-consumption-view.ts';
 import {consumptionApplicationInput,consumptionDapiInput,consumptionPlanAvailable,consumptionServices,consumptionWindowOpen,consumptionXapiInput,type ConsumptionScope} from './service-consumption-scope.ts';
 import {serviceSourcesPath,sourceRunEligible,sourceRunMatches,type ServiceSourceBinding} from './service-source-binding.ts';
@@ -130,4 +131,9 @@ export async function issueInvitedApplication(api:Api,scope:Scope,source:Source,
     app.serviceIds.length!==body.serviceIds.length||!body.serviceIds.every(id=>app.serviceIds.includes(id)))throw bad();
   if(issued.tokenShownOnce===true&&(app.status!=='ACTIVE'||typeof issued.token!=='string'||!/^sz_private_[A-Za-z0-9_-]{32}$/.test(issued.token)))throw bad();
   return {applicationId:app.id,token:issued.tokenShownOnce===true?issued.token:null};
+}
+
+export function revokeInvitedApplication(api:Api,applicationId:string,assertOpen:()=>void){
+  assertOpen();
+  return revokeServiceApplication({request:(path,options)=>api(path,options?.body)},applicationId);
 }

@@ -9,7 +9,7 @@ import {consumptionWindowOpen} from './service-consumption-window';
 import {pinInvitedBatch} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import {checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable,matchesInvitedConsumption,
-  issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,type Api,type Original,type Source} from './invited-batch-services';
+  issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Original,type Source} from './invited-batch-services';
 import {invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages} from './invited-consumption-pages';
 
 type Props={api:Api;source:Source;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean};
@@ -139,9 +139,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
         const fresh=await readInvitedServiceCatalog(api,scope,source,batchId);
         if(!confirmRevoke||!target||!fresh.grantCurrent||target.application.id!==fresh.target?.application.id||!active(fresh.target))
           throw Error('原测试应用的授权状态已变化，请刷新本批记录。');
-        assertOpen();
-        const revoked=await api<{id:string;status:string}>('/data-services/applications/'+target.application.id+'/revoke',{});
-        if(revoked.id!==target.application.id||revoked.status!=='REVOKED')throw Error('撤销回执与原应用不符。');
+        await revokeInvitedApplication(api,target.application.id,assertOpen);
         if(mounted.current)setNotice('已撤销本批测试应用。');
       }
     }catch(cause){if(mounted.current)setNotice('请按原批次核对已保存进度。'+(cause as Error).message);}
