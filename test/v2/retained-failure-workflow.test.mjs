@@ -13,7 +13,8 @@ import {createV2Server,PROJECT} from "../../src/v2/server.mjs";
 // Only synthetic persistent records and loopback HTTP; no model or Spark.
 const code="AGENT_SQL_UNCHANGED_AFTER_FAILURE",password="SyntheticPassword!2026";
 
-test("local Agent preserves the first failed validation when a repair only changes SQL layout",async t=>{
+for (const failureStatus of ["VALIDATION_FAILED", "FAILED"]) test(
+  `local Agent preserves the original ${failureStatus} batch when a repair only changes SQL layout`,async t=>{
   const root=mkdtempSync(join(tmpdir(),"shuduo-repeat-validation-"));
   const store=new MetadataStore(":memory:");
   const contextId="stock-cash-cash-only-client", family=validationFamilyForContext(contextId);
@@ -21,9 +22,13 @@ test("local Agent preserves the first failed validation when a repair only chang
   let submissions=0,modelCalls=0;
   const app=createV2Server({root,store,env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"LOCAL_TIMER"},
     generator:async()=>({sql:++modelCalls===1?sql:"\n"+sql+"  ",model:"synthetic-fixture",usage:{total_tokens:4}}),
-    runner:async()=>{submissions++;return {status:"VALIDATION_FAILED",engine:"Apache Spark",mainSqlExecuted:true,
-      validation:{passed:false,issues:["Fictional independent failure"],
-        regressions:family.contextIds.map(id=>({contextId:id,passed:false,issues:[]}))}};},
+    runner:async()=>{
+      submissions++;
+      return failureStatus === "FAILED"
+        ? {status:failureStatus,engine:"Apache Spark",error:"[AMBIGUOUS_REFERENCE] Reference `client_id` is ambiguous."}
+        : {status:failureStatus,engine:"Apache Spark",mainSqlExecuted:true,validation:{passed:false,
+          issues:["Fictional independent failure"],regressions:family.contextIds.map(id=>({contextId:id,passed:false,issues:[]}))}};
+    },
   });
   await new Promise(resolve=>app.server.listen(0,"127.0.0.1",resolve));
   t.after(async()=>{app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));store.close();rmSync(root,{recursive:true,force:true});});
@@ -48,7 +53,7 @@ test("local Agent preserves the first failed validation when a repair only chang
   assert.equal(modelCalls,2);
   assert.equal(submissions,1);
   const [first,skipped]=task.attempts;
-  assert.equal(first.status,"VALIDATION_FAILED");
+  assert.equal(first.status,failureStatus);
   assert.equal(skipped.status,"NO_SQL_CHANGE");
   assert.equal(skipped.sourceRunId,first.runId);
   assert.equal(skipped.sourceRevisionId,first.revisionId);
