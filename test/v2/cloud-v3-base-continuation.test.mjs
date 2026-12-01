@@ -258,6 +258,25 @@ test("all twenty fixed V3 cases continue with distinct requests, checked parent 
     assert.ok(!Object.hasOwn(read(checkpoint).outcomes[0],"sql"));
     const reserveCny=64+index-1;
     assert.equal(binding.previousCase.reserveCny,reserveCny);
+    if (index===1 || index===10) {
+      const preparedBytes=readFileSync(checkpoint);
+      const reused=await prepare(checkpoint);
+      assert.equal(reused.status,"PREPARED_REUSED");
+      assert.equal(reused.caseId,prepared.caseId);
+      assert.equal(reused.reusedCheckpoint,true);
+      assert.deepEqual(readFileSync(checkpoint),preparedBytes);
+      assert.equal(requests.length,derived?3:0);
+      assert.ok(requests.every(request=>request.startsWith("GET ")));
+      requests.length=0;
+      if (index===1) {
+        const drift=file("wrong-predecessor-reserve"), wrong=read(checkpoint);
+        wrong.previousCase.reserveCny--;
+        write(drift,wrong);
+        await prepare(drift,1);
+        assert.deepEqual(read(drift),wrong);
+        assert.deepEqual(requests,[]);
+      }
+    }
     const now=Date.now(), startsAt=new Date(now-1000).toISOString(), expiresAt=new Date(now+60000).toISOString();
     const month=new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit"}).format(now);
     if (index>1) assert.deepEqual(binding.previousCase.usageFloor,{
@@ -301,6 +320,16 @@ test("all twenty fixed V3 cases continue with distinct requests, checked parent 
     assert.equal(receipt.contextId,definition.contextId);
     assert.equal(receipt.message,definition.request);
     requests.length=0;
+    if (index===1 || index===10) {
+      const submittedBytes=readFileSync(checkpoint);
+      const existing=await prepare(checkpoint);
+      assert.equal(existing.status,"ORIGINAL_CASE_RECONCILE_REQUIRED");
+      assert.equal(existing.caseId,prepared.caseId);
+      assert.equal(existing.creationStatus,read(checkpoint).outcomes[0].actions.agent.status);
+      assert.equal(existing.reusedCheckpoint,true);
+      assert.deepEqual(readFileSync(checkpoint),submittedBytes);
+      assert.deepEqual(requests,[]);
+    }
     assert.equal((await continueCloudV3Start(checkpoint,client,options)).status,"PENDING");
     assert.deepEqual(requests,[]);
     if (index===10) {
