@@ -5963,7 +5963,11 @@ export function createV2Server(options = {}) {
           requireSyncSqlLocal(req);
           if(url.searchParams.size!==1||url.searchParams.getAll('packageDigest').length!==1||!(/^[a-f0-9]{64}$/).test(url.searchParams.get('packageDigest')??''))throw fail(422,'输入证明只接受确切原包摘要');
           if(url.searchParams.get('packageDigest')!==item.digest)throw fail(409,'输入证明与所选原包版本不一致');
-          return json(res,200,buildInputEvidence({store,project:PROJECT,bundle:item,readSnapshot:id=>landingStore.db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(id)}));
+          const actor=workspaceReadActor(req);
+          if(!actor)throw deliveryDenied();
+          return json(res,200,buildInputEvidence({store,project:PROJECT,bundle:item,actor,ingestion,
+            readSnapshot:id=>landingStore.db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(id),
+            readReceipt:id=>landingStore.db.prepare('SELECT * FROM landing_run_receipts WHERE run_id=?').get(id)}));
         }
         if(method==='GET'&&kind==='delivery_package'&&deliveryRecord[3]==='schedule-preview'){
           if([...url.searchParams.keys()].some(key=>!['packageDigest','scheduledFor'].includes(key))||url.searchParams.size!==new Set(url.searchParams.keys()).size)throw fail(422,'调度预检只接受原包摘要和计划时点');

@@ -29,9 +29,9 @@ try {
     "test-clock-unit-ms": { type: "string", default: "1000" },
   } });
   const consumptionOnly=values["consumption-only"],inputOnly=values['input-only'],evidenceFile=values['input-evidence'];
-  const selectedRequired=inputOnly?[...(evidenceFile===undefined?['metadata']:['input-evidence','source-csv']),'package-file','package-digest']:consumptionOnly?required.filter(key=>key!=="report-snapshots"):required;
+  const selectedRequired=inputOnly?[evidenceFile===undefined?'metadata':'input-evidence','package-file','package-digest']:consumptionOnly?required.filter(key=>key!=="report-snapshots"):required;
   if (evidenceFile!==undefined&&(!inputOnly||values.metadata!==undefined||values['landing-snapshots']!==undefined)||[...selectedRequired,"project","actor"].some(key => !values[key]?.trim()) ||
-      (!values['source-csv']?.trim()&&!values['landing-snapshots']?.trim()) ||
+      (evidenceFile===undefined&&!values['source-csv']?.trim()&&!values['landing-snapshots']?.trim()) ||
       (inputOnly ? consumptionOnly || ['business-snapshots','report-snapshots','release-id','agent-request-id'].some(key=>values[key]!==undefined) || values.lineage.length>0 || values['verify-quality']
         : consumptionOnly ? values["report-snapshots"]!==undefined || values.lineage.length>0 || values["verify-quality"]
         : values.lineage.length!==2) ||
@@ -56,8 +56,9 @@ try {
   }
   const originalPackage=JSON.parse(text(values['package-file']));
   const readers=evidenceFile===undefined?{store:open(MetadataStore,'metadata'),readSnapshot}:inputEvidenceReaders(JSON.parse(text(evidenceFile)),{bundle:originalPackage,project:values.project,actor:values.actor});
-  const ingestion=landingStore&&new IngestionManager({store:readers.store,landingStore,project:values.project,
-    fixtureRoot:dirname(values['landing-snapshots'])});
+  if(evidenceFile!==undefined&&!readers.ingestion&&!values['source-csv']?.trim())throw invalid();
+  const ingestion=readers.ingestion??(landingStore&&new IngestionManager({store:readers.store,landingStore,project:values.project,
+    fixtureRoot:dirname(values['landing-snapshots'])}));
   const common={...readers,project:values.project,actor:values.actor,packageDigest:values['package-digest'],
     csv:values['source-csv']===undefined?undefined:text(values['source-csv'],5_000_000),originalPackage,ingestion};
   const result = inputOnly?verifySavedSyncSqlPackageInput(common):await verifySavedSyncSqlLifecycle({ ...common,

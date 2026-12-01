@@ -16,6 +16,9 @@ import {archivedSyncSqlInput, materializedSyncSqlCandidates, syncSqlArchiveCandi
 import {freezeSyncSqlInput, readSyncSqlInput, syncSqlContractId, syncSqlOutputColumns, syncSqlOutputSchemaDetails} from '../../src/v2/sync-sql-input.mjs';
 import {checkRegisteredPackageInput} from '../../src/v2/package-input-check.mjs';
 import {checkedPackageInputCheck,readPackageInputCheck} from '../../src/v2/package-input-check-client.mjs';
+import {readInputEvidence} from '../../src/v2/input-evidence-client.mjs';
+import {buildInputEvidence,inputEvidenceReaders} from '../../src/v2/input-evidence.mjs';
+import {verifySavedSyncSqlPackageInput} from '../../src/v2/sync-sql-saved-lifecycle.mjs';
 import {publishedReportHash} from '../../src/v2/published-report-source.mjs';
 import {customerAssetAnalysis,customerAnalysisPlanCapability} from '../../src/v2/customer-asset-analysis.mjs';
 import {createPublishedReportWorkflow,publishedReportRequestKey} from '../../src/v2/published-report-workflow.mjs';
@@ -195,6 +198,34 @@ test('a MySQL incremental archive proves rows retained from an earlier committed
   const reads = f.reads();
   assert.deepEqual(original(),archive);
   const binding = freezeSyncSqlInput({...f.resources,actorId:'local-engineer',selection:archive.selection,current:archive});
+  const {store,landingStore}=f.resources,actor='local-engineer';
+  const input={...binding,actorId:actor,agentTaskId:randomUUID(),developmentMode:'SYNTHETIC_MODEL'};
+  const bundle=store.create('delivery_package',PROJECT,syntheticPackage({binding,input,context:archive.context}));
+  const portable=buildInputEvidence({...f.resources,actor,bundle,
+    readSnapshot:id=>landingStore.db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(id),
+    readReceipt:id=>landingStore.db.prepare('SELECT * FROM landing_run_receipts WHERE run_id=?').get(id)});
+  assert.deepEqual(new Set(portable.snapshots.map(row=>row.run_id)),new Set([receipt.id,f.run.id]));
+  assert.deepEqual(new Set(portable.receipts.map(row=>row.run_id)),new Set([receipt.id,f.run.id]));
+  assert.doesNotMatch(JSON.stringify(portable),/"(?:requestKey|requestSignature|password|accessKey|connectionString)"/i);
+  const read=value=>inputEvidenceReaders(value,{actor,bundle,project:PROJECT});
+  const readers=read(portable);
+  const checked=verifySavedSyncSqlPackageInput({...readers,project:PROJECT,actor,originalPackage:bundle,packageDigest:bundle.digest});
+  assert.equal(checked.input.proof.mode,'INCREMENTAL_UPSERT');
+  assert.equal(checked.input.proof.retainedRows,1);
+  const reseal=change=>{
+    const copy=structuredClone(portable);
+    change(copy);
+    const {evidenceHash,...body}=copy;
+    return {...body,evidenceHash:publishedReportHash(body)};
+  };
+  assert.throws(()=>read(reseal(copy=>{
+    copy.records.offline_sync_run=copy.records.offline_sync_run.filter(row=>row.id!==f.run.id);
+    copy.snapshots=copy.snapshots.filter(row=>row.run_id!==f.run.id);
+    copy.receipts=copy.receipts.filter(row=>row.run_id!==f.run.id);
+  })),{code:'SYNC_SQL_MYSQL_RETAINED_ROWS_UNVERIFIED'});
+  assert.throws(()=>read(reseal(copy=>{copy.receipts[0].receipt_hash='0'.repeat(64);})),
+    {code:'SYNC_LANDING_RECEIPT_MISMATCH'});
+  assert.throws(()=>read(reseal(copy=>{copy.records.source_revision[0].passwordHash='NO_EXPORT';})));
   f.app.landingStore.db.prepare('DELETE FROM landing_run_receipts WHERE run_id=?').run(f.run.id);
   assert.throws(original,{code:'SYNC_SQL_MYSQL_RETAINED_ROWS_UNVERIFIED'});
   assert.deepEqual(readSyncSqlInput({...f.resources,actorId:'local-engineer',binding}),archive.context);
@@ -307,8 +338,14 @@ test('a delivery package verifies its original MySQL landing receipt and frozen 
       copy.evidenceDigest=publishedReportHash(body);
       await assert.rejects(checkedPackageInputCheck(copy,expected));
     }
-    await assert.rejects(client.request('/delivery/packages/'+bundle.id+'/input-evidence?packageDigest='+bundle.digest),
-      error=>error.status===409 && error.code==='INPUT_EVIDENCE_CSV_REQUIRED');
+    const portable=await readInputEvidence(client,selection);
+    assert.equal(portable.sourceType,'SERVER_MYSQL');
+    assert.equal(portable.snapshots.length,1);
+    const invalidSession = await fetch(client.baseUrl+'/delivery/packages/'+bundle.id+'/input-evidence?packageDigest='+bundle.digest,
+      {headers:{'X-Shuduo-Client':'workbench','Cookie':'shuduo_session=invalid'}});
+    assert.equal(invalidSession.status,403);
+    assert.deepEqual(verifySavedSyncSqlPackageInput({...inputEvidenceReaders(portable,{bundle,project:PROJECT,actor}),
+      project:PROJECT,actor,originalPackage:bundle,packageDigest:bundle.digest}).input,prior.input);
     assert.equal(changes(),before);
   });
   assert.throws(()=>check(randomUUID()),{code:'INPUT_CHECK_ACCESS_DENIED'});

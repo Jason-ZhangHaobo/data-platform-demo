@@ -93,7 +93,7 @@ export const requiresStandardRunReceipt = (run, landingStore) => Boolean(run && 
   landingStore.hasStandardRunReceipt(run.id)
 ));
 
-export function verifyStandardRunReceipt({ store, landingStore, project, task, run }) {
+export function verifyStandardRunReceipt({ store, landingStore, project, task, run, expectedRequestHash }) {
   if (!requiresStandardRunReceipt(run, landingStore)) return undefined;
   if (run.standardReceiptVersion !== 1 ||
       (run.landingReceiptHash !== undefined && !matches(run.landingReceiptHash, digest))) throw invalid();
@@ -125,7 +125,7 @@ export function verifyStandardRunReceipt({ store, landingStore, project, task, r
       proof.mode !== task.mode || proof.sourceType !== task.sourceType ||
       run.taskId !== task.id || run.sourceType !== task.sourceType || run.configHash !== task.configHash ||
       run.sourceRevisionId !== task.sourceRevisionId || run.metadataVersionId !== task.metadataVersionId ||
-      proof.requestHash !== standardRunRequestHash(run) ||
+      proof.requestHash !== (expectedRequestHash ?? standardRunRequestHash(run)) ||
       syncSnapshotDigest(proof.binding) !== syncSnapshotDigest(syncLandingBinding(task, project, sourceHash)) ||
       !Number.isFinite(startedAt) || landedAt < startedAt ||
       (task.sourceType === 'LOCAL_CSV' && csvMetadata?.contentHash !== sourceHash) ||

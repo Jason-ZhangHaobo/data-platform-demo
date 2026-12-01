@@ -15,6 +15,10 @@ export function InputEvidencePanel({api,packageId,packageDigest,current,knownMys
  const checkSequence=useRef(0);
  const sequence=useRef(0);useEffect(()=>{sequence.current++;checkSequence.current++;setCheckRecord(undefined);setChecking(false);setCheckError('');setRecord(undefined);setError('');setNotice('');setLoading(false);return()=>{sequence.current++;checkSequence.current++;};},[key]);
  const value=record?.key===key?record.value:undefined;
+ const run=value?.protocol==='shuduo-mysql-sync-input-evidence/v1'
+   ?value.records.offline_sync_run.find(item=>item.id===packageInput.runId):value?.records.offline_sync_run;
+ const target=value?.protocol==='shuduo-mysql-sync-input-evidence/v1'
+   ?value.records.offline_sync_task.find(item=>item.id===packageInput.taskId):value?.records.offline_sync_task;
  const read=async()=>{const ticket=++sequence.current;setLoading(true);setRecord(undefined);setError('');setNotice('');try{const result=await readInputEvidence({request:path=>api(path)},{packageId,packageDigest});if(active.current===key&&sequence.current===ticket)setRecord({key,value:result});}catch(cause){if(active.current===key&&sequence.current===ticket){setError((cause as Error).message);setCheckRecord(undefined);}}finally{if(active.current===key&&sequence.current===ticket)setLoading(false);}};
  const checked=checkRecord?.key===key?checkRecord.value:undefined;
  const proof=checked?.input.proof;
@@ -24,10 +28,10 @@ export function InputEvidencePanel({api,packageId,packageDigest,current,knownMys
  const saveCheck=()=>{if(!checked)return;try{requestTextDownload('shuduo-input-check-'+packageId.slice(0,8)+'.json',JSON.stringify(checked,null,2)+'\n');setNotice('已请求保存原包输入核验回执，请核对下载列表。');}catch{setNotice('保存未确认，核验回执仍保留在本页。');}};
  const save=()=>{if(!value)return;try{requestTextDownload('shuduo-input-evidence-'+packageId.slice(0,8)+'.json',JSON.stringify(value,null,2)+'\n');setNotice('已请求浏览器保存。请核对下载列表；没有文件不算保存完成，下方仍保留证明文本。');}catch{setNotice('保存未确认，请使用下方证明文本；不会重跑任务。');}};
  return <><section className="input-evidence-panel" aria-label="原包输入核验"><header><h3>原包输入核验</h3><p>{current?'所选交付版本':'历史交付版本'} · {packageDigest.slice(0,10)}</p></header>
-  <div className="input-check-actions"><button className="button primary" disabled={checking} onClick={()=>void check()}>{checking?'正在核验原包输入…':checked?'重新核验原包输入':'核验原包输入'}</button><small>{mysql?'核对 MySQL 全量同步时保存的落地回执、元数据和持仓快照。':'核对交付包使用的原同步批次、元数据和冻结持仓。'}</small></div>
+  <div className="input-check-actions"><button className="button primary" disabled={checking} onClick={()=>void check()}>{checking?'正在核验原包输入…':checked?'重新核验原包输入':'核验原包输入'}</button><small>{mysql?'核对 MySQL 原批次的落地回执、元数据和持仓快照。':'核对交付包使用的原同步批次、元数据和冻结持仓。'}</small></div>
   {checkError&&<p className="input-check-error" role="alert">{checkError}</p>}
   {checked&&<div className="input-check-result" role="status"><strong>原包输入核验通过</strong>
-    <p>{mysqlProof?'MySQL 全量落地快照':proof?'原完整目标快照':'原 CSV 全量重放'} · {checked.input.rows} 行持仓 · 原批次 {checked.input.syncRunId.slice(0,8)}。{checked.input.rows===0?'空持仓保留登记账户与现金。':''}</p>
+    <p>{mysqlProof?'MySQL 原落地快照':proof?'原完整目标快照':'原 CSV 全量重放'} · {checked.input.rows} 行持仓 · 原批次 {checked.input.syncRunId.slice(0,8)}。{checked.input.rows===0?'空持仓保留登记账户与现金。':''}</p>
     {mysqlProof&&<details><summary>查看原批次与落地回执</summary><dl>
       <dt>同步任务</dt><dd>{mysqlProof.syncTaskId}</dd>
       <dt>原同步批次</dt><dd>{checked.input.syncRunId}</dd>
@@ -36,13 +40,12 @@ export function InputEvidencePanel({api,packageId,packageDigest,current,knownMys
       <dt>落地回执摘要</dt><dd>{mysqlProof.landingReceiptHash}</dd>
     </dl></details>}
     <small>输入摘要 {checked.input.snapshotHash.slice(0,16)} · 回执 {checked.evidenceDigest.slice(0,16)}</small><button className="button" onClick={saveCheck}><Download size={14}/>下载输入核验回执</button></div>}
-  {!mysql&&<>
-  <div className="input-check-actions"><button className="button" disabled={loading} onClick={()=>void read()}><RefreshCw size={14}/>{loading?'正在读取原输入…':value?'重新读取原输入证明':'读取原包输入证明'}</button><small>CSV 文件源可下载离线证明，配合原文件复核。</small></div>
+  <div className="input-check-actions"><button className="button" disabled={loading} onClick={()=>void read()}><RefreshCw size={14}/>{loading?'正在读取原输入…':value?'重新读取原输入证明':'读取原包输入证明'}</button><small>{mysql?'下载原批次的输入证明，配合原交付包离线复核。':'CSV 文件源可下载离线证明，配合原文件复核。'}</small></div>
   {error&&<p role="alert">{error}。未沿用上次材料；原文件与批准保持。</p>}
-  {value&&<><dl><dt>目标表</dt><dd>{value.records.offline_sync_task.targetTable}</dd><dt>完整目标行数</dt><dd>{value.records.offline_sync_run.finalCount}</dd><dt>原CSV事件／行数</dt><dd>{value.records.offline_sync_run.readCount}</dd><dt>证明摘要</dt><dd>{value.evidenceHash.slice(0,16)}</dd></dl>
-   <p>离线核验时仍需本机原 CSV。下载材料后可复核原包、CSV与证明；材料读取与输入核验分别记录。</p>
+  {value&&<><dl><dt>目标表</dt><dd>{target?.targetTable}</dd><dt>完整目标行数</dt><dd>{run?.finalCount}</dd><dt>原批次读取行数</dt><dd>{run?.readCount}</dd><dt>证明摘要</dt><dd>{value.evidenceHash.slice(0,16)}</dd></dl>
+   <p>{value.protocol==='shuduo-mysql-sync-input-evidence/v1'?'输入证明包含所选虚构持仓及必要归档，请保存在受保护位置。离线复核输入只需此证明和确切交付包。':'离线核验时仍需本机原 CSV。下载材料后可复核原包、CSV与证明。'}</p>
    <button className="button" onClick={save}><Download size={14}/>下载输入证明 JSON</button>
-   <details className="input-evidence-text"><summary>下载未生成？查看证明文本</summary><pre tabIndex={0} aria-label="原包输入证明 JSON">{JSON.stringify(value,null,2)}</pre></details></>}</>}
+   <details className="input-evidence-text"><summary>下载未生成？查看证明文本</summary><pre tabIndex={0} aria-label="原包输入证明 JSON">{JSON.stringify(value,null,2)}</pre></details></>}
   {notice&&<p role="status">{notice}</p>}
  </section>{reviewTarget&&<NativeSyncReview mysqlHoldings={mysql} key={JSON.stringify(reviewTarget)} api={api} binding={{taskId:reviewTarget.taskId,deliveryId:reviewTarget.deliveryId,verificationId:reviewTarget.verificationId,packageId,packageDigest}} current={current} enabled={reviewTarget.enabled} publicationEnabled={reviewTarget.mayPublish}/>}</>;
 }

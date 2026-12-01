@@ -5,7 +5,8 @@ import {validateSyncSqlDeliveryContext} from './sync-sql-input.mjs';
 import {syncSqlSelectionFromBinding,materializedSyncInputKind} from './sync-sql-selection.mjs';
 import {checkedSyncSnapshot} from './sync-run-snapshot.mjs';
 import {ingestionSchemaHash} from './ingestion.mjs';
-import {checkInputEvidenceShape,inputEvidenceProtocol,inputEvidenceFields,projectInputEvidenceRecord} from './input-evidence-contract.mjs';
+import {checkInputEvidenceShape,inputEvidenceProtocol,mysqlInputEvidenceProtocol,inputEvidenceMaxBytes,inputEvidenceFields,projectInputEvidenceRecord} from './input-evidence-contract.mjs';
+import {buildMysqlArchiveEvidence,mysqlInputEvidenceReaders} from './mysql-input-evidence.mjs';
 
 const requireEvidence=(condition)=>{if(!condition)throw Object.assign(Error('原包输入证据缺失或不一致；未导出替代记录'),{status:409,code:'INPUT_EVIDENCE_UNAVAILABLE'});};
 const hash=value=>publishedReportHash(value);
@@ -27,14 +28,23 @@ function checkBinding(value,bundle){
  }
  return plan;
 }
-export function buildInputEvidence({store,project,bundle,readSnapshot}){
+export function buildInputEvidence({store,project,bundle,readSnapshot,readReceipt,ingestion,actor}){
  const plan=validateDeliveryPackage(bundle,bundle.digest),input=plan.source.syncInput;
- requireEvidence(input&&plan.source.projectId===project);
+ requireEvidence(input&&plan.source.projectId===project&&(actor===undefined||input.actorId===actor));
+ if(store.get('offline_sync_task',input.taskId,project)?.sourceType==='SERVER_MYSQL'){
+  requireEvidence(actor===input.actorId);
+  const archive=buildMysqlArchiveEvidence({store,project,bundle,input,ingestion,readSnapshot,readReceipt});
+  const body={protocol:mysqlInputEvidenceProtocol,scope:'LOCAL_SAVED_INPUT_EVIDENCE',readOnly:true,
+   binding:{packageId:bundle.id,packageDigest:bundle.digest,sourceInputHash:hash(input)},projectId:project,actorId:actor,
+   ...archive,sourceCsvIncluded:false,immutableAuditVerified:false,fullLifecycleE2E:false};
+  const value={...body,evidenceHash:hash(body)};
+  requireEvidence(Buffer.byteLength(JSON.stringify(value))<=inputEvidenceMaxBytes);
+  inputEvidenceReaders(value,{bundle,project,actor});
+  return value;
+ }
  const ids={offline_sync_run:input.runId,offline_sync_task:input.taskId,source_metadata:input.metadataVersionId,source_revision:input.sourceRevisionId,sync_sql_input:input.snapshotId},records={};
  for(const kind of Object.keys(inputEvidenceFields)){
   const record=store.get(kind,ids[kind],project);requireEvidence(record?.id===ids[kind]&&record.projectId===project);
-  if(kind==='offline_sync_task' && record.sourceType==='SERVER_MYSQL')
-    throw Object.assign(Error('此包使用 MySQL 原持仓归档。请使用「核验原包输入」并下载该批次的核验回执。'),{status:409,code:'INPUT_EVIDENCE_CSV_REQUIRED'});
   records[kind]=projectInputEvidenceRecord(kind,record);
  }
  const run=records.offline_sync_run;
@@ -47,7 +57,13 @@ export function buildInputEvidence({store,project,bundle,readSnapshot}){
 }
 export function inputEvidenceReaders(value,{bundle,project,actor}){
  checkInputEvidenceShape(value,{packageDigest:bundle.digest});const {evidenceHash,...body}=value;
- requireEvidence(hash(body)===evidenceHash&&value.projectId===project&&value.actorId===actor);checkBinding(value,bundle);
+ requireEvidence(hash(body)===evidenceHash&&value.projectId===project&&value.actorId===actor);
+ if(value.protocol===mysqlInputEvidenceProtocol){
+  const plan=validateDeliveryPackage(bundle,value.binding.packageDigest),input=plan.source.syncInput;
+  requireEvidence(input&&plan.source.projectId===project&&input.actorId===actor&&hash(input)===value.binding.sourceInputHash);
+  return mysqlInputEvidenceReaders(value,{bundle,project,actor,input});
+ }
+ checkBinding(value,bundle);
  return {store:{get:(kind,id,selectedProject)=>selectedProject===project&&value.records[kind]?.id===id?value.records[kind]:undefined},
   readSnapshot:id=>value.snapshot?.run_id===id?value.snapshot:undefined};
 }
