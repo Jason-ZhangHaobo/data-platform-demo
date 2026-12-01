@@ -9,6 +9,7 @@ import {validSqlRequirementInterpretation} from '../../src/v2/sql-requirement-co
 import {developmentVerificationReport} from '../../src/v2/agent-development-workflow.mjs';
 import {buildSqlRepairFeedback} from '../../src/v2/sql-repair-feedback.mjs';
 import {generateSql} from '../../src/v2/model.mjs';
+import {compileDistributionRows} from '../../src/v2/distribution-sql-stages.mjs';
 import {syntheticSqlRequirement} from './fixtures/sql-requirement.mjs';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 function fixture(contextId='holdings-industry-t1'){
@@ -42,6 +43,10 @@ test('production model adapter requests a registered distribution without rows/a
   const generated=await generateSql(input,{DASHSCOPE_API_KEY:'SYNTHETIC_TEST_ONLY'},async(_url,init)=>{
    calls++;const body=JSON.parse(init.body),prompt=JSON.parse(body.messages[1].content),b=sqlRequirementBasis(input.message,context);
    assert.match(body.messages[0].content,/market_value_ratio/);assert(!body.messages[0].content.includes('total_assets'));
+   assert.match(body.messages[0].content,/accounts 没有 trade_date.*positions\.trade_date/);
+   assert.match(body.messages[0].content,/'\{\{trade_date\}\}' AS trade_date/);
+   assert.ok(prompt.executionContract.grainReview.some(note=>note.includes('保留其他分类')));
+   assert.ok(prompt.executionContract.grainReview.some(note=>note.includes('LEFT JOIN 分类汇总')));
    assert.equal(prompt.requirementResponse.development.grain,b.grain);assert.match(prompt.requirementResponse.development.metrics,/全部6项/);
    assert.equal(prompt.context.outputContract.fields.length,6);assert(prompt.context.tables.every(t=>!Object.hasOwn(t,'rows')));
    assert(!init.body.includes('0.666667'));assert(!init.body.includes('CLIENT-001'));assert(!init.body.includes('"expected"'));
@@ -50,6 +55,52 @@ test('production model adapter requests a registered distribution without rows/a
   assert.equal(calls,1);assert(validSqlRequirementInterpretation(generated.requirement,sqlRequirementBasis(input.message,context)));
  }
 });
+test('distribution repair points to the missing customer set and pre-aggregation classification',async()=>{
+ const f=fixture(), id=f.context.id;
+ const run={...f.run,status:'VALIDATION_FAILED',validation:{passed:false,contractId:f.family.id,
+   regressions:f.family.contextIds.map(contextId=>({contextId,passed:!(/-cash-only$|-unclassified-zero$/.test(contextId)),
+     issues:contextId.endsWith('-cash-only')?['分组记录数不符']:contextId.endsWith('-unclassified-zero')?
+       ['缺少登记分组','分组数值不符或精度/范围不合法：market_value_ratio']:[]}))}};
+ const input={message:'按原顾问范围修正虚构行业分布',context:f.context,currentSql:f.revision.sql,error:'独立分组断言失败',
+   repairFeedback:buildSqlRepairFeedback(run,id,{currentSql:f.revision.sql})};
+ await generateSql(input,{DASHSCOPE_API_KEY:'SYNTHETIC_TEST_ONLY'},async(_url,init)=>{
+  const body=JSON.parse(init.body),prompt=JSON.parse(body.messages[1].content);
+  assert.match(prompt.distributionRepairFocus.customerSet,/accounts.*LEFT JOIN.*COALESCE.*未持仓.*COALESCE 到 0/);
+  assert.match(prompt.distributionRepairFocus.classification,/TRIM\(industry\).*未分类.*GROUP BY/);
+  assert.match(prompt.distributionRepairFocus.ratio,/COALESCE.*ELSE 0.*DECIMAL\(20,6\)/);
+  assert.equal(prompt.repairFeedback.passedCaseCount,3);
+  assert.doesNotMatch(init.body,/0\.666667|CLIENT-001|"expected"/);
+  return Response.json({choices:[{message:{content:JSON.stringify({sql:referenceSqlForContext(id),
+   explanation:'合成响应，仅验证上送契约',requirement:syntheticSqlRequirement(input).requirement})}}],usage:{total_tokens:100}});
+ });
+});
+
+test('local structured distribution compiles the model-authored scoped rows under the same registered contract',async()=>{
+ const f=fixture(), id=f.context.id;
+ const rows='SELECT position_id, client_id, security_code, market_value, industry FROM authorized_positions';
+ const input={message:'计算顾问虚构行业分布',context:f.context,currentSql:'SELECT 1'};
+ const actual=await generateSql(input,{DASHSCOPE_API_KEY:'SYNTHETIC_TEST_ONLY',V2_LOCAL_DEVELOPMENT:'true',
+   V2_SQL_MODEL_USE_JSON_SCHEMA:'true',V2_MODEL_BASE_URL:'https://127.0.0.1:17333/v1'},async(_url,init)=>{
+  const body=JSON.parse(init.body),prompt=JSON.parse(body.messages[1].content);
+  assert.match(body.messages[0].content,/明细 SELECT.*authorized_positions/);
+  assert.deepEqual(prompt.executionContract.availableColumns,['position_id','client_id','security_code','market_value','industry']);
+  assert.doesNotMatch(init.body,/0\.666667|CLIENT-001|"expected"/);
+  assert.ok(body.response_format.schema.anyOf[0].properties.positionRowsSql);
+  return Response.json({choices:[{message:{content:JSON.stringify({positionRowsSql:rows,explanation:'明细阶段',
+   requirement:syntheticSqlRequirement(input).requirement})}}],usage:{total_tokens:100}});
+ });
+ assert.equal(actual.sql,compileDistributionRows(rows,'industry'));
+ assert.match(actual.sql,/model_position_rows AS \(\s+SELECT position_id.*authorized_positions/);
+ assert.match(actual.sql,/COALESCE\(g.category,'未持仓'\).*industry/);
+ assert.match(actual.sql,/CASE WHEN t.total_value > 0 THEN ROUND.*ELSE 0 END AS DECIMAL\(20,6\)/);
+ assert.match(actual.explanation,/模型编写持仓明细 SQL，平台按登记口径组合/);
+ assert.ok(validSqlRequirementInterpretation(actual.requirement,sqlRequirementBasis(input.message,f.context)));
+ for (const sql of [rows.replace('authorized_positions','positions'),rows.replace('position_id','trade_date'),rows+'; SELECT 1',
+   rows+' JOIN positions p ON p.position_id = position_id', 'SELECT (position_id FROM authorized_positions'])
+  assert.throws(()=>compileDistributionRows(sql,'industry'));
+ assert.throws(()=>compileDistributionRows(rows,'unregistered'));
+});
+
 test('code report checks composite groups and ratio independently and freezes the same requirement without granting delivery',()=>{
  const f=fixture(),{task,revision}=f;assert.equal(developmentVerificationReport(task,f.run,revision).status,'PASSED');
  assert.equal(frozenSqlRequirements({agent:task,run:f.run,revision}).basis.grain,'CLIENT_TRADE_DATE_INDUSTRY');
