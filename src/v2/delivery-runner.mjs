@@ -99,6 +99,8 @@ export async function verifyDeliveryDirectory(
   options = {},
 ) {
   const { bundle, plan } = loadDeliveryDirectory(directory, expectedDigest);
+  const remotePlan = plan.deployment.adapter === "remote-spark-worker-v1";
+  const localReplay = remotePlan && (options.localReplay === true || options.runner === undefined);
   const input = plan.source.fundSignedExecution !== undefined || options.fundSignedExecution !== undefined
     ? verifyFundSignedDelivery(bundle, plan, options.fundSignedExecution)
     : { sql:bundle.files["main.sql"], testSql:bundle.files["tests.sql"],
@@ -157,10 +159,8 @@ export async function verifyDeliveryDirectory(
       : result.status === "SUCCEEDED"
         ? "FAILED"
         : result.status,
-    mode:
-      plan.deployment.adapter === "remote-spark-worker-v1"
-        ? "CLOUD_ISOLATED_FILE_REHEARSAL"
-        : "LOCAL_FILE_REHEARSAL",
+    mode: localReplay ? "LOCAL_REPLAY_OF_REMOTE_PLAN" :
+      remotePlan ? "CLOUD_ISOLATED_FILE_REHEARSAL" : "LOCAL_FILE_REHEARSAL",
     published: false,
     schedulerTriggered: false,
     clockMode: "EXPLICIT_REHEARSAL_TIME",
@@ -189,8 +189,9 @@ export async function verifyDeliveryDirectory(
               ? "SUCCEEDED"
               : "BLOCKED",
     })),
-    notice:
-      plan.deployment.adapter === "remote-spark-worker-v1"
+    notice: localReplay
+      ? "已在本机按原远程交付包演练。正式 Worker 回执仍须单独核验。"
+      : remotePlan
         ? "已按调度/部署文件交给隔离Worker演练；不是定时触发，也未发布上线。"
         : "已按调度/部署文件解析并执行本机演练；不是定时调度触发，也未发布上线。",
   };

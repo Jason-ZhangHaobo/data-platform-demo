@@ -526,7 +526,8 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
           attempts:[{attempt:frozen.attempt,revisionId:frozen.revisionId,model:frozen.model}]}}/>;})()}
         {workflow.package && <Suspense fallback={<p role="status">正在读取原包调度说明…</p>}><FrozenSchedulePanel key={workflow.package.digest} api={api} packageId={workflow.package.id} packageDigest={workflow.package.digest} current={current}/></Suspense>}
         {workflow.package && packageInput && <Suspense fallback={<p role="status">正在加载原包输入证明…</p>}><InputEvidencePanel key={workflow.package.digest} api={api} packageId={workflow.package.id} packageDigest={workflow.package.digest} knownMysql={knownMysql} packageInput={packageInput} current={current} reviewTarget={!manual&&!assisted&&delivery&&workflow.verification?.status==="SUCCEEDED"?{taskId,deliveryId:delivery.id,verificationId:workflow.verification.id,enabled:canWrite&&current&&fileVerified&&!working,mayPublish:canPublish!==false}:undefined}/></Suspense>}
-        {workflow.package && <DeliveryFilePreview key={workflow.package.digest} bundle={workflow.package} current={current} onDownload={download} />}
+        {workflow.package && <DeliveryFilePreview key={workflow.package.digest} bundle={workflow.package} current={current} onDownload={download}
+          holdingsSqlReview={evidenceRead==="READY" ? workflow.holdingsSqlReview : undefined} />}
         {evidenceRead==="READY" && fileVerified && delivery?.recoveredFromStoredVerification &&
           <p role="status">已从保存的原演练回执恢复，交付版本和批次已核对。</p>}
         {evidenceRead==="READY" && workflow.fundSqlReview && <details className="delivery-version-details">

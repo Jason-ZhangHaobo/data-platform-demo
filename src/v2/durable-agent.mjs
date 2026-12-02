@@ -8,7 +8,7 @@ import { resolveAgentContextDerivation } from "./agent-context-derivation.mjs";
 import {resolveSqlRepairComparison,repairComparisonAttribution,explicitRepairAttribution} from './sql-repair-comparison.mjs';
 import {resolveAssistedContinuation} from './assisted-sql-delivery-source.mjs';
 import {resolveManualContinuation} from './manual-sql-continuation.mjs';
-import {sqlRequirementReport,bindSqlRequirementRevision,sqlRequirementBinding} from './sql-requirements.mjs';
+import {sqlRequirementReport,bindSqlRequirementRevision,sqlRequirementBinding,holdingsSqlGenerationForRevision} from './sql-requirements.mjs';
 import {resolveSqlClarification,assertSqlClarificationTask} from './sql-clarification.mjs';
 import {clarificationAttribution} from './sql-clarification-contract.mjs';
 import {liveEvidenceProvenance} from './live-lifecycle-provenance.mjs';
@@ -18,6 +18,8 @@ import {createFundTestSql} from "./fund-delivery.mjs";
 import {createFundPreparations} from "./fund-preparation.mjs";
 import {agentExecutionTrigger} from "./agent-execution-drivers.mjs";
 import {fundSqlStagesProtocol, verifiedFundSqlGeneration} from "./fund-sql-stages.mjs";
+import {holdingsSqlStagesProtocol, verifiedHoldingsSqlGeneration} from "./holdings-sql-stages.mjs";
+import {otherHoldingsScope} from "./context.mjs";
 
 export const durableSqlAgentMode = "DURABLE_SQL_AGENT_V1";
 const terminal = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
@@ -76,6 +78,7 @@ export async function settleAgentDevelopmentResult({id,key},{store,project,runne
   if ((terminal.has(run.status) || run.status==="VALIDATION_FAILED") && task.stage!=="WAITING_FOR_RUN")
     return {state:"DEVELOPMENT_BATCH_ALREADY_SETTLED"};
   if (task.stage!=="WAITING_FOR_RUN") return;
+  holdingsSqlGenerationForRevision(task, revision);
   const proof=liveEvidenceProvenance(task,revision,run);
   if (proof.synthetic || proof.nonNative || proof.unconfirmed) return;
   if (isFundContext(task.contextId)) {
@@ -116,7 +119,7 @@ export function publicDurableAgent(task) {
 // A background dispatcher is intentionally not implied by this implementation.
 export function createDurableSqlAgent({ store, project, runner, generator, persist,
   getContext, contextIds, contractId, resolveValidationFamily, assertModelBudget = () => {}, assertRunBudget = () => {}, assertExecutionScope = () => {},
-  tokenBudget = 32000, requestTokenLimit = 12000, maxAttempts = 3, fundSqlStages = false,
+  tokenBudget = 32000, requestTokenLimit = 12000, maxAttempts = 3, fundSqlStages = false, invitedHoldingsSqlStages = false,
   now = Date.now, modelLeaseMs = 90000, waitForModel = start => start() }) {
   for (const value of [tokenBudget, requestTokenLimit, maxAttempts, modelLeaseMs])
     if (!Number.isSafeInteger(value) || value < 1) throw new Error("持久 Agent 配置不合法");
@@ -212,6 +215,8 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         ...(requestBound ? {requestBound:true} : {}),
         ...(fundPreparation ? {fundPreparation} : {}),
         ...(fundPreparation && fundSqlStages && mode === "LIVE_MODEL" ? {fundSqlProtocol:fundSqlStagesProtocol} : {}),
+        ...(requestBound && invitedHoldingsSqlStages && mode === "LIVE_MODEL" && otherHoldingsScope(contextId)
+          ? {holdingsSqlProtocol:holdingsSqlStagesProtocol} : {}),
         ...(clarification?{clarification,...clarificationAttribution({clarification})}:derivedFrom?clarificationAttribution(store.get('agent',derivedFrom.taskId,project)):{}),
         ...(derivedFrom ? {derivedFrom} : {}),...(sourceRunId?explicitRepairAttribution(sourceRunId):{}),...(basis?{repairComparison:basis.binding,...basis.attribution}:{}),
         ...(continuation?{assistedContinuation:continuation.binding,...continuation.attribution}:{}),...(manual?{manualContinuation:manual.binding,...manual.attribution}:{}),
@@ -226,6 +231,8 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     if (task.fundPreparation) assertFundPreparation(task,store,project);
     const previousFundRevision = task.fundSqlProtocol && task.revisionId ? store.get("revision", task.revisionId, project) : undefined;
     if (task.fundSqlProtocol && task.revisionId) assertFundRevision(task, previousFundRevision);
+    if (task.holdingsSqlProtocol && task.revisionId)
+      holdingsSqlGenerationForRevision(task, store.get("revision", task.revisionId, project));
     if(task.clarification){try{assertSqlClarificationTask(task,{store,project});}catch(cause){return finish(change(task,{code:'CLARIFICATION_SOURCE_CHANGED'}),'FAILED',cause.message);}}
     if(task.manualContinuation)manualBasis(task);
     if(task.assistedContinuation)continuationBasis(task);
@@ -276,6 +283,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
           ...(task.fundPreparation?{fundBasisDigest:task.fundPreparation.basisDigest}:{}),
           ...(task.fundSqlProtocol?{fundSqlProtocol:task.fundSqlProtocol,
             ...(previousFundRevision ? {previousFundStages:previousFundRevision.fundSqlGeneration.stages} : {})}:{}),
+          ...(task.holdingsSqlProtocol ? {holdingsSqlProtocol:task.holdingsSqlProtocol} : {}),
           currentSql: task.sql, error: task.durable.validationError,
           repairFeedback: feedbackRun ? buildSqlRepairFeedback(feedbackRun, task.contextId,{currentSql:task.sql}) : undefined,
           ...(!task.runId&&comparison?{repairComparison:comparison.summary}:{}),
@@ -371,12 +379,18 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         (task.fundSqlProtocol !== fundSqlStagesProtocol ||
           !verifiedFundSqlGeneration(fundSqlGeneration, generated.sql, task.fundPreparation?.basisDigest)))
       return modelFailure("FUND_SQL_GENERATION_INVALID", "模型未提供与本次需求绑定的分段 SQL，未提交计算。");
+    const holdingsSqlGeneration = generated.holdingsSqlGeneration;
+    if ((task.holdingsSqlProtocol !== undefined || holdingsSqlGeneration !== undefined) &&
+        (task.holdingsSqlProtocol !== holdingsSqlStagesProtocol || !requirements ||
+          !verifiedHoldingsSqlGeneration(holdingsSqlGeneration, generated.sql, requirements.basis)))
+      return modelFailure("HOLDINGS_SQL_GENERATION_INVALID", "模型未提供与当前需求绑定的持仓明细，未提交计算。");
     // Revision creation and task linkage share an atomic local transaction.
     const linked = store.deduplicate(`${project}:durable-agent-revision:${task.id}:${attempts.length}`,
       digest(generated.sql), () => {
         const rev = store.create("revision", project, { sql: generated.sql.trim(), contextId: task.contextId,
           source: task.mode, author: task.submittedBy, ...(task.fundPreparation?{fundPreparation:task.fundPreparation}:{}),
-          ...(fundSqlGeneration ? {fundSqlGeneration} : {}), ...repairComparisonAttribution(task),...clarificationAttribution(task), hash: createHash("sha256").update(generated.sql.trim()).digest("hex") });
+          ...(fundSqlGeneration ? {fundSqlGeneration} : {}), ...(holdingsSqlGeneration ? {holdingsSqlGeneration} : {}),
+          ...repairComparisonAttribution(task),...clarificationAttribution(task), hash: createHash("sha256").update(generated.sql.trim()).digest("hex") });
         if(requirements)store.update('revision',rev.id,project,{requirementBinding:sqlRequirementBinding(bindSqlRequirementRevision(requirements,rev))});
         change(task, { ...completedPatch, stage: "READY_FOR_RUN", sql: rev.sql, revisionId: rev.id,
           ...(requirements?{requirements:bindSqlRequirementRevision(requirements,rev)}:{}),
@@ -400,6 +414,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
       const rev = store.get("revision", task.revisionId, project);
       if (!rev) throw fail(409, "AGENT_REVISION_MISSING", "任务代码版本缺失");
       if (task.fundPreparation) assertFundRevision(task, rev);
+      holdingsSqlGenerationForRevision(task, rev);
       store.deduplicate(`${project}:durable-agent-run:${task.id}:${task.attempts.length}`,
         digest({ revisionId: rev.id, hash: rev.hash }), () => {
           assertRunBudget();
@@ -424,7 +439,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     if (!run || run.agentTaskId !== task.id) throw fail(409, "AGENT_RUN_LINK_INVALID", "运行批次关联不一致");
     // Reconcile reads an existing receipt before considering a resubmission.
     // This also recovers a completed job after its submission deadline elapsed.
-    const guarded=task.clarification||task.fundPreparation?{read:(...a)=>runner.read(...a),submit:p=>{
+    const guarded=task.clarification||task.fundPreparation||task.holdingsSqlProtocol?{read:(...a)=>runner.read(...a),submit:p=>{
       const current=get(task.id);
       if (task.clarification) assertSqlClarificationTask(current,{store,project});
       if (task.fundPreparation) {
@@ -435,12 +450,18 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         if (current.fundSqlProtocol && JSON.parse(p.job.body).sql !== current.sql)
           throw fail(409, "FUND_SQL_GENERATION_CHANGED", "原执行任务的 SQL 与保存版本不一致");
       }
+      if (task.holdingsSqlProtocol) {
+        holdingsSqlGenerationForRevision(current,store.get("revision",run.revisionId,project));
+        if (JSON.parse(p.job.body).sql !== current.sql)
+          throw fail(409, "HOLDINGS_SQL_GENERATION_CHANGED", "原执行任务的 SQL 与保存版本不一致");
+      }
       return runner.submit(p);
     }}:runner;
     if (task.fundPreparation) {
       if (!isDeepStrictEqual(run.fundPreparation,task.fundPreparation)) throw fundPreparationChanged();
       assertFundRevision(task, store.get("revision",run.revisionId,project));
     }
+    holdingsSqlGenerationForRevision(task, store.get("revision",run.revisionId,project));
     try{run = await reconcileDurableDevelopment(run, { runner:guarded, store, project, persist, contextIds:family.contextIds,
       contractId:family.id, agentSubmissionTrigger:trigger });}
     catch(cause){if(!String(cause.code??'').startsWith('CLARIFICATION_'))throw cause;

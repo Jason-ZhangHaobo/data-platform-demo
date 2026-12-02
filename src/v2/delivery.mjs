@@ -6,10 +6,11 @@ import { createFundTestSql, fundAgentAttributionKind, fundAgentDeliveryAttributi
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, lstatSync } from "node:fs";
 import { resolve, join } from "node:path";
-import { getContext, validationContractId, validationFamilyForContext } from "./context.mjs";
+import { getContext, otherHoldingsScope, validationContractId, validationFamilyForContext } from "./context.mjs";
 import { validationWithoutRawComparisons } from "./validation-details.mjs";
 import {checkedAssistedDevelopmentReference} from './assisted-development-reference.mjs';
-import {frozenSqlRequirements,sqlRequirementBinding,validateFrozenSqlRequirements} from './sql-requirements.mjs';
+import {frozenSqlRequirements,holdingsSqlGenerationForRevision,sqlRequirementBinding,validateFrozenSqlRequirements} from './sql-requirements.mjs';
+import {verifiedHoldingsSqlGeneration} from './holdings-sql-stages.mjs';
 import { assertSyncSqlOutputSchema, syncSqlContractId, syncSqlContextId, syncSqlDeliverySource, syncSqlRowsMatch, validateSyncSqlDeliveryContext } from "./sync-sql-input.mjs";
 import { checkedDeliveryDerivation } from "./agent-context-derivation.mjs";
 import {deliverySourceExecutionIssue,supportedDeliverySparkVersion} from './delivery-source-evidence.mjs';
@@ -176,6 +177,7 @@ export function createDeliveryPackage({
   const context = syncContext ?? getContext(revision.contextId);
   if (!context) throw fail("输入上下文不存在");
   const requirements=frozenSqlRequirements({agent: syncInput?.developmentMode === "MANUAL" ? undefined : agent,run,revision});
+  const holdingsCompilation=holdingsSqlGenerationForRevision(agent,revision);
   if(distribution&&revision.source==='LIVE_MODEL'&&!requirements)throw fail("分布Agent交付缺少当前版本的冻结需求依据");
   if(calendarSelection!==undefined&&run.isolation==='FUNCTION_PROCESS')throw fail('公告日历选择当前仅在本机新交付中支持');
   const calendar = calendarSelection===undefined ? {
@@ -270,6 +272,7 @@ export function createDeliveryPackage({
       ...(fund ? { fundLookthrough: fundDeliveryBinding(context.id) } : {}),
       ...(distribution?{outputContract:distributionDeliveryBinding(context.id)}:{}),
       ...(requirements?{requirement:sqlRequirementBinding(requirements)}:{}),
+      ...(holdingsCompilation ? {holdingsCompilation} : {}),
       ...(fundAgent ? { attribution: fundAgent } : {}),
       ...(revision.sourceAttribution?.kind==='ENGINEER_ASSISTED'?{attribution:{kind:'ENGINEER_ASSISTED',originAgentTaskId:revision.sourceAttribution.originAgentTaskId,
         actorId:revision.sourceAttribution.actorId,agentIndependentE2E:false,...(reference?{developmentReference:reference}:{})}}:{}),
@@ -360,6 +363,7 @@ export function validateDeliveryPackage(bundle, expectedDigest) {
       ...(source?.derivation === undefined ? [] : ["derivation"]),
       ...(source?.attribution === undefined ? [] : ["attribution"]),
       ...(source?.requirement === undefined ? [] : ["requirement"]),
+      ...(source?.holdingsCompilation === undefined ? [] : ["holdingsCompilation"]),
       ...(source?.outputContract === undefined ? [] : ["outputContract"]),
       ...(source?.fundDevelopment === undefined ? [] : ["fundDevelopment"]),
       ...(source?.fundLookthrough === undefined ? [] : ["fundLookthrough"]),
@@ -495,6 +499,11 @@ export function validateDeliveryPackage(bundle, expectedDigest) {
   if (fund && resolveDeliverySchedule({ schedule, calendar }, fundRehearsalAt(source.contextId)).businessDate !== fixtures.context.businessDate)
     throw fail("基金演练日历与登记交易日不一致");
   const requirements=validateFrozenSqlRequirements(proof.requirements,source.requirement,source,bundle.files['main.sql']);
+  if(source.holdingsCompilation!==undefined &&
+    (source.attribution!==undefined||syncInput||!otherHoldingsScope(source.contextId)||
+     source.holdingsCompilation?.sqlHash!==source.sqlHash||
+     !verifiedHoldingsSqlGeneration(source.holdingsCompilation,bundle.files['main.sql'],requirements?.basis)))
+    throw fail("持仓明细无法还原该交付包的 SQL");
   return {
     source,
     schedule,

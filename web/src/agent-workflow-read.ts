@@ -29,6 +29,7 @@ export type Workflow = {
  eventDrivenRehearsal?:true;
  localFundRehearsalResume?:true;
  fundSqlReview?:FundSqlReview;
+ holdingsSqlReview?:{revisionId:string;positionRowsSql:string};
  invitedRehearsalEvidence?:'VERIFIED'|'FAILED'|'PENDING'|'UNCONFIRMED';
  backgroundRehearsalAvailable?:true;
  fileReview?:FileReview;
@@ -150,6 +151,7 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
   try{checkedAgentCalendarSource(r.taskId as string,cp.source as CalendarSource);}catch{throw bad();}
  }
  const d=value.delivery,b=value.package,v=value.verification;
+ if(value.holdingsSqlReview!==undefined)throw bad(); // Derived only from the checked package.
  if(value.fundSqlReview!==undefined&&!record(b))throw bad();
  if(record(d)&&d.recoveredFromStoredVerification!==undefined&&
   (d.recoveredFromStoredVerification!==true||p.scope!=="LOCAL_TEST_RELEASE"||selection.manual||
@@ -162,6 +164,7 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
  if(selection.preparationRequestId!==undefined&&(!record(pending)||pending.requestId!==selection.preparationRequestId))throw bad();
  if(selection.deliveryId!==undefined&&(!id(selection.deliveryId)||!record(d)||d.id!==selection.deliveryId))throw bad();
  let signedFund=false,nativeSync=false;
+ let holdingsSqlReview:Workflow['holdingsSqlReview'];
  if(d!==undefined){
   if(!record(d)||!id(d.id)||!Number.isSafeInteger(d.version)||Number(d.version)<1||!['QUEUED','RUNNING','SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(String(d.status))||typeof d.stage!=='string'||!d.stage||
    !['mode','error'].every(k=>optional(d[k],text))||!['packageId','verificationId'].every(k=>optional(d[k],id))||!optional(d.packageDigest,hash)||
@@ -232,6 +235,17 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
     basisDigest!==await digest(JSON.stringify(basis))||await digest(requirements.request)!==(basis as Record<string,unknown>).requestDigest)throw bad();
    if(requirements.clarification){const {digest:cd,...content}=requirements.clarification;if(cd!==await digest(canonical(content)))throw bad();}
   }
+  const holdings=source.holdingsCompilation;
+  if(holdings!==undefined){
+   if(!requirements||selection.manual||selection.fundPreparation||source.attribution!==undefined||source.syncInput!==undefined||
+    !record(holdings)||Object.keys(holdings).length!==4||holdings.protocol!=='shuduo-holdings-sql-stages/v1'||
+    holdings.basisDigest!==requirements.basis.digest||holdings.sqlHash!==source.sqlHash||
+    typeof holdings.positionRowsSql!=='string'||holdings.positionRowsSql.length>1200||
+    !['securities-assets-five-fixtures-2026-09-14','securities-stock-cash-five-fixtures-v1'].includes(String(source.validationContractId)))throw bad();
+   const projection=holdings.positionRowsSql.trim().replace(/;$/,'').trimEnd();
+   if(!projection||!(files['main.sql'] as string).includes(`model_position_rows AS (\n  ${projection}\n),`))throw bad();
+   holdingsSqlReview={revisionId:source.revisionId as string,positionRowsSql:holdings.positionRowsSql};
+  }
  }
  if(record(d)&&(d.packageId!==undefined&&b===undefined||d.verificationId!==undefined&&v===undefined||d.status==='SUCCEEDED'&&(b===undefined||v===undefined)))throw bad();
  const rehearsalEvidence=value.invitedRehearsalEvidence;
@@ -266,5 +280,5 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
    !record(b)||!record(v)||f.packageId!==b.id||f.packageDigest!==b.digest||f.verificationId!==v.id||v.status!=='SUCCEEDED')throw bad();
  }
  if(frozen&&!record(b))throw bad();
- return value as Workflow;
+ return holdingsSqlReview?{...value as Workflow,holdingsSqlReview}:value as Workflow;
 }

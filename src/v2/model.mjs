@@ -1,6 +1,6 @@
 import {distributionMetadataForContext} from './output-contract-metadata.mjs';
 import { compileDistributionRows, distributionRowsInstruction } from "./distribution-sql-stages.mjs";
-import { compileHoldingsRows, holdingsPositionFields } from "./holdings-sql-stages.mjs";
+import { compileHoldingsRows, compileHoldingsSqlGeneration, holdingsPositionFields, holdingsSqlStagesProtocol } from "./holdings-sql-stages.mjs";
 import { validationContractId as holdingsValidationContractId } from "./context.mjs";
 import {fundRequirementScope, fundConstraintLabels} from "./fund-requirement-contract.mjs";
 import { compileFundSqlStages, fundSqlStagesInstructions, fundSqlStagesProtocol, fundSqlStagesSchema } from "./fund-sql-stages.mjs";
@@ -125,7 +125,7 @@ export async function generateAgentIntent(
   return { route, model: settings.model, usage: payload?.usage ?? {}, mode: "LIVE_MODEL" };
 }
 export async function generateSql(
-  { message, context, currentSql, error, repairFeedback, repairComparison, clarification, fundBasisDigest, fundSqlProtocol, previousFundStages, outputColumns, signal, remainingBudget },
+  { message, context, currentSql, error, repairFeedback, repairComparison, clarification, fundBasisDigest, fundSqlProtocol, previousFundStages, holdingsSqlProtocol, outputColumns, signal, remainingBudget },
   env = process.env,
   fetchImpl = fetch,
 ) {
@@ -179,7 +179,12 @@ export async function generateSql(
     env.V2_SQL_MODEL_USE_JSON_SCHEMA === "true" && ["127.0.0.1", "[::1]"].includes(base.hostname);
   const stagedDistributionSql = Boolean(distribution && localStructuredSql);
   const registeredHoldings = stockPositionsOnly || requirementBasis.validationContractId === holdingsValidationContractId;
-  const stagedHoldingsSql = localStructuredSql && registeredHoldings &&
+  if (holdingsSqlProtocol !== undefined && (!registeredHoldings || holdingsSqlProtocol !== holdingsSqlStagesProtocol)) {
+    failureCode = "MODEL_HOLDINGS_PROTOCOL_INVALID";
+    throw new Error("持仓 SQL 协议与登记口径不一致");
+  }
+  const invitedHoldings = holdingsSqlProtocol === holdingsSqlStagesProtocol;
+  const stagedHoldingsSql = invitedHoldings || localStructuredSql && registeredHoldings &&
     (env.V2_LOCAL_HOLDINGS_SQL_STAGES === "true" || stockPositionsOnly && env.V2_LOCAL_STOCK_CASH_SQL_STAGES === "true");
   const holdingsScope = stockPositionsOnly ? "股票持仓＋可用现金" : "全品类持仓＋可用现金";
   const stagedPositionRowsSql = stagedDistributionSql || stagedHoldingsSql;
@@ -371,7 +376,7 @@ export async function generateSql(
       body: JSON.stringify({
         model: settings.model,
         ...settings.requestOptions,
-        ...(env.V2_SQL_MODEL_USE_JSON_SCHEMA === "true" && { response_format: sqlResponseFormat(requirementBasis, stagedFundSql, stagedPositionRowsSql) }),
+        ...((env.V2_SQL_MODEL_USE_JSON_SCHEMA === "true" || invitedHoldings) && { response_format: sqlResponseFormat(requirementBasis, stagedFundSql, stagedPositionRowsSql) }),
         temperature: 0.1,
         max_tokens: limit,
         messages,
@@ -407,7 +412,9 @@ export async function generateSql(
     throw new Error("持仓结构化响应不应包含额外 SQL");
   const compiledDistribution = stagedDistributionSql && needsSql ?
     compileDistributionRows(generated.positionRowsSql, distribution.dimension) : undefined;
-  const compiledHoldings = stagedHoldingsSql && needsSql ? compileHoldingsRows(generated.positionRowsSql, { stockOnly: stockPositionsOnly }) : undefined;
+  const holdingsGeneration = invitedHoldings && needsSql ? compileHoldingsSqlGeneration(generated.positionRowsSql, requirementBasis) : undefined;
+  const compiledHoldings = holdingsGeneration?.sql ?? (stagedHoldingsSql && needsSql
+    ? compileHoldingsRows(generated.positionRowsSql, { stockOnly: stockPositionsOnly }) : undefined);
   const sql = compiled?.sql ?? compiledDistribution ?? compiledHoldings ?? (stagedPositionRowsSql ? null : generated.sql);
   if (needsSql && (typeof sql !== "string" || sql.length < 6 || sql.length > 20000))
     throw new Error("模型 SQL 不符合长度要求");
@@ -420,6 +427,7 @@ export async function generateSql(
     usage: payload.usage ?? {},
     mode: "LIVE_MODEL",
     ...(compiled ? { fundSqlGeneration: { ...compiled.source, stages: compiled.modelStages } } : {}),
+    ...(holdingsGeneration ? { holdingsSqlGeneration: holdingsGeneration.generation } : {}),
     requirementProtocol:sqlRequirementProtocol,requirement:generated.requirement,
   };
   } catch (cause) {

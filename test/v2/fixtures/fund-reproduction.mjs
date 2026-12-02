@@ -3,10 +3,18 @@ import { resolve } from "node:path";
 import { runtimeConfig } from "../../../src/v2/spark.mjs";
 
 export function fundLoopbackReproduction(env = process.env) {
-  const configPath = env.SHUDUO_TEST_FUND_MODEL_CONFIG;
-  const outputPath = env.SHUDUO_TEST_FUND_OUTPUT_DIR;
+  return loopbackReproduction(env, "FUND");
+}
+
+export function holdingsLoopbackReproduction(env = process.env) {
+  return loopbackReproduction(env, "HOLDINGS");
+}
+
+function loopbackReproduction(env, scope) {
+  const configPath = env[`SHUDUO_TEST_${scope}_MODEL_CONFIG`];
+  const outputPath = env[`SHUDUO_TEST_${scope}_OUTPUT_DIR`];
   if (configPath === undefined && outputPath === undefined) return;
-  const invalid = () => new Error("LOCAL_FUND_REPRODUCTION_CONFIG_INVALID");
+  const invalid = () => new Error(`LOCAL_${scope}_REPRODUCTION_CONFIG_INVALID`);
   if (!configPath || !outputPath) throw invalid();
   let model, baseUrl, apiKey;
   try {
@@ -26,9 +34,9 @@ export function fundLoopbackReproduction(env = process.env) {
   } catch {
     throw invalid();
   }
-  if (!runtimeConfig(env).available) throw new Error("LOCAL_FUND_REPRODUCTION_SPARK_UNAVAILABLE");
+  if (!runtimeConfig(env).available) throw new Error(`LOCAL_${scope}_REPRODUCTION_SPARK_UNAVAILABLE`);
   const outputDir = resolve(outputPath);
   // An existing record is never overwritten by another run.
   mkdirSync(outputDir, { mode: 0o700 });
-  return { model, baseUrl, apiKey, outputDir };
+  return { model, baseUrl, apiKey, outputDir, scope };
 }

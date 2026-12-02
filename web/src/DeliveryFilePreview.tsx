@@ -1,11 +1,13 @@
 import React, { useState } from "react";
 import { Download, FileText } from "lucide-react";
 import { deliveryFilePresentation } from "./delivery-presentation";
+import type { Workflow } from "./agent-workflow-read";
 
-export function DeliveryFilePreview({ bundle, current, onDownload }: {
+export function DeliveryFilePreview({ bundle, current, onDownload, holdingsSqlReview }: {
   bundle: { id: string; digest: string; files: Record<string, string> };
   current: boolean;
   onDownload: (name: string, value: string) => void;
+  holdingsSqlReview?: Workflow["holdingsSqlReview"];
 }) {
   const [selected, setSelected] = useState("schedule.json");
   const [notice, setNotice] = useState("");
@@ -25,5 +27,11 @@ export function DeliveryFilePreview({ bundle, current, onDownload }: {
       </> : <p className="agent-dev-empty">该交付包没有可预览的文件；请先核对交付记录，不会自动重新计算。</p>}</div>
     </div>
     <details className="delivery-version-details"><summary>版本与来源标识</summary><dl><dt>交付包编号</dt><dd>{bundle.id}</dd><dt>完整包摘要</dt><dd>{bundle.digest}</dd></dl><small>标识用于对照来源；显示摘要本身不代表已完成完整性校验或发布审批。</small></details>
+    {holdingsSqlReview && <details className="delivery-version-details">
+      <summary>模型生成的持仓明细 SQL</summary>
+      <p>平台按登记口径加入顾问范围、交易日、去重和现金汇总。可在同包 main.sql 中核对完整查询。</p>
+      <small>原代码版本 {holdingsSqlReview.revisionId}</small>
+      <pre className="agent-delivery-file" tabIndex={0} aria-label="持仓明细 SQL">{holdingsSqlReview.positionRowsSql}</pre>
+    </details>}
   </section>;
 }
