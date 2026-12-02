@@ -10,6 +10,8 @@ import {
 } from "../../src/v2/ingestion.mjs";
 import { createV2Server } from "../../src/v2/server.mjs";
 import { runV2Cli } from "../../bin/shuduo.mjs";
+import { handleV2Mcp } from "../../bin/shuduo-mcp.mjs";
+import { V2Client } from "../../src/v2/client.mjs";
 
 const csv =
   "position_id,client_id,security_code,asset_class,industry,market_value,trade_date\n" +
@@ -176,6 +178,20 @@ test("contract API assesses, versions and checks a real synthetic securities ass
       0,
     );
     assert.equal(JSON.parse(output[0]).currentVersion.versionNumber, 3);
+    const proposed = accepted.body.currentVersion.fields.filter(field => field.name !== "market_value");
+    const fieldsFile = join(root, "proposed-fields.json");
+    writeFileSync(fieldsFile, JSON.stringify(proposed));
+    const cliResult = [];
+    assert.equal(await runV2Cli(["contracts", "assess", "--id", created.body.id, "--fields-file", fieldsFile],
+      { SHUDUO_V2_API_BASE_URL: base }, { output: value => cliResult.push(value), error: value => cliResult.push(value) }), 0);
+    const cliAssessment = JSON.parse(cliResult[0]);
+    assert.equal(cliAssessment.status, "BREAKING");
+    assert.deepEqual(cliAssessment.fieldImpact.changedFields, ["market_value"]);
+    const mcp = JSON.parse(await handleV2Mcp({ id: 1, method: "tools/call", params: {
+      name: "contract_assess", arguments: { contractId: created.body.id, fields: proposed },
+    }}, { client: new V2Client({ baseUrl: base }) }));
+    assert.deepEqual(mcp.result.structuredContent.fieldImpact, cliAssessment.fieldImpact);
+    assert.equal((await request(base, `/contracts/${created.body.id}`)).body.currentVersion.versionNumber, 3);
   } finally {
     await new Promise((resolve) => app.server.close(resolve));
     landingStore.close();

@@ -300,6 +300,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo contracts show --id CONTRACT_ID
   shuduo contracts create --name 名称 --code positions_contract --asset-id landing:raw_positions --compatibility BACKWARD --owner 负责人 --description "契约说明"
   shuduo contracts assess-current --id CONTRACT_ID
+  shuduo contracts assess --id CONTRACT_ID --fields-file fields.json [--request-id UUID]
   shuduo contracts apply-version --id CONTRACT_ID --assessment-id ASSESSMENT_ID [--acknowledge-breaking]
   shuduo contracts check --id CONTRACT_ID
   shuduo contracts service-gates --service-id SERVICE_ID [--version-id VERSION_ID]
@@ -1659,6 +1660,16 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         `/contracts/${encodeURIComponent(required(parsed.options, "id"))}/assess`,
         { method: "POST", body: {} },
       );
+    else if (resource === "contracts" && action === "assess") {
+      const file = required(parsed.options, "fields_file"), info = lstatSync(file);
+      if (!info.isFile() || info.size === 0 || info.size > 65536) throw Error("请选择小于 64 KiB 的字段 JSON 数组文件");
+      const fields = JSON.parse(readFileSync(file, "utf8"));
+      if (!Array.isArray(fields)) throw Error("字段文件须包含 JSON 数组");
+      result = await client.request(`/contracts/${encodeURIComponent(required(parsed.options, "id"))}/assess`, {
+        method: "POST", body: { fields },
+        ...(parsed.options.request_id !== undefined && { idempotencyKey: required(parsed.options, "request_id") }),
+      });
+    }
     else if (resource === "contracts" && action === "apply-version")
       result = await client.request(
         `/contracts/${encodeURIComponent(required(parsed.options, "id"))}/versions`,
