@@ -7180,6 +7180,7 @@ kbd {
 }
 .ops-workbench-v2 {
   display: grid;
+  grid-template-columns: minmax(0,1fr);
   gap: 14px;
   max-width: 1200px;
   min-width: 0;
@@ -8236,6 +8237,14 @@ kbd {
 .ops-live-table-v2 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
 .ops-live-table-v2 td, .ops-live-table-v2 th { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .ops-live-table-v2 small { display: block; margin-top: 3px; font-weight: 400; }
+.ops-batch-lineage-v2 .asset-column-lineage-v2 > header { justify-content: flex-start; align-items: center; }
+@media (max-width: 700px) {
+  .ops-batch-lineage-v2 .column-lineage-table-v2 :is(table,tbody) { display: block; }
+  .ops-batch-lineage-v2 .column-lineage-table-v2 thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ops-batch-lineage-v2 .column-lineage-table-v2 tr { display: block; border-bottom: 1px solid var(--border); padding-block: 8px; }
+  .ops-batch-lineage-v2 .column-lineage-table-v2 td:nth-child(n) { display: block; min-width: 0; padding: 3px 4px; border-bottom: 0; }
+  .ops-batch-lineage-v2 .column-lineage-table-v2 td:nth-child(n)>code { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
 .ops-live-links-v2 { display: flex; flex-wrap: wrap; gap: 8px; }
 .ops-live-case-review-v2 { white-space: nowrap; margin-bottom: 4px; }
 .ops-live-case-expectation-v2 { background: #f4f8f3; }

@@ -1,6 +1,8 @@
 import {privateReleasePendingLabel} from "../../src/v2/private-release-stage.mjs";
 import {serviceHandoffLocation, serviceSourceFromLocation} from "./service-source-binding.ts";
 import {serviceBatchFromLocation} from "./service-batch-scope.ts";
+import {publicationHistoryPath} from "../../src/v2/publication-request.mjs";
+import {checkedAgentPublication} from "./agent-delivery-evidence-read.ts";
 
 type MonitorTarget = {
   taskId: string;
@@ -153,4 +155,19 @@ export async function readOpsPublication(api: Reader, target: MonitorTarget) {
   });
   return {status:release.status, health:release.health, batches, source, ...(release.fundBusinessDate?{fund:true}:{}),
     ...(savedHealthy ? {monitoringVerified} : {}),...(failure?{failureSettlement:failure.status}:{})};
+}
+
+export async function readOpsBatchLineage(api: Reader,target: MonitorTarget,batchId:string) {
+  const {source}=target;
+  const batchIds=[target.firstBatchId,target.secondBatchId];
+  if(!valid(target)||!source||!batchIds.includes(batchId))throw Error("原批次字段来源未确认。");
+  const selector={sourceKind:"AGENT" as const,sourceRunId:source.runId,packageDigest:source.packageDigest,
+    verificationId:source.verificationId};
+  const history=checkedAgentPublication(await api<unknown>(publicationHistoryPath(target.taskId,{...selector,releaseId:target.releaseId})),
+    {taskId:target.taskId,scope:"PRIVATE_CLOUD_TEST",selector,releaseId:target.releaseId,requireRelease:true});
+  if(history.readMode!=="SAVED_HISTORY"||history.release?.sourceRevisionId!==target.revisionId||
+     history.release.reviewDigest!==source.reviewDigest||history.runs.length!==2||
+     !batchIds.every((id,index)=>history.runs.find(batch=>batch.sequence===index+1)?.id===id))
+    throw Error("字段来源与原发布版本或批次不一致。");
+  return history.runs.find(batch=>batch.id===batchId)?.fieldLineage;
 }

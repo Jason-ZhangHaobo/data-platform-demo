@@ -1930,10 +1930,11 @@ export function createV2Server(options = {}) {
         return { ...exposeValidationRecord(visible), ...(rehearsalOutputSchema ? { rehearsalOutputSchema } : {}) };
       };
       const exposeReleaseRun = item => {
-        const { scheduledOutputSchema: storedSchema, ...visible } = protectedDeliveryPayload(item);
+        const { scheduledOutputSchema: storedSchema, columnLineage, ...visible } = protectedDeliveryPayload(item);
         const scheduledOutputSchema = syncSqlScheduledSchemaDetails({ store, project:PROJECT, run:item,
           enabled:syncSqlLocal, timeUnitMs:releaseTimeUnitMs });
-        return { ...expose(visible), ...(scheduledOutputSchema ? { scheduledOutputSchema } : {}) };
+        return { ...expose(visible), ...(local && columnLineage ? {columnLineage} : {}),
+          ...(scheduledOutputSchema ? { scheduledOutputSchema } : {}) };
       };
       const workflowDeliveryEvidence = delivery => {
         const bundle = delivery?.packageId ? get("delivery_package", delivery.packageId) : undefined;
