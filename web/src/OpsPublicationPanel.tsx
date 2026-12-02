@@ -1,6 +1,7 @@
 import {lazy, Suspense, useEffect, useRef, useState} from "react";
-import {opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsPublication} from "./ops-publication";
+import {opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication} from "./ops-publication";
 const OpsBatchReportPanel = lazy(async () => ({default:(await import("./OpsBatchReportPanel")).OpsBatchReportPanel}));
+const SqlColumnLineagePanel = lazy(async () => ({default:(await import("./SqlColumnLineagePanel")).SqlColumnLineagePanel}));
 
 type Api = <T>(path: string) => Promise<T>;
 type Evidence = Awaited<ReturnType<typeof readOpsPublication>>;
@@ -18,6 +19,9 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   const [revision, setRevision] = useState(0);
   const key = JSON.stringify([location, revision]);
   const [response, setResponse] = useState<{key:string; evidence?:Evidence}>();
+  const [selected,setSelected]=useState<{key:string;id:string}>();
+  const [lineage,setLineage]=useState<{selection:NonNullable<typeof selected>;value?:Awaited<ReturnType<typeof readOpsBatchLineage>>;failed?:true}>();
+  const lineageRequest=useRef<NonNullable<typeof selected>|undefined>(undefined);
   const current = response?.key === key ? response : undefined;
   const request = useRef(api);
   request.current = api;
@@ -33,7 +37,19 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   if (target === undefined) return null;
   const evidence = current?.evidence;
   const publication = target && evidence?.source ? {...target,source:evidence.source} : undefined;
+  const activeSelection=selected?.key===key?selected:undefined;
+  const activeLineage=lineage?.selection===activeSelection?lineage:undefined;
   const report = evidence?.batches.find(batch => batch.id === target?.reportBatchId);
+  const viewLineage=(id:string)=>{
+    if(!publication)return;
+    const selection={key,id};
+    lineageRequest.current=selection;
+    setSelected(selection);
+    void readOpsBatchLineage(request.current,publication,id).then(
+      value=>{if(lineageRequest.current===selection)setLineage({selection,value});},
+      ()=>{if(lineageRequest.current===selection)setLineage({selection,failed:true});},
+    );
+  };
   return <section id={agent?"agent-publication-history":"ops-exact-publication"} className="ops-live-evaluation-v2" aria-labelledby="ops-exact-publication-title">
     <header>
       <div><h3 id="ops-exact-publication-title">{agent?"原任务的发布证据":"原发布批次"}</h3><p>私有测试记录 · 只读核对同一发布与代码版本</p></div>
@@ -56,6 +72,20 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
             </tr>)}</tbody>
           </table>
         </div>
+        {publication&&<div className="agent-delivery-actions">
+          {evidence.batches.map(({id,status,sequence})=>status==="SUCCEEDED"&&id&&
+            <button type="button" className="button" key={id} aria-pressed={activeSelection?.id===id} onClick={()=>viewLineage(id)}>
+              查看第 {sequence} 批字段来源
+            </button>)}
+        </div>}
+        {activeSelection&&<section className="ops-batch-lineage-v2" aria-label="所选批次字段来源">
+          {!activeLineage ?
+            <p role="status">正在核对所选批次的字段来源…</p> :
+           activeLineage.failed ? <p role="alert">原批次的字段来源暂未确认。可重新读取。</p> :
+           activeLineage.value ? <Suspense fallback={<p role="status">正在加载字段来源…</p>}>
+             <SqlColumnLineagePanel items={[activeLineage.value]}/>
+           </Suspense> : <p role="status">此批尚未保存字段来源。</p>}
+        </section>}
         <p>发布 {label(evidence.status)} · 监控 {evidence.monitoringVerified===false?"原记录待核对":label(evidence.health)}</p>
         {evidence.monitoringVerified&&<p role="status">两个原批次的调度与监控记录已核对。</p>}
         {evidence.failureSettlement && <p role="status">{evidence.failureSettlement==="CONFIRMED"

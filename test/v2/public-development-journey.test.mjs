@@ -40,7 +40,7 @@ import { runConsumerAcceptance } from '../../scripts/verify-service-consumer.mjs
 import { computeManifestDigest, validateDeliveryPackage } from '../../src/v2/delivery.mjs';
 import { cloudV3PhaseAttribution } from '../../src/v2/cloud-v3-phase-attribution.mjs';
 import { createCloudPublication } from '../../src/v2/cloud-publication.mjs';
-import { batchServiceHistoryTarget, opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsPublication } from '../../web/src/ops-publication.ts';
+import { batchServiceHistoryTarget, opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication } from '../../web/src/ops-publication.ts';
 import { checkedAgentPublication, checkedAgentConsumption, checkedBatchConsumption, checkedExactPublicationReceipt } from '../../web/src/agent-delivery-evidence-read.ts';
 import { serviceEvidencePath } from '../../web/src/service-source-binding.ts';
 import { checkedAgentWorkflow, checkedCloudPublicationPreflight } from '../../web/src/agent-workflow-read.ts';
@@ -2027,6 +2027,17 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     alteredLineage.runs[0].fieldLineage.runId=batchIds[1];
     assert.equal(checkedAgentPublication(alteredLineage,lineageSelection).runs[0].fieldLineage,undefined);
     assert.ok(checkedAgentPublication(alteredLineage,lineageSelection).runs[1].fieldLineage);
+    const target={taskId:created.body.id,releaseId,revisionId:traced.release.sourceRevisionId,
+      firstBatchId:batchIds[0],secondBatchId:batchIds[1],source:{runId:traced.release.sourceRunId,
+        packageDigest:bundle.digest,verificationId,reviewDigest:traced.release.reviewDigest}};
+    const paths=[];
+    const read=async path=>{paths.push(path);return (await f.call(path)).body;};
+    assert.deepEqual(await readOpsBatchLineage(read,target,batchIds[1]),traced.runs[1].fieldLineage);
+    assert.deepEqual(paths,[historyPath+'&releaseId='+releaseId]);
+    await assert.rejects(readOpsBatchLineage(async()=>completedHistory.body,{...target,firstBatchId:batchIds[1],secondBatchId:batchIds[0]},batchIds[0]),/批次不一致/);
+    const genericBatch=await f.call('/release/runs/'+batchIds[1]);
+    assert.equal(genericBatch.status,200);
+    assert.equal(genericBatch.body.columnLineage,undefined);
     assert.equal(completedHistory.status,200,completedHistory.body.message);
     assert.equal(completedHistory.body.monitoringVerified,true);
     assert.deepEqual(completedHistory.body.runs.map(run=>run.id),batchIds);
