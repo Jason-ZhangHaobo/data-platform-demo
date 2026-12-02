@@ -2061,6 +2061,9 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal((await f.call('/releases/'+releaseId)).body.monitoringEvidence.status,'UNCONFIRMED');
   await cli('v3-consumption',['--batch-id',batchIds[0],'--out-file',join(f.directory,'wrong-worker-source.json')],1);
   assert.equal(existsSync(join(f.directory,'wrong-worker-source.json')),false);
+  const pairFile=join(f.directory,'original-batch-pair.json');
+  await cli('v3-consumption',['--all-batches','--out-file',pairFile],1);
+  assert.equal(existsSync(pairFile),false);
   assert.equal(readFileSync(checkpoint,'utf8'),beforeUsage);
   assert.deepEqual(f.queueCounts(),queueBeforeReadback);
   f.store.update('release_run',batchIds[0],PROJECT,{workerResultDigest:firstResult.workerResultDigest});
@@ -2090,6 +2093,25 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.deepEqual(saved().outcomes[0].actions.publication.scheduledBatches,scheduledBatches);
   assert.deepEqual(requests,[['GET','/auth/session'],['GET',receiptPath],['GET','/status']]);
   const afterMonitored=readFileSync(checkpoint,'utf8');
+  if(cashChange){
+    const paired=await cli('v3-consumption',['--all-batches','--out-file',pairFile]);
+    assert.equal(paired.status,'CONSUMPTION_SOURCES_READY');
+    assert.deepEqual(paired.batchIds,batchIds);
+    assert.equal(requests.length,3);
+    assert.ok(requests.every(([method])=>method==='GET'));
+    const pair=JSON.parse(readFileSync(pairFile,'utf8'));
+    assert.equal(pair.protocol,'shuduo-service-consumer-source-pair/v1');
+    assert.equal(pair.releaseId,releaseId);
+    assert.deepEqual(pair.sources.map(entry=>entry.sourceReleaseRunId),batchIds);
+    assert.ok(pair.sources.every(entry=>entry.releaseId===releaseId&&
+      entry.revisionId===current.revisionId&&entry.packageDigest===bundle.digest));
+    assert.equal(statSync(pairFile).mode&0o777,0o600);
+    await cli('v3-consumption',['--all-batches','--out-file',pairFile],1);
+    assert.deepEqual(requests,[]);
+    await cli('v3-consumption',['--all-batches','--batch-id',batchIds[0],'--out-file',join(f.directory,'ambiguous-batch-pair.json')],1);
+    assert.deepEqual(requests,[]);
+    assert.equal(readFileSync(checkpoint,'utf8'),afterMonitored);
+  }
   const consumptionHandoff=await cli('v3-reconcile');
   assert.equal(consumptionHandoff.step,'CONSUMPTION');
   assert.equal(consumptionHandoff.status,'HANDOFF_REQUIRED');
