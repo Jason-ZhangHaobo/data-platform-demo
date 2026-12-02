@@ -7,6 +7,7 @@ import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import mysql from "mysql2/promise";
 import { LocalArtifactStore } from "../src/v2/artifact-store.mjs";
 import { AuthManager } from "../src/v2/auth.mjs";
 import { startCloudV2Listener } from "../src/v2/cloud-server.mjs";
@@ -18,6 +19,7 @@ import { OssDataStateBackend } from "../src/v2/oss-data-state-backend.mjs";
 import { PROJECT } from "../src/v2/request-scope.mjs";
 import { readServiceDraftRequest, serviceDraftRequestPath } from "../src/v2/service-draft-request.mjs";
 import { readServiceSwitchRequest, serviceSwitchRequestPath } from "../src/v2/service-switch-request.mjs";
+import { readPersistedWriters } from "./read-persisted-writers.mjs";
 
 const fixtureFile = fileURLToPath(import.meta.url);
 const ownerEmail = "metadata-owner@example.invalid";
@@ -175,7 +177,7 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     V2_MYSQL_PASSWORD: mysqlPassword, V2_MYSQL_CONNECT_ATTEMPTS: "1" };
   const root = await mkdtemp(join(tmpdir(), "shuduo-mysql-metadata-"));
   const objects = join(root, "objects");
-  let instance, inspector, bootCount = 0;
+  let instance, inspector, writerEvidenceReader, bootCount = 0;
   const instanceIds = new Set();
   try {
     await mkdir(objects);
@@ -183,6 +185,30 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     inspector = await MySqlMetadataBackend.open(env);
     const [[{ version }]] = await inspector.pool.query("SELECT VERSION() AS version");
     assert.match(version, /^8\./);
+    writerEvidenceReader = await mysql.createConnection({ host: env.V2_MYSQL_HOST, port: Number(env.V2_MYSQL_PORT),
+      database: env.V2_MYSQL_DATABASE, user: "shuduo_fixture_reader", password: process.env.SHUDUO_TEST_MYSQL_READER_PASSWORD });
+    const idleSnapshot = await inspector.load(PROJECT);
+    const idleWriters = await readPersistedWriters(writerEvidenceReader);
+    assert.equal(idleWriters.status, "NO_PENDING_RECORDS");
+    assert.equal(idleWriters.metadataRevision, idleSnapshot.revision);
+    const writerFixture = [
+      ["release_run", { status: "SCHEDULED" }],
+      ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
+      ["agent", { stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
+    ].map(([kind, data]) => ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
+    await inspector.compareAndSwap(PROJECT, idleSnapshot.revision,
+      { ...idleSnapshot.payload, documents: [...idleSnapshot.payload.documents, ...writerFixture] });
+    const pendingWriters = await readPersistedWriters(writerEvidenceReader);
+    assert.equal(pendingWriters.metadataRevision, idleSnapshot.revision + 1);
+    assert.equal(pendingWriters.status, "PENDING_RECORDS");
+    assert.equal(pendingWriters.scheduledBatches, 1);
+    assert.equal(pendingWriters.pending.remoteResults, 1);
+    assert.equal(pendingWriters.pending.modelResults, 1);
+    assert.doesNotMatch(JSON.stringify(pendingWriters), /synthetic|signedBody/);
+    assert.equal((await inspector.load(PROJECT)).revision, pendingWriters.metadataRevision);
+    await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision, idleSnapshot.payload);
+    writerEvidenceReader.destroy();
+    writerEvidenceReader = undefined;
     const metadataFailureSlug = "metadata-incomplete-draft", dataFailureSlug = "object-incomplete-draft";
     const refusedSnapshotId = "release-run:" + source.failedObjectBatchId;
     const orphanSnapshotId = "release-run:" + source.orphanObjectBatchId;
@@ -440,10 +466,12 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
       originalDraftReceiptVerified: true, lostXapiDraftResponseRecovered: true,
       lostServiceSwitchRecovered: true, laterServiceVersionPreserved: true, switchReceiptReadOnlyVerified: true,
       duplicateServiceSwitches: 0,
+      persistedWriterEvidenceVerified: true,
       realSparkRowsReused: true, dataTransport: "FILE_BACKED_OSS_PROTOCOL_FIXTURE" };
   } finally {
     try { await instance?.stop(); }
     finally {
+      writerEvidenceReader?.destroy();
       await inspector?.close();
       await rm(root, { recursive: true, force: true });
     }

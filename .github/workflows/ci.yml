@@ -100,6 +100,7 @@ jobs:
           CREATE USER 'shuduo_fixture_writer'@'127.0.0.1' IDENTIFIED BY '$writer_password';
           CREATE USER 'shuduo_fixture_metadata'@'127.0.0.1' IDENTIFIED BY '$metadata_password';
           GRANT SELECT ON \`shuduo\_ingestion\_test\`.* TO 'shuduo_fixture_reader'@'127.0.0.1';
+          GRANT SELECT ON \`shuduo\_metadata\_test\`.* TO 'shuduo_fixture_reader'@'127.0.0.1';
           GRANT CREATE, SELECT, INSERT, UPDATE, ALTER, DELETE ON shuduo_ingestion_test.fixture_holdings TO 'shuduo_fixture_writer'@'127.0.0.1';
           GRANT CREATE, SELECT, INSERT, UPDATE ON \`shuduo\_metadata\_test\`.* TO 'shuduo_fixture_metadata'@'127.0.0.1';
           GRANT CREATE, SELECT, INSERT, UPDATE ON \`shuduo\_agent\_publication\_test\`.* TO 'shuduo_fixture_metadata'@'127.0.0.1';

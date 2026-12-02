@@ -1,0 +1,90 @@
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import mysql from "mysql2/promise";
+import { PROJECT } from "../src/v2/request-scope.mjs";
+import { persistedWriteRecords, rollbackRecordKinds as kinds } from "../src/v2/rollback-write-records.mjs";
+const rowLimit = 4096;
+const protocol = "shuduo-persisted-writer-evidence/v1";
+const scope = "PERSISTED_METADATA_ONLY";
+const unconfirmed = reason => ({ protocol, scope, status: "UNCONFIRMED", reason });
+
+// The project row provides one committed snapshot. JSON_TABLE leaves business
+// data, authentication records, requests and signed payloads in the database.
+const query = `
+  SELECT /*+ MAX_EXECUTION_TIME(5000) */
+    s.revision, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS observed_at_ms,
+    JSON_UNQUOTE(JSON_EXTRACT(s.payload, '$.format')) = 'shuduo-metadata-snapshot/v1'
+      AND CAST(JSON_UNQUOTE(JSON_EXTRACT(s.payload, '$.projectId')) AS BINARY) = CAST(s.project_id AS BINARY)
+      AND JSON_TYPE(JSON_EXTRACT(s.payload, '$.documents')) = 'ARRAY' AS snapshot_matches,
+    d.kind, CAST(d.project AS BINARY) = CAST(s.project_id AS BINARY) AS record_matches,
+    JSON_TYPE(d.record_json) = 'OBJECT' AS record_valid,
+    LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.status')), 80) AS job_status,
+    LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.stage')), 80) AS job_stage,
+    LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.state')), 80) AS signed_state,
+    CASE WHEN JSON_TYPE(JSON_EXTRACT(d.record_json, '$.expiresAt')) IN ('INTEGER','DOUBLE')
+      THEN JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.expiresAt')) END AS expires_at,
+    JSON_TYPE(JSON_EXTRACT(d.record_json, '$.remoteSubmission')) AS remote_kind,
+    JSON_TYPE(JSON_EXTRACT(d.record_json, '$.resultUnknown')) AS unknown_kind,
+    JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.resultUnknown')) = 'true' AS result_unknown
+  FROM v2_project_state s
+  LEFT JOIN JSON_TABLE(s.payload, '$.documents[*]' COLUMNS (
+    kind VARCHAR(100) PATH '$.kind' ERROR ON EMPTY ERROR ON ERROR,
+    project VARCHAR(100) PATH '$.project' ERROR ON EMPTY ERROR ON ERROR,
+    record_json LONGTEXT PATH '$.data' ERROR ON EMPTY ERROR ON ERROR
+  )) AS d ON d.kind IN (${kinds.map(kind => "'" + kind + "'").join(",")})
+  WHERE s.project_id = ?
+  LIMIT ${rowLimit + 1}
+`;
+
+export async function readPersistedWriters(connection) {
+  let rows;
+  try { [rows] = await connection.execute({ sql: query, timeout: 6000 }, [PROJECT]); }
+  catch { return unconfirmed("METADATA_READ_FAILED"); }
+  if (!Array.isArray(rows) || rows.length === 0) return unconfirmed("METADATA_ROW_MISSING");
+  if (rows.length > rowLimit) return unconfirmed("METADATA_RECORD_LIMIT");
+  const revision = Number(rows[0]?.revision), time = Number(rows[0]?.observed_at_ms);
+  if (rows[0]?.revision == null || !Number.isSafeInteger(revision) || revision < 0 ||
+      rows.some(row => row?.snapshot_matches !== 1 || Number(row.revision) !== revision))
+    return unconfirmed("METADATA_SNAPSHOT_UNCONFIRMED");
+  if (!Number.isSafeInteger(time) || time <= 0 || time > 8.64e15 ||
+      rows.some(row => Number(row.observed_at_ms) !== time)) return unconfirmed("OBSERVATION_TIME_UNAVAILABLE");
+
+  const records = new Map(kinds.map(kind => [kind, []]));
+  for (const row of rows) {
+    if (row.kind === null && rows.length === 1 && row.record_matches === null && row.record_valid === null) break;
+    if (!records.has(row.kind) || row.record_matches !== 1 || row.record_valid !== 1 ||
+        ![null, "NULL", "OBJECT"].includes(row.remote_kind) ||
+        ![null, "NULL", "BOOLEAN"].includes(row.unknown_kind)) return unconfirmed("METADATA_RECORD_UNCONFIRMED");
+    records.get(row.kind).push({
+      status: row.job_status, stage: row.job_stage, state: row.signed_state,
+      expiresAt: row.expires_at === null ? undefined : Number(row.expires_at),
+      remoteSubmission: row.remote_kind === "OBJECT",
+      resultUnknown: row.unknown_kind === "BOOLEAN" && row.result_unknown === 1,
+    });
+  }
+
+  const evidence = persistedWriteRecords({ store: { list: kind => records.get(kind) }, project: PROJECT, now: time });
+  const status = evidence.unrecognizedStates ? "UNCONFIRMED"
+    : Object.values(evidence.pending).some(Boolean) ? "PENDING_RECORDS" : "NO_PENDING_RECORDS";
+  return { protocol, scope, status, observedAt: new Date(time).toISOString(), metadataRevision: revision, ...evidence };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const env = process.env;
+  const port = Number(env.V2_MYSQL_PORT ?? 3306);
+  let connection;
+  let report = unconfirmed("MYSQL_CONNECTION_NOT_CONFIGURED");
+  if (process.argv.length === 2 && env.V2_MYSQL_HOST && env.V2_MYSQL_USER && env.V2_MYSQL_PASSWORD &&
+      env.V2_MYSQL_DATABASE && Number.isInteger(port) && port > 0 && port <= 65535) {
+    try {
+      connection = await mysql.createConnection({ host: env.V2_MYSQL_HOST, port, user: env.V2_MYSQL_USER,
+        password: env.V2_MYSQL_PASSWORD, database: env.V2_MYSQL_DATABASE, connectTimeout: 5000,
+        ...(env.V2_MYSQL_SSL === "true" && { ssl: { rejectUnauthorized: true } }),
+      });
+      report = await readPersistedWriters(connection);
+    } catch { report = unconfirmed("MYSQL_CONNECTION_UNAVAILABLE"); }
+    finally { connection?.destroy(); }
+  }
+  console.log(JSON.stringify(report));
+  if (report.status !== "NO_PENDING_RECORDS") process.exitCode = 2;
+}
