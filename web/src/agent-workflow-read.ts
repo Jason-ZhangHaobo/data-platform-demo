@@ -25,6 +25,7 @@ export type FileReview={id:string;status:"REVIEWED";packageId:string;packageDige
 export type Workflow = {
  preparationRequest?:{requestId:string;status:'FOUND'|'NOT_FOUND';deliveryId?:string};
  calendarPreparation?:{scope:"LOCAL_NATIVE_SQL";source:CalendarSource;businessDate:string};
+ invitedCalendars?: (CalendarSelection & {name:string;scheduledFor:string})[];
  preparationSource?:PreparationSource;
  eventDrivenRehearsal?:true;
  localFundRehearsalResume?:true;
@@ -151,6 +152,14 @@ export async function checkedAgentWorkflow(value:unknown,selection:WorkflowSelec
   try{checkedAgentCalendarSource(r.taskId as string,cp.source as CalendarSource);}catch{throw bad();}
  }
  const d=value.delivery,b=value.package,v=value.verification;
+ const choices=value.invitedCalendars;
+ if(choices!==undefined && (!preparation || d!==undefined || !Array.isArray(choices) || !choices.length || choices.length>10 ||
+   !choices.every(item=>record(item) && Object.keys(item).length===4 &&
+     typeof item.calendarId==='string' && /^[a-z0-9][a-z0-9-]{0,80}$/.test(item.calendarId) &&
+     hash(item.calendarDigest) && typeof item.name==='string' && item.name.length>0 && item.name.length<=100 &&
+     typeof item.scheduledFor==='string' && /^\d{4}-\d{2}-\d{2}T09:00:00\+08:00$/.test(item.scheduledFor) &&
+     Number.isFinite(Date.parse(item.scheduledFor))) ||
+   new Set(choices.map(item=>item.calendarId)).size!==choices.length))throw bad();
  if(value.holdingsSqlReview!==undefined)throw bad(); // Derived only from the checked package.
  if(value.fundSqlReview!==undefined&&!record(b))throw bad();
  if(record(d)&&d.recoveredFromStoredVerification!==undefined&&

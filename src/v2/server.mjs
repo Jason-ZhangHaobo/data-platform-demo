@@ -409,6 +409,10 @@ export function createV2Server(options = {}) {
   const serviceAgentAccess=privateServiceAgentProfile(env);
   assertServiceAgentIngress(serviceAgentAccess,options.ingress);
   const developmentAccess = publicDevelopmentConfig(env);
+  const invitedCalendarAvailable = agent => env.V2_INVITED_DELIVERY_CALENDAR === "true" &&
+    developmentAccess?.taskId === agent.id && agent.language === "SPARK_SQL" &&
+    agent.executionMode === durableSqlAgentMode && !agent.fundPreparation && !isFundContext(agent.contextId) &&
+    !agent.syncInput && !getContext(agent.contextId)?.outputContractId;
   const developmentNow = () => options.now?.() ?? Date.now();
   const developmentSessionFor = actor => developmentSession(
     executionUnavailable() && developmentAccess ? { ...developmentAccess, executionAvailable: false } : developmentAccess,
@@ -6883,7 +6887,9 @@ export function createV2Server(options = {}) {
           if(bundle.agentDeliveryTaskId!==delivery.id || bundle.sourceRunId!==run.id || bundle.manifest?.source?.projectId!==PROJECT || bundle.manifest?.source?.sqlHash!==revision.hash ||
               bundle.manifest?.source?.contextId!==agent.contextId || verification && verification.agentDeliveryTaskId!==delivery.id)
             throw fail(409,'保存的文件或演练不属于原任务的交付版本');
-          validateDeliveryPackage(bundle,delivery.packageDigest);
+          const plan=validateDeliveryPackage(bundle,delivery.packageDigest);
+          if (plan.calendar.schema === "shuduo-calendar/v2" && !delivery.calendarSelection)
+            throw fail(409,'原交付未保留此包的登记日历');
           assertSqlRequirementPackageSource(bundle,{agent,run,revision});
           if(verification){
             if(['QUEUED','RUNNING'].includes(verification.status))invitedRehearsalEvidence='PENDING';
@@ -6926,6 +6932,15 @@ export function createV2Server(options = {}) {
           agent.submittedBy === fileReviewer && report.status === "PASSED"
           ? pinnedCloudDeliverySource(agent,revision,run,(kind,id)=>store.get(kind,id,PROJECT)) : undefined;
         const fundSqlReview = fundSqlReviewForPackage(bundle, revision);
+        const calendarContext = preparationSource && invitedDelivery && invitedCalendarAvailable(agent) && !delivery
+          ? getContext(agent.contextId) : undefined;
+        const invitedCalendars = calendarContext ? listTradingCalendars().flatMap(item => {
+          const date = calendarContext.businessDate;
+          if (date < item.range.start || date >= item.range.end) return [];
+          const resolved = resolveTradingCalendar(item.id, date, item.digest);
+          if (!resolved.isTradingDay || resolved.next.status !== "COVERED") return [];
+          return [{calendarId:item.id, calendarDigest:item.digest, name:item.name, scheduledFor:resolved.next.date+"T09:00:00+08:00"}];
+        }) : [];
         return json(res, 200, {
           report,
           ...(invitedRehearsalEvidence?{invitedRehearsalEvidence}:{}),
@@ -6934,6 +6949,7 @@ export function createV2Server(options = {}) {
             delivery?.sourcePinned === true && delivery.sourceKind !== "MANUAL" &&
             delivery.submittedBy === fileReviewer ? {eventDrivenRehearsal:true} : {}),
           ...(preparationSource ? {preparationSource} : {}),
+          ...(invitedCalendars.length ? {invitedCalendars} : {}),
           ...(fundSqlReview ? {fundSqlReview} : {}),
           ...(report.status === "PASSED" && canResumeLocalFundRehearsal(delivery, bundle, req) ? {localFundRehearsalResume: true} : {}),
           ...(localClassicSpark&&!options.ingress&&isLoopbackRequest(req)&&!source.retainedFailure&&report.status==='PASSED'&&agent.language==='SPARK_SQL'&&agent.executionMode!==durableSqlAgentMode&&!isFundContext(agent.contextId)&&!agent.sourceAttribution&&agent.sourceKind!=='MANUAL'&&agent.repairComparison===undefined&&agent.submittedBy===fileReviewer
@@ -7255,16 +7271,20 @@ export function createV2Server(options = {}) {
         path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9-]+)\/prepare-delivery$/)?.[1];
       if (prepareTaskId && method === "POST") {
         const preparationBody=selectedChatDelivery ? {} : await readBody(req),hasCalendar=Object.hasOwn(preparationBody,'calendarSelection');
-        if(hasCalendar&&(!localClassicSpark||options.ingress||!isLoopbackRequest(req)))throw fail(403,'登记日历选择仅在本机原生SQL新交付开放');
+        const agent = get("agent", prepareTaskId), finalAttempt = agent.attempts?.at(-1);
+        const localCalendar = localClassicSpark && !options.ingress && isLoopbackRequest(req);
+        const invitedCalendar = invitedCalendarAvailable(agent) && developmentSessionFor(scopeActor())?.readOnly === false;
+        if(hasCalendar && !localCalendar && !invitedCalendar)throw fail(403,'登记日历只在本机或确切受邀任务窗口开放');
         const calendarRequest=hasCalendar?readAgentCalendarPreparation(preparationBody,prepareTaskId):undefined;
         const calendarSelection=calendarRequest?.calendarSelection;
         if(calendarRequest&&!(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/).test(req.headers['idempotency-key']??''))throw fail(422,'日历交付须使用稳定请求UUID');
-        const expected = calendarRequest?undefined:readDeliveryPreparationSource(preparationBody,prepareTaskId);
-        const agent = get("agent", prepareTaskId),
-          finalAttempt = agent.attempts?.at(-1);
+        const expected = calendarRequest ? (invitedCalendar ? calendarRequest.expectedSource : undefined)
+          : readDeliveryPreparationSource(preparationBody,prepareTaskId);
         requireDurableAgentOwner(agent, req);
         if (agent.syncInput) requireSyncSqlLocal(req);
-        if(calendarRequest&&(agent.language!=='SPARK_SQL'||agent.executionMode===durableSqlAgentMode||isFundContext(agent.contextId)||agent.submittedBy!==workspaceReadActor(req)))throw fail(403,'此来源尚不支持本机证券SQL日历选择');
+        if(calendarRequest && !invitedCalendar &&
+          (agent.language!=='SPARK_SQL'||agent.executionMode===durableSqlAgentMode||isFundContext(agent.contextId)||agent.submittedBy!==workspaceReadActor(req)))
+          throw fail(403,'此来源尚不支持本机证券SQL日历选择');
         if (agent.requestBound === true && !expected)
           throw fail(422,"此任务的交付须绑定已核验的代码版本和 Spark 批次");
         if (expected && agent.submittedBy !== auth.sessionFromHeaders(req.headers)?.user.id)
@@ -7277,7 +7297,7 @@ export function createV2Server(options = {}) {
             throw fail(403,"基金交付须在获准开发窗口使用确切来源");
           if (!durableDelivery) throw fail(503, "持久交付执行器尚未启用");
           const key = text(req.headers["idempotency-key"], 1, 100);
-          return json(res, 202, await durableDelivery.create(agent, key, expected));
+          return json(res, 202, await durableDelivery.create(agent, key, expected, {calendarSelection}));
         }
         if (agent.language === "PYTHON")
           return preparePythonAgentDelivery(agent, req, res);
