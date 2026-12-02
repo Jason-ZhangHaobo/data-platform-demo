@@ -1,5 +1,6 @@
 import {lazy, Suspense, useEffect, useRef, useState} from "react";
-import {opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication} from "./ops-publication";
+import {opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication, shouldObserveOpsPublication} from "./ops-publication";
+import {createPublicationReader, observePublication} from "./publication-read";
 const OpsBatchReportPanel = lazy(async () => ({default:(await import("./OpsBatchReportPanel")).OpsBatchReportPanel}));
 const SqlColumnLineagePanel = lazy(async () => ({default:(await import("./SqlColumnLineagePanel")).SqlColumnLineagePanel}));
 
@@ -25,17 +26,24 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   const current = response?.key === key ? response : undefined;
   const request = useRef(api);
   request.current = api;
+  const reader = useRef<ReturnType<typeof createPublicationReader<Evidence>> | undefined>(undefined);
   useEffect(() => {
     if (!target) return;
-    let active = true;
-    readOpsPublication(request.current, target).then(
-      evidence => { if (active) setResponse({key, evidence}); },
-      () => { if (active) setResponse({key}); },
-    );
-    return () => { active = false; };
+    const publicationReader = createPublicationReader({
+      read: () => readOpsPublication(request.current, target),
+      onValue: evidence => setResponse({key, evidence}),
+      onError: () => setResponse({key}),
+    });
+    reader.current = publicationReader;
+    void publicationReader.refresh();
+    return () => { publicationReader.close(); reader.current = undefined; };
   }, [key]);
-  if (target === undefined) return null;
   const evidence = current?.evidence;
+  const observe = shouldObserveOpsPublication(evidence);
+  useEffect(() => {
+    if (observe) return observePublication(() => reader.current?.refresh());
+  }, [key, observe]);
+  if (target === undefined) return null;
   const publication = target && evidence?.source ? {...target,source:evidence.source} : undefined;
   const activeSelection=selected?.key===key?selected:undefined;
   const activeLineage=lineage?.selection===activeSelection?lineage:undefined;
