@@ -5,9 +5,10 @@ import type {PublicationSelector} from './publication-selection';
 import {serviceSourceScope,validServiceSourceBinding} from './service-source-binding.ts';
 import type {ServiceSourceBinding} from './service-source-binding';
 import type {TaskConsumption} from './agent-journey';
+import {sqlValueLineageShapeValid,type SqlValueLineage} from '../../src/v2/sql-value-lineage-view.mjs';
 export type RollbackTarget={id:string;packageDigest:string;metadataHash:string;sourceRevisionId:string;successfulRunCount:number;taskId?:string};
 export type Release={id:string;status:string;health:string;modelMode?:string;sourceKind?:string;sourceRunId?:string;reviewDigest?:string;agentIndependentE2E?:boolean;packageId?:string;packageDigest?:string;verificationId?:string;sourceAgentTaskId?:string;sourceRevisionId?:string;runCount?:number;rolledBackToReleaseId?:string;rolledBackToTaskId?:string;restoredAt?:string;outputContract?:{id:string;metadataHash:string}};
-export type Publication={monitoringVerified?:boolean;readMode?:'SAVED_HISTORY';rollbackTargets?:RollbackTarget[];historyRunCount?:number;release?:Release;runs:{id:string;status:string;sequence:number;schedulerTriggered?:boolean;stage?:unknown;resultUnknown?:boolean;durationMs?:number;triggeredAt?:string;finishedAt?:string}[];alerts:{id:string;status:string;message:string;recoveryRunId?:string}[];events:{id:string;type:string;observedAt:string;releaseId?:string;releaseRunId?:string;packageDigest?:string}[]};
+export type Publication={monitoringVerified?:boolean;readMode?:'SAVED_HISTORY';rollbackTargets?:RollbackTarget[];historyRunCount?:number;release?:Release;runs:{id:string;status:string;sequence:number;schedulerTriggered?:boolean;stage?:unknown;resultUnknown?:boolean;durationMs?:number;triggeredAt?:string;finishedAt?:string;fieldLineage?:SqlValueLineage}[];alerts:{id:string;status:string;message:string;recoveryRunId?:string}[];events:{id:string;type:string;observedAt:string;releaseId?:string;releaseRunId?:string;packageDigest?:string}[]};
 const record=(v:unknown):v is Record<string,unknown>=>Boolean(v&&typeof v==='object'&&!Array.isArray(v));
 const id=(v:unknown)=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v);
 const hash=(v:unknown)=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
@@ -82,7 +83,22 @@ export function checkedAgentPublication(value:unknown,{taskId,scope,selector,rel
  if(value.rollbackTargets!==undefined&&(!Array.isArray(value.rollbackTargets)||value.rollbackTargets.length>10||!value.rollbackTargets.every(t=>record(t)&&id(t.id)&&hash(t.packageDigest)&&hash(t.metadataHash)&&id(t.sourceRevisionId)&&count(t.successfulRunCount)&&Number(t.successfulRunCount)>=2&&optional(t.taskId,id))))throw invalidPublication();
  if(!optional(value.historyRunCount,count))throw invalidPublication();
  if(record(r)&&(!optional(r.rolledBackToReleaseId,id)||!optional(r.rolledBackToTaskId,id)||!optional(r.restoredAt,date)||r.outputContract!==undefined&&(!record(r.outputContract)||typeof r.outputContract.id!=='string'||!hash(r.outputContract.metadataHash))))throw invalidPublication();
- const result=value as Publication;
+ let discardedLineage=false;
+ const checkedRuns=runs.map(batch=>{
+  if(batch.fieldLineage===undefined)return batch;
+  const {fieldLineage,...row}=batch;
+  const columns=row.columns;
+  const matched=scope==='PRIVATE_CLOUD_TEST'&&value.readMode==='SAVED_HISTORY'&&record(r)&&
+    hash(r.sourceCodeHash)&&row.status==='SUCCEEDED'&&row.schedulerTriggered===true&&
+    Array.isArray(columns)&&columns.every(column=>record(column)&&typeof column.name==='string')&&
+    record(fieldLineage)&&fieldLineage.status!=='UNAVAILABLE'&&fieldLineage.runId===row.id&&
+    fieldLineage.assetId===`run:${row.id}`&&fieldLineage.revisionId===r.sourceRevisionId&&
+    fieldLineage.sourceSqlHash===r.sourceCodeHash&&sqlValueLineageShapeValid(fieldLineage,columns);
+  if(matched)return batch;
+  discardedLineage=true;
+  return row;
+ });
+ const result=(discardedLineage?{...value,runs:checkedRuns}:value) as Publication;
  return selector?checkedPublication(result,taskId,selector,releaseId,requireRelease):result;
 }
 
