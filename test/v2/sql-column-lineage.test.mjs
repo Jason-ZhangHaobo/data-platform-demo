@@ -7,6 +7,9 @@ import { MetadataStore } from '../../src/v2/store.mjs';
 import { publishedSqlColumnLineage, sqlLineageSchemaHash } from '../../src/v2/sql-column-lineage.mjs';
 import { getContext, referenceSqlForContext } from '../../src/v2/context.mjs';
 import { seedLocalServiceSource } from './fixtures/local-service-sources.mjs';
+import { AssetCatalogManager } from '../../src/v2/assets.mjs';
+import { DataContractManager } from '../../src/v2/contracts.mjs';
+import { BusinessQueryStore, DataServiceManager } from '../../src/v2/data-services.mjs';
 import{sqlConditionReferences}from'../../src/v2/sql-condition-references.mjs';
 const python = existsSync('.runtime/python/bin/python') ? '.runtime/python/bin/python' : 'python3', fields = ['client_id', 'holding_market_value', 'available_cash', 'total_assets', 'security_count'];
 const harness = `import importlib.util,json,sys\ns=importlib.util.spec_from_file_location('worker','src/v2/worker.py');w=importlib.util.module_from_spec(s);s.loader.exec_module(w)\np=json.load(sys.stdin);print(json.dumps(w.analyze_column_lineage(p['sql'],p['context'],p['outputs']),ensure_ascii=False))`;
@@ -64,6 +67,74 @@ test('CI and Spark packaging use the same pinned SQL parser', () => {
     const pin = readFileSync('deploy/sql-lineage-requirements.txt', 'utf8').split('\n').find(x => x.startsWith('sqlglot=='));
     assert(pin);
     assert(readFileSync('deploy/spark-worker/requirements.txt', 'utf8').split('\n').includes(pin));
+});
+test('contract assessment follows exact Spark and service versions and requires re-review after drift', async t => {
+    const store = new MetadataStore(':memory:');
+    const businessStore = new BusinessQueryStore(':memory:');
+    t.after(() => { businessStore.close(); store.close(); });
+    const project = 'synthetic-contract-field-impact';
+    const seed = seedLocalServiceSource({ store, project });
+    const analysis = analyze();
+    for (const batch of seed.batches) store.update('release_run', batch.id, project, {
+        columns: fields.map(name => ({ name, type: 'string' })), columnLineage: analysis,
+    });
+    const dataServices = new DataServiceManager({ store, businessStore, project,
+        releaseRunFor: id => store.get('release_run', id, project) });
+    const assets = new AssetCatalogManager({ store, project, dataServices });
+    const contracts = new DataContractManager({ store, assets, project });
+    const dataset = assets.detail('dataset:customer_assets_t1');
+    async function publishDapi(slug, columns, runId = dataset.versionId) {
+        const draft = dataServices.createDapi({ slug, name: slug, sourceReleaseRunId: runId,
+            fields: columns, timeoutMs: 500, rateLimitPerMinute: 60 });
+        await dataServices.test(draft.id, { clientId: 'CLIENT-001' });
+        return dataServices.publish(draft.id).service;
+    }
+    const holdings = await publishDapi('holdings-impact', ['client_id', 'holding_market_value']);
+    const totals = await publishDapi('totals-impact', ['client_id', 'total_assets']);
+    const history = await publishDapi('historical-impact', ['client_id', 'holding_market_value'],
+        seed.batches.find(batch => batch.id !== dataset.versionId).id);
+    const xapi = dataServices.createXapi({ name: '虚构组合查询', slug: 'asset-impact', steps: [
+        { alias: 'holdings', dapiId: holdings.id }, { alias: 'totals', dapiId: totals.id },
+    ] });
+    const contract = contracts.create({ assetId: 'fixture:positions', code: 'positions_contract',
+        name: '虚构持仓契约', owner: '虚构负责人', description: '评估资产批次的字段依赖',
+        compatibility: 'BACKWARD' });
+    const without = name => contract.currentVersion.fields.filter(field => field.name !== name);
+    const changed = contracts.assess(contract.id, { fields: without('market_value') });
+    assert.equal(changed.status, 'BREAKING');
+    assert.deepEqual(changed.fieldImpact.changedFields, ['market_value']);
+    assert.deepEqual(changed.fieldImpact.references.find(row => row.assetId === dataset.id).fields.map(field => [field.kind, field.value]),
+        [['CONDITION', 'DISTINCT'], ['OUTPUT', 'holding_market_value'], ['OUTPUT', 'total_assets']]);
+    assert.deepEqual(changed.fieldImpact.references.find(row => row.assetId === 'service:' + holdings.id).fields.map(field => field.value),
+        ['holding_market_value']);
+    assert.deepEqual(changed.fieldImpact.references.find(row => row.assetId === 'service:' + xapi.id).fields.map(field => field.value),
+        ['holdings.holding_market_value', 'totals.total_assets']);
+    assert.equal(changed.fieldImpact.references.some(row => row.assetId === 'service:' + history.id), false);
+    assert.equal(changed.fieldImpact.partialAssets.some(row => row.assetId === 'service:' + history.id), true);
+    assert.doesNotMatch(JSON.stringify(changed.fieldImpact), /CAST|DECIMAL|PRIVATE_LITERAL/);
+    const condition = contracts.assess(contract.id, { fields: without('trade_date') });
+    assert.deepEqual(condition.fieldImpact.references.flatMap(row => row.fields),
+        [{ sourceField: 'trade_date', kind: 'CONDITION', value: 'WHERE' }]);
+    dataServices.createDapiVersion(holdings.id, { sourceReleaseRunId: dataset.versionId,
+        fields: ['client_id', 'holding_market_value'], timeoutMs: 600 });
+    await dataServices.test(holdings.id, { clientId: 'CLIENT-001' });
+    dataServices.publish(holdings.id);
+    const pinnedChild = contracts.assess(contract.id, { fields: without('market_value') });
+    assert.deepEqual(pinnedChild.fieldImpact.references.find(row => row.assetId === 'service:' + xapi.id).fields.map(field => field.value),
+        ['totals.total_assets']);
+    assert.ok(pinnedChild.fieldImpact.partialAssets.some(row => row.assetId === 'service:' + xapi.id));
+    dataServices.activate(holdings.id, holdings.publishedVersionId);
+    store.update('release_run', dataset.versionId, project, { columnLineage: { ...analysis, sourceSqlHash: '0'.repeat(64) } });
+    assert.throws(() => contracts.createVersion(contract.id, { assessmentId: changed.id, acknowledgeBreaking: true }),
+        { code: 'CONTRACT_FIELD_IMPACT_STALE' });
+    assert.equal(contracts.detail(contract.id).currentVersion.versionNumber, 1);
+    const stale = contracts.assess(contract.id, { fields: without('market_value') });
+    assert.deepEqual(stale.fieldImpact.references, []);
+    assert.ok(stale.fieldImpact.partialAssets.some(row => row.assetId === dataset.id));
+    store.update('release_run', dataset.versionId, project, { columnLineage: analysis });
+    const applied = contracts.createVersion(contract.id, { assessmentId: changed.id, acknowledgeBreaking: true });
+    assert.equal(applied.currentVersion.versionNumber, 2);
+    assert.deepEqual(applied.assessments.find(record => record.id === changed.id).fieldImpact, changed.fieldImpact);
 });
 test('reachable WHERE, JOIN, GROUP and DISTINCT references trace original securities keys without claiming semantic impact',()=>{
  const r=analyze(),c=r.conditionReferences;assert.equal(c.status,'COMPLETE');assert.equal(c.semanticImpactAnalyzed,false);assert.equal(c.totalClauses,9);assert.equal(c.clauses.filter(x=>x.kind==='WHERE').length,3);assert.equal(c.clauses.filter(x=>x.kind==='GROUP_BY').length,2);assert.equal(c.clauses.filter(x=>x.kind==='JOIN_ON').length,2);assert.equal(c.clauses.filter(x=>x.kind==='DISTINCT').length,2);

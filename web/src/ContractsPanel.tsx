@@ -34,11 +34,19 @@ type ContractVersion = {
 };
 type Assessment = {
   id: string;
+  contractId: string;
+  baseVersionId: string;
   status: "COMPATIBLE" | "BREAKING" | "APPLIED";
   proposedFields: Field[];
   proposedSchemaHash: string;
   change: ContractVersion["change"];
   downstream: { id: string; name: string; kind: string; status: string }[];
+  fieldImpact?: {
+    changedFields: string[];
+    references: { assetId: string; assetName: string; assetKind: string; versionId?: string;
+      fields: { sourceField: string; kind: "OUTPUT" | "CONDITION"; value: string }[] }[];
+    partialAssets: { assetId: string; assetName: string }[];
+  };
   appliedVersionId?: string;
 };
 type ContractCheck = {
@@ -93,6 +101,30 @@ const codeFor = (asset: Asset) => {
     .replace(/^_+|_+$/g, "");
   return `${/^[a-z]/.test(base) ? base : "asset"}_contract`;
 };
+const conditions: Record<string, string> = {
+  WHERE: "筛选", GROUP_BY: "分组", HAVING: "聚合筛选", JOIN_ON: "关联", JOIN: "关联",
+  DISTINCT: "去重", WINDOW: "窗口", WINDOW_PARTITION: "窗口分区", WINDOW_ORDER: "窗口排序",
+};
+
+function FieldImpact({ impact }: { impact: NonNullable<Assessment["fieldImpact"]> }) {
+  if (!impact.changedFields.length) return null;
+  return <section className="contract-field-impact-v2" aria-label="字段影响">
+    <h4>字段影响</h4>
+    <p>变更字段 {impact.changedFields.join("、")}</p>
+    {impact.references.length ? <ul>
+      {impact.references.map(asset => <li key={asset.assetId}>
+        <div><b>{asset.assetName}</b> <span>{asset.assetKind}</span>
+          {asset.versionId && <code title={asset.versionId}>{asset.versionId.slice(0, 8)}</code>}</div>
+        <ul>{asset.fields.map(field => <li key={[field.sourceField, field.kind, field.value].join(":")}>
+          <code>{field.sourceField}</code><span>→</span>
+          {field.kind === "CONDITION" ? <span>{conditions[field.value] ?? field.value}条件</span> : <code>{field.value}</code>}
+        </li>)}</ul>
+      </li>)}
+    </ul> : <p>当前版本未找到已记录的字段引用。</p>}
+    {impact.partialAssets.length > 0 && <p>字段证据待补 · {impact.partialAssets.map(asset => asset.assetName).join("、")}</p>}
+    <p>以上为版本绑定的静态引用。条件、行集及业务结果须结合执行复核。</p>
+  </section>;
+}
 
 export function ContractsPanel({
   api,
@@ -105,7 +137,7 @@ export function ContractsPanel({
 }) {
   const [contracts, setContracts] = useState<Contract[]>([]),
     [selectedId, setSelectedId] = useState(""),
-    [assessment, setAssessment] = useState<Assessment>(),
+    [latestAssessment, setAssessment] = useState<Assessment>(),
     [busy, setBusy] = useState(""),
     [notice, setNotice] = useState(""),
     [error, setError] = useState("");
@@ -115,6 +147,7 @@ export function ContractsPanel({
     [description, setDescription] = useState("约束虚构证券资产字段、兼容性和质量目标"),
     [compatibility, setCompatibility] = useState("BACKWARD"),
     [proposal, setProposal] = useState("CURRENT"),
+    [chosenField, setChosenField] = useState(""),
     [acknowledgeBreaking, setAcknowledgeBreaking] = useState(false);
   const [minPassRate,setMinPassRate]=useState('99'),[freshnessSeconds,setFreshnessSeconds]=useState('86400');
 
@@ -124,7 +157,13 @@ export function ContractsPanel({
     ),
     selected =
       relevant.find((contract) => contract.id === selectedId) ?? relevant[0],
-    latestCheck = selected?.checks[0];
+    latestCheck = selected?.checks[0],
+    assessment = latestAssessment?.contractId === selected?.id &&
+      latestAssessment?.baseVersionId === selected?.currentVersion.id ? latestAssessment : undefined;
+  const fields = selected?.currentVersion.fields ?? [];
+  const editsField = proposal === "REMOVE_LAST" || proposal === "TYPE_CHANGE";
+  const targetField = fields.some(field => field.name === chosenField)
+    ? chosenField : (proposal === "REMOVE_LAST" ? fields.at(-1)?.name : fields[0]?.name);
 
   const load = async () => {
     const next = await api<Contract[]>("/contracts");
@@ -184,10 +223,10 @@ export function ContractsPanel({
         : "currency";
       return [...current, { name: candidate, type: "STRING", nullable: true }];
     }
-    if (proposal === "REMOVE_LAST" && current.length > 1) return current.slice(0, -1);
+    if (proposal === "REMOVE_LAST" && current.length > 1) return current.filter(field => field.name !== targetField);
     if (proposal === "TYPE_CHANGE")
-      return current.map((field, index) =>
-        index === 0
+      return current.map(field =>
+        field.name === targetField
           ? { ...field, type: field.type === "STRING" ? "INTEGER" : "STRING" }
           : field,
       );
@@ -267,10 +306,30 @@ export function ContractsPanel({
           </div>
           {latestCheck && <div className={`contract-check-v2 ${latestCheck.status.toLowerCase()}`}><span>{latestCheck.status === "PASSED" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}{latestCheck.status}</span><p>元数据：实际 · 数据行：{latestCheck.actualRows ? `${latestCheck.evaluatedRows}行` : "当前不可用"} · 行通过率 {latestCheck.rowPassRate === undefined ? "未测" : `${(latestCheck.rowPassRate * 100).toFixed(1)}% / ${(latestCheck.minPassRate * 100).toFixed(1)}%`} · 新鲜度 {latestCheck.freshnessMeasured ? `${latestCheck.freshnessSeconds}s / ${latestCheck.maxFreshnessSeconds}s` : "未测"} · 缺字段 {latestCheck.missing.length} · 类型错误 {latestCheck.typeMismatch.length} · 空值违约 {latestCheck.nullViolations.length}</p></div>}
           <div className="contract-change-v2">
-            <label>变更样例<select value={proposal} onChange={(event) => { setProposal(event.target.value); setAssessment(undefined); }}><option value="CURRENT">重新采集当前资产</option><option value="ADD_OPTIONAL">增加可空字段</option><option value="REMOVE_LAST">删除最后字段</option><option value="TYPE_CHANGE">修改首字段类型</option></select></label>
-            <button className="button" onClick={assess} disabled={!canWrite || !!busy}><GitCompareArrows size={14} />{busy === "assess" ? "评估中…" : "评估兼容与影响"}</button>
+            <div className="contract-change-fields-v2">
+              <label>变更方式<select value={proposal} disabled={!!busy} onChange={event => {
+                setProposal(event.target.value); setChosenField(""); setAssessment(undefined);
+              }}><option value="CURRENT">重新采集当前资产</option><option value="ADD_OPTIONAL">增加可空字段</option>
+                <option value="REMOVE_LAST" disabled={fields.length < 2}>删除字段</option><option value="TYPE_CHANGE">修改字段类型</option>
+              </select></label>
+              {editsField && <label>拟变更字段<select value={targetField ?? ""} disabled={!!busy} onChange={event => {
+                setChosenField(event.target.value); setAssessment(undefined);
+              }}>{fields.map(field => <option key={field.name} value={field.name}>{field.name}</option>)}</select></label>}
+            </div>
+            <button className="button" onClick={assess} disabled={!canWrite || !!busy || (proposal === "REMOVE_LAST" && fields.length < 2)}><GitCompareArrows size={14} />{busy === "assess" ? "评估中…" : "评估兼容与影响"}</button>
           </div>
-          {assessment && <div className={`contract-assessment-v2 ${assessment.status.toLowerCase()}`}><div><span className={`status-pill ${assessment.status === "BREAKING" ? "failed" : "succeeded"}`}>{assessment.status}</span><strong>新增 {assessment.change.added.length} · 删除 {assessment.change.removed.length} · 类型 {assessment.change.typeChanged.length} · 可空性 {assessment.change.nullabilityChanged.length}</strong><p>{assessment.change.breakingReasons.join(" · ") || "当前策略下无破坏性变更"}</p><small>影响下游 {assessment.downstream.length} · proposed {assessment.proposedSchemaHash.slice(0, 12)}</small></div><div>{assessment.status === "BREAKING" && <label className="contract-ack-v2"><input type="checkbox" checked={acknowledgeBreaking} onChange={(event) => setAcknowledgeBreaking(event.target.checked)} />已审阅下游影响并确认不兼容变更</label>}<button className="button primary" onClick={apply} disabled={!canWrite || !!busy || (assessment.status === "BREAKING" && !acknowledgeBreaking)}>{busy === "version" ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}创建V{selected.currentVersion.versionNumber + 1}</button></div></div>}
+          {assessment && <div className={`contract-assessment-v2 ${assessment.status.toLowerCase()}`}>
+            <div>
+              <span className={`status-pill ${assessment.status === "BREAKING" ? "failed" : "succeeded"}`}>{assessment.status}</span>
+              <strong>新增 {assessment.change.added.length} · 删除 {assessment.change.removed.length} · 类型 {assessment.change.typeChanged.length} · 可空性 {assessment.change.nullabilityChanged.length}</strong>
+              <p>{assessment.change.breakingReasons.join(" · ") || "当前策略下无破坏性变更"}</p>
+              <small>下游资产 {assessment.downstream.length} · 提议摘要 {assessment.proposedSchemaHash.slice(0, 12)}</small>
+              {assessment.fieldImpact && <FieldImpact impact={assessment.fieldImpact} />}
+            </div>
+            <div>{assessment.status === "BREAKING" && <label className="contract-ack-v2"><input type="checkbox" checked={acknowledgeBreaking} onChange={(event) => setAcknowledgeBreaking(event.target.checked)} />已审阅下游影响并确认不兼容变更</label>}
+              <button className="button primary" onClick={apply} disabled={!canWrite || !!busy || (assessment.status === "BREAKING" && !acknowledgeBreaking)}>{busy === "version" ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}创建V{selected.currentVersion.versionNumber + 1}</button>
+            </div>
+          </div>}
           <footer><ShieldCheck size={13} />契约检查只返回字段名和计数，不返回失败业务值；不兼容变更必须精确评估后确认。</footer>
         </>
       )}

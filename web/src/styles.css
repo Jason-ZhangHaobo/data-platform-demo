@@ -5477,6 +5477,44 @@ kbd {
   justify-items: end;
   gap: 8px;
 }
+.contract-change-fields-v2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 9px;
+}
+.contract-field-impact-v2 {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid #dfe6dc;
+  overflow-wrap: anywhere;
+}
+.contract-field-impact-v2 h4 {
+  margin: 0;
+  font-size: 12px;
+}
+.contract-field-impact-v2 p {
+  font-size: 11px;
+  color: #53665b;
+}
+.contract-field-impact-v2 ul {
+  margin: 6px 0;
+  padding: 0;
+  list-style: none;
+}
+.contract-field-impact-v2 > ul > li {
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  background: #fff;
+  color: #3d5944;
+  font-size: 11px;
+}
+.contract-field-impact-v2 li li,
+.contract-field-impact-v2 li div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
 .contract-ack-v2 {
   display: flex;
   align-items: flex-start;

@@ -5,6 +5,8 @@ import {publishedSqlColumnLineage} from './sql-column-lineage.mjs';
 import { requiresStandardRunReceipt, verifyStandardRunReceipt } from "./sync-standard-receipt.mjs";
 import { kafkaFlinkAdapter } from "./realtime-kafka-flink.mjs";
 import { readStoppedLiveWindow } from "./live-kafka-window-session.mjs";
+import { serviceVersionConfigValid } from "./data-services.mjs";
+import { contractFieldImpact } from "./contract-field-impact.mjs";
 
 const fail = (status, message, code) =>
   Object.assign(new Error(message), { status, code });
@@ -229,10 +231,11 @@ export class AssetCatalogManager {
     };
   }
 
-  impact(id) {
-    const focus = this.#asset(id),
-      inventory = this.#inventory(),
-      edges = this.#lineageEdges(inventory),
+  impact(id, changedFields) {
+    const inventory = this.#inventory(),
+      focus = inventory.find(asset => asset.id === assetId(id));
+    if (!focus) throw fail(404, "未找到当前项目的数据资产", "ASSET_NOT_FOUND");
+    const edges = this.#lineageEdges(inventory, Boolean(changedFields?.length)),
       downstream = new Set(),
       queue = [focus.id];
     while (queue.length) {
@@ -243,14 +246,13 @@ export class AssetCatalogManager {
           queue.push(edge.to);
         }
     }
+    const related = [...downstream].map(id => inventory.find(asset => asset.id === id)).filter(Boolean);
+    const bindings = edges.filter(edge => edge.from === focus.id || downstream.has(edge.from));
     return {
       assetId: focus.id,
-      downstream: [...downstream]
-        .map((item) => inventory.find((asset) => asset.id === item))
-        .filter(Boolean),
-      edges: edges.filter(
-        (edge) => edge.from === focus.id || downstream.has(edge.from),
-      ),
+      downstream: related,
+      edges: bindings,
+      ...(changedFields !== undefined && { fieldImpact: contractFieldImpact(focus, related, bindings, changedFields) }),
       notice: "影响范围来自当前版本绑定；字段值来源如有记录单独展示，尚未覆盖连接、筛选、分组对行集的完整影响。",
     };
   }
@@ -773,8 +775,8 @@ export class AssetCatalogManager {
     });
   }
 
-  #lineageEdges(inventory) {
-    const ids = new Set(inventory.map((item) => item.id)),
+  #lineageEdges(inventory, includeFields = false) {
+    const byId = new Map(inventory.map(item => [item.id, item])), ids = new Set(byId.keys()),
       edges = [];
     for (const asset of inventory) {
       const source = asset.syncSource;
@@ -791,6 +793,9 @@ export class AssetCatalogManager {
           evidenceHash: source.targetHash,
           sourceVersionId: source.metadataVersionId,
           targetVersionId: source.runId,
+          ...(includeFields && byId.get(from).versionId === source.metadataVersionId && asset.versionId === source.runId
+            && { fieldEvidence: { coverage: "RECORDED", sourceVersionId: source.metadataVersionId,
+              targetVersionId: source.runId, mappings: source.fieldMappings, digest: source.targetHash } }),
         });
     }
     for (const job of this.store.list("stream_job", this.project)) {
@@ -820,20 +825,39 @@ export class AssetCatalogManager {
           fieldMappings:[],evidenceId:asset.versionId,evidenceHash:proof.restoredSavepointDigest});
     }
     for (const asset of inventory.filter((item) => item.kind === "PUBLISHED_DATASET")) {
-      const analysis=publishedSqlColumnLineage({store:this.store,project:this.project,run:this.store.get('release_run',asset.versionId,this.project),assetId:asset.id});
+      const run = this.store.get("release_run", asset.versionId, this.project);
+      const analysis = publishedSqlColumnLineage({ store: this.store, project: this.project, run, assetId: asset.id });
       for (const source of ["fixture:accounts", "fixture:positions", "fixture:cash"])
-        if (ids.has(source))
+        if (ids.has(source)) {
+          const fieldMappings = analysis.fields.filter(f => f.status === "RESOLVED").flatMap(f =>
+            f.sources.filter(s => `fixture:${s.table}` === source).map(s => ({ source: s.column, target: f.target })));
+          const sourceAsset = byId.get(source);
+          const table = includeFields && analysis.status !== "UNAVAILABLE"
+            ? getContext(run.source.contextId).tables.find(item => item.name === sourceAsset.name) : undefined;
+          const exactSchema = table && stableHash(table.columns) === stableHash(sourceAsset.fields.map(field => [field.name, field.type]));
+          const conditions = analysis.conditionReferences;
           edges.push({
             id: `spark:${source}:${asset.versionId}`,
             from: source,
             to: asset.id,
             type: "SPARK_SQL",
-            fieldMappings: analysis.fields.filter(f=>f.status==='RESOLVED').flatMap(f=>f.sources.filter(s=>`fixture:${s.table}`===source).map(s=>({source:s.column,target:f.target}))),
+            fieldMappings,
             evidenceId: asset.versionId,
             evidenceHash: asset.evidenceHash,
+            ...(exactSchema && { fieldEvidence: {
+              coverage: analysis.status === "COMPLETE" && conditions?.status === "COMPLETE" ? "RECORDED" : "PARTIAL",
+              sourceVersionId: sourceAsset.evidenceHash, targetVersionId: asset.versionId, digest: analysis.sourceSqlHash,
+              mappings: fieldMappings,
+              conditions: (conditions?.clauses ?? []).filter(clause => clause.status === "RESOLVED").flatMap(clause =>
+                clause.sources.filter(item => `fixture:${item.table}` === source)
+                  .map(item => ({ source: item.column, kind: clause.kind }))),
+            } }),
           });
+        }
     }
-    for (const service of (this.allowLocalPublishedEvidence ? this.dataServices.list() : [])) {
+    const services = this.allowLocalPublishedEvidence ? this.dataServices.list() : [];
+    const servicesById = includeFields ? new Map(services.map(service => [service.id, service])) : undefined;
+    for (const service of services) {
       const version = service.publishedVersion ?? service.currentVersion,
         to = `service:${service.id}`;
       if (service.serviceType === "DAPI") {
@@ -852,11 +876,21 @@ export class AssetCatalogManager {
             fieldMappings: (version.fields ?? []).map((field) => ({ source: field, target: field })),
             evidenceId: version.id,
             evidenceHash: version.configHash,
+            ...(includeFields && dataset.versionId === version.sourceReleaseRunId && Array.isArray(version.fields) &&
+              serviceVersionConfigValid(version)
+              && { fieldEvidence: { coverage: "RECORDED", sourceVersionId: dataset.versionId, targetVersionId: version.id,
+                digest: version.configHash, mappings: version.fields.map(field => ({ source: field, target: field })) } }),
           });
       } else
         for (const step of version?.steps ?? []) {
           const from = `service:${step.dapiId}`;
-          if (ids.has(from) && ids.has(to))
+          if (ids.has(from) && ids.has(to)) {
+            const child = servicesById?.get(step.dapiId);
+            const childVersion = child?.publishedVersion ?? child?.currentVersion;
+            const exactChild = includeFields && version.joinKey === "client_id" && !version.outputContractId &&
+              childVersion && childVersion.id === step.dapiVersionId && childVersion.serviceId === step.dapiId &&
+              Array.isArray(childVersion.fields) && /^[a-z][a-z0-9_]{0,62}$/i.test(step.alias ?? "") &&
+              !childVersion.outputContractId && serviceVersionConfigValid(version) && serviceVersionConfigValid(childVersion);
             edges.push({
               id: `xapi:${version.id}:${step.alias}`,
               from,
@@ -865,7 +899,13 @@ export class AssetCatalogManager {
               fieldMappings: [],
               evidenceId: version.id,
               evidenceHash: version.configHash,
+              ...(exactChild && { fieldEvidence: {
+                coverage: "RECORDED", sourceVersionId: childVersion.id, targetVersionId: version.id, digest: version.configHash,
+                mappings: childVersion.fields.map(field => ({ source: field,
+                  target: field === version.joinKey ? field : `${step.alias}.${field}` })),
+              } }),
             });
+          }
         }
     }
     return edges;

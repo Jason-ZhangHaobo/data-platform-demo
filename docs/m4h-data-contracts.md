@@ -22,9 +22,17 @@
 - GUI将契约合并在“指标、标准与契约”资产治理标签中；创建、检查、兼容评估、版本创建和恢复均通过实际页面操作，不是静态卡片。
 - GUI/API/CLI/MCP新增6个同源契约操作。Node全量测试181/181通过，TypeScript与Vite生产构建通过。
 
+## 字段影响审阅
+
+在资产治理里选择拟删除或改类型的字段。评估使用当前版本已保存的 Spark 值来源、静态条件引用以及精确绑定的 DAPI 和 XAPI 子版本。例如，变更持仓 `market_value` 可看到持仓市值、客户总资产、去重条件和组合接口的返回字段；变更 `trade_date` 会单独列出筛选条件。
+
+评估保存字段引用和版本摘要。若受影响的批次、SQL 血缘或接口版本在确认前变更，后端保留原契约版本并要求重新评估。血缘缺失或接口指向未核对批次时，页面提示待补证据。此视图展示静态引用，完整业务影响须结合执行复核。
+
+界面、`POST /api/v2/contracts/:id/assess`、`shuduo contracts assess --id CONTRACT_ID --fields-file fields.json` 和 MCP `contract_assess` 返回同一类证据，字段文件为拟议字段对象数组。现有表级影响、兼容策略和破坏性确认仍适用。
+
 ## 尚未完成
 
-- 当前影响分析来自版本绑定表级血缘；Spark SQL字段级表达式解析未完成。
+- 完整行集影响、缺少原始字段血缘的历史批次及正式生产发布另行核验。
 - 本机 MySQL 可在任务上绑定[落地数据契约](m4a-ingestion.md#按确切数据契约检查-mysql-落地)；客户资产 DAPI／XAPI 支持[服务发布门禁](service-contract-gates.md)。代码和交付包的自动门禁另行验证。
 - 多项目契约审批、订阅通知、Webhook、Schema Registry互操作、真实Hive/Glue/DataWorks Catalog、跨环境推广和公网权限验收未完成。
 - 当前资产行来自本机SQLite落地区；不等于真实证券生产数仓或云端规模证明。

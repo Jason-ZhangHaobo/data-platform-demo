@@ -17,6 +17,8 @@ const canonical = (value) =>
   );
 const stableHash = (value) =>
   createHash("sha256").update(canonical(value)).digest("hex");
+const changedFields = change => [...change.added, ...change.removed,
+  ...change.typeChanged.map(item => item.field), ...change.nullabilityChanged.map(item => item.field)];
 const text = (value, name, min = 1, max = 120) => {
   if (
     typeof value !== "string" ||
@@ -240,7 +242,7 @@ export class DataContractManager {
         fields,
         contract.compatibility,
       ),
-      impact = this.#impact(contract.assetId),
+      impact = this.#impact(contract.assetId, changedFields(change)),
       assessment = this.store.create(
         "data_contract_assessment",
         this.project,
@@ -253,6 +255,7 @@ export class DataContractManager {
           compatibility: contract.compatibility,
           change,
           downstream: impact.downstream,
+          fieldImpact: impact.fieldImpact,
           status: change.breaking ? "BREAKING" : "COMPATIBLE",
           appliedVersionId: undefined,
         },
@@ -274,6 +277,11 @@ export class DataContractManager {
       return this.detail(contract.id);
     if (assessment.baseVersionId !== current.id)
       throw fail(409, "契约已产生新版本，请重新评估", "CONTRACT_ASSESSMENT_STALE");
+    if (assessment.fieldImpact && assessment.fieldImpact.changedFields.length) {
+      const observed = this.#impact(contract.assetId, changedFields(assessment.change)).fieldImpact;
+      if (observed.bindingDigest !== assessment.fieldImpact.bindingDigest)
+        throw fail(409, "字段影响所引用的版本或血缘已变化，请重新评估", "CONTRACT_FIELD_IMPACT_STALE");
+    }
     if (assessment.change.breaking && input.acknowledgeBreaking !== true)
       throw fail(409, "该变更不兼容，必须审阅下游影响后明确确认", "CONTRACT_BREAKING_CHANGE");
     this.store.update("data_contract_version", current.id, this.project, {
@@ -484,8 +492,8 @@ export class DataContractManager {
     }));
   }
 
-  #impact(assetId) {
-    const impact = this.assets.impact(assetId);
+  #impact(assetId, fields) {
+    const impact = this.assets.impact(assetId, fields);
     return {
       downstream: impact.downstream.map((asset) => ({
         id: asset.id,
@@ -495,6 +503,7 @@ export class DataContractManager {
       })),
       edgeCount: impact.edges.length,
       derivation: "VERSION_BINDINGS",
+      ...(impact.fieldImpact && { fieldImpact: impact.fieldImpact }),
     };
   }
 
