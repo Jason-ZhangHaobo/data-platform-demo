@@ -1001,12 +1001,22 @@ async function checkOriginalConsumerProof(client,{source,selector},{plan,report,
   return {proof};
 }
 
-export async function bindCloudV3Consumption(path,client,{batchId,outFile,planPath,callIdDigest,agentRequestId}={}) {
+export async function bindCloudV3Consumption(path,client,{batchId,outFile,allBatches=false,planPath,callIdDigest,agentRequestId}={}) {
   return withCloudCheckpoint(path,async()=>{
     const {state,item,definition}=snapshot(client,path);
     if (outFile!==undefined) {
-      if (!id(batchId) || !isAbsolute(outFile) || agentRequestId!==undefined) stop("须提供原发布批次及受保护的导出路径");
+      if (allBatches ? batchId!==undefined : !id(batchId))
+        stop("请选择一个原发布批次或同一发布的全部两批");
+      if (!isAbsolute(outFile) || existsSync(outFile) || agentRequestId!==undefined)
+        stop("须提供尚未使用的受保护导出路径");
       const batches=await readVerifiedConsumptionBatches(state,item,client,batchId);
+      if(allBatches){
+        const sources=batches.batchIds.map(id=>consumptionSourceForBatch(item,batches,id).source);
+        writeCheckpoint(outFile,{protocol:"shuduo-service-consumer-source-pair/v1",
+          releaseId:sources[0].releaseId,sources},true);
+        return {...result(state,item,"CONSUMPTION_SOURCES_READY"),batchIds:batches.batchIds,
+          releaseId:sources[0].releaseId};
+      }
       const {source}=consumptionSourceForBatch(item,batches,batchId);
       writeCheckpoint(outFile,source,true);
       return {...result(state,item,"CONSUMPTION_SOURCE_READY"),batchId:source.sourceReleaseRunId,releaseId:source.releaseId};

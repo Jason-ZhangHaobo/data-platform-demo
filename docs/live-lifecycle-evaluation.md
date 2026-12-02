@@ -358,8 +358,11 @@ shuduo agent v3-publish --checkpoint /private/first-case.json --reconcile
 
 ```sh
 shuduo agent v3-consumption --checkpoint /private/first-case.json --batch-id ORIGINAL_BATCH_ID --out-file /private/consumer-source.json
+shuduo agent v3-consumption --checkpoint /private/first-case.json --all-batches --out-file /private/consumer-source-pair.json
 shuduo agent v3-consumption --checkpoint /private/first-case.json --plan /private/consumer-plan.json --call-id-digest ORIGINAL_XAPI_CALL_SHA256
 ```
+
+原发布监控已保存并具备数据服务来源读取权限时，`--all-batches` 只核对一次原创建者、原发布监控和数据服务来源。导出的 `sources` 按原发布顺序保留两个批次，各元素可作为对应批次消费者计划的 `source`。检查点保持原样，消费结果仍需按各批原授权调用及报告验证。
 
 导出前按原发布编号复核同一包、两个成功批次和监控事件，并核对私有数据服务返回的同源批次。每个服务消费窗口仍绑定一个选定批次。 首例的配置专用消费模式复用已验线上代码及关闭发布窗口的回执，按双批实际监控顺序逐一开放接口。每批保留独立应用撤销证明和只读恢复回执。第二批开窗前核对第一批已撤销，并计入第一批额度。DAPI 与 XAPI 沿已有受邀授权和固定版本执行，独立消费者复用既有请求预算、分页、拒绝、限流及撤销断言。
 
