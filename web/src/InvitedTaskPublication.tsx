@@ -9,7 +9,7 @@ import {checkedAgentPublication,checkedExactPublicationApproval,checkedExactPubl
 import {invitedApprovalProgress,invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from './invited-publication-monitor';
 import {checkedCloudPublicationPreflight,type CloudPublicationPreflight,type Workflow} from './agent-workflow-read';
 import {reviewAttestationsComplete} from './delivery-presentation';
-import {createPublicationReader} from './publication-read';
+import {createPublicationReader,observePublication} from './publication-read';
 import {publicationMonitorHref} from './ops-publication';
 import {invitedPublicationPin,pinInvitedPublication,type InvitedApprovalPin,type InvitedEditorSource} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
@@ -161,12 +161,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const monitor=saved&&invitedPublicationMonitor(saved.history);
   const observe=shouldObserveInvitedPublication(saved?.history,approval?.background?.state==='QUEUED'||approvalProgress.queued);
   useEffect(()=>{
-    if(!observe||readError)return;
-    const delays=[4000,10000,20000,30000];let count=0,alive=true,timer:ReturnType<typeof setTimeout>|undefined;
-    const schedule=()=>{clearTimeout(timer);if(alive&&document.visibilityState==='visible'&&count<delays.length)
-      timer=setTimeout(async()=>{count++;await load();schedule();},delays[count]);};
-    schedule();document.addEventListener('visibilitychange',schedule);
-    return()=>{alive=false;clearTimeout(timer);document.removeEventListener('visibilitychange',schedule);};
+    if(observe&&!readError)return observePublication(load);
   },[observe,readError,load]);
 
   async function preflight(){

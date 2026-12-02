@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicationReader, publicationPollNeeded } from '../../web/src/publication-read.ts';
+import { createPublicationReader, observePublication, publicationPollNeeded } from '../../web/src/publication-read.ts';
+import { shouldObserveOpsPublication } from '../../web/src/ops-publication.ts';
 const deferred = () => { let resolve, reject; const promise = new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject}; };
 
 test('publication refresh is single-flight and failures preserve existing data until explicit retry', async () => {
@@ -35,4 +36,51 @@ test('rejected adoption enters the error state and later explicit refresh can re
  const reader=createPublicationReader({read:async()=>++reads,onValue:value=>{if(value===1)throw Error('invalid projection');accepted.push(value);},onError:error=>errors.push(error.message)});
  await reader.refresh();assert.deepEqual(errors,['invalid projection']);assert.deepEqual(accepted,[]);
  await reader.refresh();assert.deepEqual(accepted,[2]);assert.equal(reads,2);reader.close();
+});
+
+test('foreground observation pauses in the background, coalesces in-flight reads and uses a fixed budget', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const visibility = new EventTarget();
+  visibility.visibilityState = 'visible';
+  const setVisibility = state => {
+    visibility.visibilityState = state;
+    visibility.dispatchEvent(new Event('visibilitychange'));
+  };
+  const first = deferred();
+  let reads = 0;
+  const stop = observePublication(() => ++reads === 1 ? first.promise : undefined, visibility);
+  t.after(stop);
+  setVisibility('hidden');
+  t.mock.timers.tick(60_000);
+  assert.equal(reads, 0);
+  setVisibility('visible');
+  t.mock.timers.tick(4_000);
+  assert.equal(reads, 1);
+  setVisibility('hidden');
+  setVisibility('visible');
+  t.mock.timers.tick(60_000);
+  assert.equal(reads, 1);
+  first.resolve();
+  await Promise.resolve();
+  for (const delay of [10_000,20_000,30_000]) {
+    t.mock.timers.tick(delay);
+    await Promise.resolve();
+  }
+  assert.equal(reads, 4);
+  setVisibility('hidden');
+  setVisibility('visible');
+  t.mock.timers.tick(120_000);
+  assert.equal(reads, 4);
+});
+
+test('operations observes only the original active publication or its unsettled receipts', () => {
+  for (const status of ['WAITING_SCHEDULER', 'RUNNING_CLOUD_TEST', 'ACTIVE_CLOUD_TEST']) {
+    assert.equal(shouldObserveOpsPublication({status}),true);
+  }
+  assert.equal(shouldObserveOpsPublication({status:'COMPLETED_CLOUD_TEST',monitoringVerified:false}),true);
+  assert.equal(shouldObserveOpsPublication({status:'COMPLETED_CLOUD_TEST',failureSettlement:'PENDING'}),true);
+  assert.equal(shouldObserveOpsPublication({status:'COMPLETED_CLOUD_TEST',monitoringVerified:true}),false);
+  assert.equal(shouldObserveOpsPublication({status:'COMPLETED_CLOUD_TEST',failureSettlement:'CONFIRMED'}),false);
+  assert.equal(shouldObserveOpsPublication({status:'STOPPED',monitoringVerified:false}),false);
+  assert.equal(shouldObserveOpsPublication(),false);
 });

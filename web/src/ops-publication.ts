@@ -171,3 +171,11 @@ export async function readOpsBatchLineage(api: Reader,target: MonitorTarget,batc
     throw Error("字段来源与原发布版本或批次不一致。");
   return history.runs.find(batch=>batch.id===batchId)?.fieldLineage;
 }
+
+export function shouldObserveOpsPublication(value?: Awaited<ReturnType<typeof readOpsPublication>>) {
+  return Boolean(value && (
+    ["WAITING_SCHEDULER", "RUNNING_CLOUD_TEST", "ACTIVE_CLOUD_TEST"].includes(value.status ?? "") ||
+    value.status === "COMPLETED_CLOUD_TEST" &&
+      (value.monitoringVerified === false || value.failureSettlement === "PENDING")
+  ));
+}
