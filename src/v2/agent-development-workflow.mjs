@@ -19,6 +19,7 @@ import { isFundContext } from "./fund-contexts.mjs";
 import { createFundTestSql, fundDevelopmentBinding, fundRehearsalMatchesPlan, fundRunMatchesRegisteredResult, fundValidationMatches, recheckFundDevelopmentReceipt, verifiedFundRun } from "./fund-delivery.mjs";
 import { syncSqlColumnsMatch, syncSqlContractId, syncSqlRowsMatch } from "./sync-sql-input.mjs";
 import {rehearsalWakeFor,rehearsalWakeMatches,validRehearsalSettlementEvidence} from './rehearsal-wake.mjs';
+import {agentCalendarMatches, agentCalendarScheduledFor} from './agent-calendar-preparation.mjs';
 
 export const durableDeliveryMode = "DURABLE_AGENT_DELIVERY_V1";
 export const standaloneManualDeliveryMode='DURABLE_MANUAL_DELIVERY_V1';
@@ -268,12 +269,18 @@ export function createDurableAgentDelivery({ store, project, runner, artifactSto
         actual.runId !== expected.runId || !isDeepStrictEqual(actual.requirementBinding,expected.requirementBinding))
       throw fail(409,"交付准备的代码版本、Spark 批次或需求依据已变化");
   };
+  const checkCalendarPlan = (plan, choice) => {
+    if ((plan.calendar.schema === "shuduo-calendar/v2") !== (choice !== undefined))
+      throw fail(409, "已保存的交易日历与交付包不一致");
+    if (choice !== undefined) agentCalendarScheduledFor(plan, choice);
+  };
   const bundleFor = async task => {
     const item = store.get("delivery_package", task.packageId, project);
     if (!item || item.digest !== task.packageDigest || item.manifest.source.sqlHash !== task.sourceSqlHash)
       throw fail(409, "交付文件与已核验源版本不一致");
     await artifactStore.verify(item.artifact, "delivery-package", item.digest, deliveryArtifactValue(item));
     const plan = validateDeliveryPackage(item, task.packageDigest);
+    checkCalendarPlan(plan, task.calendarSelection);
     if (plan.source.fundDevelopment) {
       const agent = store.get("agent",task.sourceAgentTaskId,project);
       const {revision,run} = source(agent);
@@ -322,6 +329,8 @@ export function createDurableAgentDelivery({ store, project, runner, artifactSto
     const item = store.get("delivery_package", task.packageId, project);
     assertTaskScope(task);
     if (!item || item.digest !== task.packageDigest) throw fail(409, "交付包检查点不完整");
+    if (task.calendarSelection !== undefined || !agentCalendarMatches(item, undefined))
+      checkCalendarPlan(validateDeliveryPackage(item, task.packageDigest), task.calendarSelection);
     validateDeliveryPackage(item, task.packageDigest);
     const value = deliveryArtifactValue(item);
     if (item.artifact) await artifactStore.verify(item.artifact,"delivery-package",item.digest,value);
@@ -360,25 +369,39 @@ export function createDurableAgentDelivery({ store, project, runner, artifactSto
     const task = get(dedup.id);
     return publicDeliveryTask(terminal.has(task.status) ? task : await persistDeliveryArtifact(task));
   }
-  async function create(agent, key, expected, {preparationTrigger}={}) {
+  async function create(agent, key, expected, {preparationTrigger, calendarSelection}={}) {
     if(standaloneManual)throw fail(422,'独立手工交付不能接受Agent任务作为来源');
     assertExecutionScope(agent);
     const { run, revision } = source(agent);
     if (agent.fundPreparation && !expected) throw fail(422,"基金交付须提供已核对的确切开发来源");
     if (expected) checkPinnedSource(agent,{revision,run},expected);
+    if (calendarSelection !== undefined && (!expected || agent.fundPreparation || preparationTrigger))
+      throw fail(403, "所选交易日历须由原工程师在受邀窗口明确提交");
     const requirement = agent.requirements ? sqlRequirementBinding(agent.requirements) : undefined;
     const findExisting = () => store.list(resource, project).find(t => t.mode === durableDeliveryMode && t.sourceAgentTaskId === agent.id &&
       t.sourceRevisionId === revision.id && t.sourceRunId === run.id && t.sourceSqlHash === revision.hash &&
-      isDeepStrictEqual(t.sourceRequirementBinding,requirement) && ["QUEUED","RUNNING","SUCCEEDED"].includes(t.status));
+      isDeepStrictEqual(t.sourceRequirementBinding,requirement) &&
+      (t.calendarSelection !== undefined || calendarSelection !== undefined || ["QUEUED","RUNNING","SUCCEEDED"].includes(t.status)));
     const namespace = `${project}:durable-delivery:${agent.id}:${key}`;
-    const signature = hash(JSON.stringify({runId:run.id, revisionHash:revision.hash, ...(requirement ? {requirement} : {})}));
+    const signature = hash(JSON.stringify({runId:run.id, revisionHash:revision.hash, ...(requirement ? {requirement} : {}),
+      ...(calendarSelection !== undefined ? {calendarSelection} : {})}));
     const existing = findExisting();
-    if (existing) assertSqlRequirementPackageSource(store.get("delivery_package", existing.packageId, project), {agent,run,revision});
+    const checkExisting = item => {
+      if (!isDeepStrictEqual(item.calendarSelection, calendarSelection))
+        throw fail(409, "原版本已有交付，交易日历与本次请求不同");
+      const saved = store.get("delivery_package", item.packageId, project);
+      if (calendarSelection !== undefined && !agentCalendarMatches(saved, calendarSelection))
+        throw fail(409, "交付包与原交易日历不符");
+      assertSqlRequirementPackageSource(saved, {agent,run,revision});
+    };
+    if (existing) checkExisting(existing);
     let bundle, artifact;
     if (!existing && !store.deduplicatedId(namespace)) {
       const family = validationFamilyForContext(revision.contextId);
-      bundle = createDeliveryPackage({run,revision,agent,name:agent.fundPreparation ? undefined : family?.id === validationContractId
+      bundle = createDeliveryPackage({run,revision,agent,calendarSelection,invitedRegisteredCalendar:calendarSelection !== undefined,
+        name:agent.fundPreparation ? undefined : family?.id === validationContractId
         ? "客户资产 T+1 · Agent交付" : "股票持仓＋可用现金（非客户全资产）· Agent交付"});
+      if (calendarSelection !== undefined) agentCalendarScheduledFor(validateDeliveryPackage(bundle, bundle.digest), calendarSelection);
       if (agent.fundPreparation) {
         await recheckFundDevelopmentReceipt({agent,run,revision},bundle.manifest.source.fundDevelopment,runner);
         const fresh = store.get("agent",agent.id,project);
@@ -396,9 +419,10 @@ export function createDurableAgentDelivery({ store, project, runner, artifactSto
     }
     const dedup = store.deduplicate(namespace, signature, () => {
       const equivalent = existing ?? findExisting();
-      if (equivalent) return equivalent;
+      if (equivalent) { checkExisting(equivalent); return equivalent; }
       const task = store.create(resource, project, { mode, sourceAgentTaskId: agent.id, sourceRunId: run.id, sourceRevisionId: revision.id, sourceSqlHash: revision.hash, submittedBy: agent.submittedBy, status: "QUEUED",
         stage:artifact?"PACKAGE_READY":"PACKAGE_PERSISTING", packageDigest: bundle.digest,...(requirement?{sourceRequirementBinding:requirement}:{}),
+        ...(calendarSelection !== undefined ? {calendarSelection} : {}),
         ...(preparationTrigger==="SIGNED_BACKGROUND_EVENT"?{preparationTrigger}:{}),
         ...(expected?{sourcePinned:true,preparationRequestId:key}:{}), completionScope: "DELIVERY_PREPARATION", fullLifecycleE2E: false, publicDeployed: false });
       const item = store.create("delivery_package", project, { ...bundle, ...(artifact?{artifact}:{}), sourceRunId: run.id, agentDeliveryTaskId:task.id, stage: "M2A", published: false });
@@ -406,6 +430,7 @@ export function createDurableAgentDelivery({ store, project, runner, artifactSto
     });
     await persist();
     const task = get(dedup.id);
+    if (calendarSelection !== undefined || task.calendarSelection !== undefined) checkExisting(task);
     return publicDeliveryTask(expected ? await persistDeliveryArtifact(task) : task);
   }
   async function reconcile(id, {passive=false, resultEvent=false, rehearsalWakeId, ownerReconciliationActor} = {}) {

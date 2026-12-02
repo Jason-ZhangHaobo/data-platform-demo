@@ -34,7 +34,7 @@ export function savedInvitedTaskDelivery({store,project,actorId,selection}) {
 
 export function invitedDeliveryRecord(delivery) {
   const fields=['id','version','mode','status','stage','sourceAgentTaskId','sourceRevisionId','sourceSqlHash','sourceRunId',
-    'sourcePinned','rehearsalPinned','packageId','packageDigest','verificationId'];
+    'sourcePinned','rehearsalPinned','packageId','packageDigest','verificationId','calendarSelection'];
   return Object.fromEntries(fields.filter(k=>delivery[k]!==undefined).map(k=>[k,delivery[k]]));
 }
 

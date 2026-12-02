@@ -101,6 +101,7 @@ export function createDeliveryPackage({
   manualAuthor = false,
   syncContext,
   calendarSelection,
+  invitedRegisteredCalendar = false,
 }) {
   const syncInput = agent?.syncInput || revision?.syncInput || run?.syncInput
     ? syncSqlDeliverySource({ agent, run, revision }) : undefined;
@@ -179,7 +180,9 @@ export function createDeliveryPackage({
   const requirements=frozenSqlRequirements({agent: syncInput?.developmentMode === "MANUAL" ? undefined : agent,run,revision});
   const holdingsCompilation=holdingsSqlGenerationForRevision(agent,revision);
   if(distribution&&revision.source==='LIVE_MODEL'&&!requirements)throw fail("分布Agent交付缺少当前版本的冻结需求依据");
-  if(calendarSelection!==undefined&&run.isolation==='FUNCTION_PROCESS')throw fail('公告日历选择当前仅在本机新交付中支持');
+  if (calendarSelection !== undefined && remoteExecution &&
+      (!invitedRegisteredCalendar || !agent || fund || distribution || manualAuthor || reference || syncInput))
+    throw fail('此远程来源不支持登记交易日历');
   const calendar = calendarSelection===undefined ? {
     schema: "shuduo-calendar/v1",
     kind: "SYNTHETIC_DEMO",
