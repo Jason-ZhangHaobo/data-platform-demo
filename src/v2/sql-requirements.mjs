@@ -2,7 +2,8 @@ import {fundRequirementScope} from "./fund-requirement-contract.mjs";
 import {isFundContext} from "./fund-contexts.mjs";
 import {distributionMetadataForContext} from './output-contract-metadata.mjs';
 import {createHash} from 'node:crypto';
-import {getContext,validationFamilyForContext} from './context.mjs';
+import {getContext,otherHoldingsScope,validationFamilyForContext} from './context.mjs';
+import {holdingsSqlStagesProtocol,verifiedHoldingsSqlGeneration} from './holdings-sql-stages.mjs';
 import {sqlRequirementProtocol,sqlRequirementFields,validSqlRequirementInterpretation,sqlRequirementReportMatches} from './sql-requirement-contract.mjs';
 import {verifiedSqlClarification} from './sql-clarification-snapshot.mjs';
 import {clarificationAttribution} from './sql-clarification-contract.mjs';
@@ -58,6 +59,18 @@ export function verifiedSqlRequirementForRevision(report,task,revision){
   report.revisionId===revision.id&&report.sqlHash===revision.hash&&
   (revision.requirementBinding===undefined||same(revision.requirementBinding,sqlRequirementBinding(report))));
 }
+
+export function holdingsSqlGenerationForRevision(agent,revision){
+ const generation=revision?.holdingsSqlGeneration;
+ if(agent?.holdingsSqlProtocol===undefined&&generation===undefined)return;
+ if(agent?.holdingsSqlProtocol!==holdingsSqlStagesProtocol||agent.mode!=='LIVE_MODEL'||agent.requestBound!==true||
+  !otherHoldingsScope(agent.contextId)||revision?.id!==agent.revisionId||revision?.sql!==agent.sql||
+  revision?.hash!==generation?.sqlHash||revision?.source!==agent.mode||revision?.author!==agent.submittedBy||
+  revision?.contextId!==agent.contextId||!verifiedSqlRequirementForRevision(agent.requirements,agent,revision)||
+  !verifiedHoldingsSqlGeneration(generation,agent.sql,sqlRequirementBasis(agent.message,getContext(agent.contextId),agent.clarification)))
+  throw Object.assign(Error('持仓明细与保存的需求或 SQL 版本不一致'),{status:409,code:'HOLDINGS_SQL_GENERATION_CHANGED'});
+ return generation;
+}
 // Only a checked original model task can supply evidence. Handwritten code and
 // historical packages do not inherit an explanation from an unrelated Agent.
 export function frozenSqlRequirements({agent,run,revision}){
@@ -101,5 +114,6 @@ export function assertSqlRequirementPackageSource(bundle,{agent,run,revision}){
  if(!bundle?.manifest)throw fail();
  const frozen=frozenSqlRequirements({agent,run,revision}),binding=frozen?sqlRequirementBinding(frozen):undefined;
  if(!same(bundle.manifest?.source?.requirement,binding))throw fail();
+ if(!same(bundle.manifest.source?.holdingsCompilation,holdingsSqlGenerationForRevision(agent,revision)))throw fail();
  return frozen;
 }

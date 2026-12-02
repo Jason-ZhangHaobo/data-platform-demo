@@ -271,6 +271,24 @@ test("file verifier consumes test SQL and returns explicit unpublished rehearsal
     ["SUCCEEDED", "SUCCEEDED", "SUCCEEDED"],
   );
 });
+test("local replay of an unchanged remote delivery plan has separate rehearsal provenance", async () => {
+  const value = source();
+  value.run.engineVersion = "3.5.9";
+  value.run.isolation = "FUNCTION_PROCESS";
+  const bundle = createDeliveryPackage(value),
+    directory = folder(bundle);
+  const input = {directory, expectedDigest:bundle.digest, scheduledFor:"2026-09-11T09:00:00+08:00"};
+  const runner = async payload => ({...proof(payload), engineVersion:"3.5.9"});
+  const local = await verifyDeliveryDirectory(input,{runner,localReplay:true});
+  assert.equal(local.status,"SUCCEEDED");
+  assert.equal(local.mode,"LOCAL_REPLAY_OF_REMOTE_PLAN");
+  assert.equal(local.packageDigest,bundle.digest);
+  assert.equal(local.published,false);
+  assert.equal(local.schedulerTriggered,false);
+  const worker = await verifyDeliveryDirectory(input,{runner});
+  assert.equal(worker.mode,"CLOUD_ISOLATED_FILE_REHEARSAL");
+  assert.equal(worker.packageDigest,local.packageDigest);
+});
 test("missing or failing SQL tests cannot produce a passing file rehearsal", async () => {
   const bundle = build(),
     directory = folder(bundle);

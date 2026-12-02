@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { checkedPositionProjection } from "./authorized-position-rows.mjs";
 
 export const holdingsPositionFields = Object.freeze(["position_id", "client_id", "security_code", "market_value"]);
+export const holdingsSqlStagesProtocol = "shuduo-holdings-sql-stages/v1";
 
 export function compileHoldingsRows(positionRowsSql, { stockOnly = false } = {}) {
   const sql = checkedPositionProjection(positionRowsSql, holdingsPositionFields);
@@ -32,4 +34,26 @@ FROM eligible_clients c
 LEFT JOIN position_totals p ON c.client_id = p.client_id
 LEFT JOIN cash_totals b ON c.client_id = b.client_id
 ORDER BY c.client_id`;
+}
+
+export function compileHoldingsSqlGeneration(positionRowsSql, basis) {
+  const stockOnly = basis.constraints.includes("STOCK_POSITIONS_ONLY");
+  const sql = compileHoldingsRows(positionRowsSql, { stockOnly });
+  return { sql, generation: {
+    protocol: holdingsSqlStagesProtocol,
+    basisDigest: basis.digest,
+    positionRowsSql,
+    sqlHash: createHash("sha256").update(sql).digest("hex"),
+  } };
+}
+
+export function verifiedHoldingsSqlGeneration(generation, sql, basis) {
+  if (generation?.protocol !== holdingsSqlStagesProtocol || Object.keys(generation).length !== 4 ||
+      generation.basisDigest !== basis?.digest) return false;
+  try {
+    const rebuilt = compileHoldingsSqlGeneration(generation.positionRowsSql, basis);
+    return rebuilt.sql === sql && rebuilt.generation.sqlHash === generation.sqlHash;
+  } catch {
+    return false;
+  }
 }

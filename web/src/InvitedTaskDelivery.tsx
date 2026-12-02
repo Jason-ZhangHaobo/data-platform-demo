@@ -125,7 +125,8 @@ export default function InvitedTaskDelivery({source,api,access,verified,testSour
       {canPrepare&&<button type="button" className="button primary" disabled={working||reading} onClick={()=>void act('prepare')}>
         {preparedHere?'按原请求准备文件':'生成八份交付文件'}</button>}
       {verified&&!bundle&&!canPrepare&&<p>{mayWrite?'此版本尚无可用的交付准备依据。':'在原任务可写的受邀开发窗口可准备文件。'}</p>}
-      {bundle&&<><DeliveryFilePreview key={bundle.digest} bundle={bundle} current onDownload={(name,body)=>requestTextDownload(name,body,'text/plain;charset=utf-8')}/>
+      {bundle&&<><DeliveryFilePreview key={bundle.digest} bundle={bundle} current holdingsSqlReview={workflow.holdingsSqlReview}
+        onDownload={(name,body)=>requestTextDownload(name,body,'text/plain;charset=utf-8')}/>
         <div className="invited-delivery-actions"><button type="button" className="button" onClick={download}><Download size={14}/>下载版本化交付包</button>
           {rehearsalAction==='START'&&<button type="button" className="button primary" disabled={working||reading} onClick={()=>void act('rehearse')}>委托一次 Spark 文件演练</button>}</div>
         {downloadNotice&&<small role="status">{downloadNotice}</small>}

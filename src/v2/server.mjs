@@ -458,9 +458,10 @@ export function createV2Server(options = {}) {
     assertDevelopmentExecutionWindow(developmentAccess, options.now?.() ?? Date.now());
   };
   const assertNewSpark = () => rawRunner.assertWriteReady?.();
-  const fundPilotReady=Boolean(!local && privateSmokeEnabled && developmentAccess?.requestDigest && env.V2_INVITED_FUND_DEVELOPMENT==="true" &&
+  const requestScopedSqlReady=Boolean(!local && privateSmokeEnabled && developmentAccess?.requestDigest &&
     env.V2_DURABLE_SQL_AGENT_ENABLED==="true" && rawRunner.durable && runnerDescriptor.transport==="PRIVATE_OSS_QUEUE" &&
     runnerDescriptor.healthVerified===true && runnerDescriptor.publicWriteEnabled===true);
+  const fundPilotReady=requestScopedSqlReady && env.V2_INVITED_FUND_DEVELOPMENT==="true";
   const invitedFundContexts=()=>fundContextIds.map(id=>{
     const {id:contextId,name,businessDate,definition,validationFamily,outputContract,capabilities,tables}=publicContext(id);
     return {id:contextId,name,businessDate,definition,validationFamily,outputContract,capabilities,
@@ -554,6 +555,7 @@ export function createV2Server(options = {}) {
     ? createDurableSqlAgent({ store, project: PROJECT, runner: durableDevelopment, generator,
       persist: persistDevelopment, getContext, contextIds, contractId: validationContractId, resolveValidationFamily:validationFamilyForContext,
       fundSqlStages: fundPilotReady && env.V2_INVITED_FUND_SQL_STAGES === "true",
+      invitedHoldingsSqlStages: requestScopedSqlReady && env.V2_INVITED_HOLDINGS_SQL_STAGES === "true",
       assertModelBudget: () => { assertNewSpark(); budget.assertCanStartModel(); },
       assertRunBudget: () => { assertNewSpark(); budget.assertCanStartRemoteSpark(); },
       assertExecutionScope: assertTargetTask,
@@ -6870,6 +6872,11 @@ export function createV2Server(options = {}) {
           delivery = get("agent_delivery_task", delivery.id);
         }
         const {bundle, verification} = workflowDeliveryEvidence(delivery);
+        if (!invitedDelivery && bundle && (agent.holdingsSqlProtocol !== undefined ||
+          bundle.manifest?.source?.holdingsCompilation !== undefined)) {
+          validateDeliveryPackage(bundle,delivery.packageDigest);
+          assertSqlRequirementPackageSource(bundle,{agent,run,revision});
+        }
         let invitedRehearsalEvidence;
         if(invitedDelivery && bundle){
           if(bundle.agentDeliveryTaskId!==delivery.id || bundle.sourceRunId!==run.id || bundle.manifest?.source?.projectId!==PROJECT || bundle.manifest?.source?.sqlHash!==revision.hash ||

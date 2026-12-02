@@ -25,17 +25,18 @@ import { runV2Cli } from '../../bin/shuduo.mjs';
 import { handleV2Mcp } from '../../bin/shuduo-mcp.mjs';
 import { runSpark, runtimeConfig } from '../../src/v2/spark.mjs';
 import { syntheticSqlRequirement } from './fixtures/sql-requirement.mjs';
-import { fundLoopbackReproduction } from './fixtures/fund-reproduction.mjs';
+import { fundLoopbackReproduction, holdingsLoopbackReproduction } from './fixtures/fund-reproduction.mjs';
 import { fundContextIds } from '../../src/v2/fund-contexts.mjs';
 import { fundRequirementScope } from '../../src/v2/fund-requirement-contract.mjs';
 import { fundExecutionBody } from '../../src/v2/fund-preparation-client.mjs';
 import { sqlRequirementBasis } from '../../src/v2/sql-requirements.mjs';
+import { compileHoldingsRows, holdingsSqlStagesProtocol } from '../../src/v2/holdings-sql-stages.mjs';
 import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
 import { agentReviewEvidencePath, publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from '../../src/v2/publication-request.mjs';
 import { validatePrivateApplicationRequest } from '../../src/v2/private-application.mjs';
 import { signSchedulerTick } from '../../src/v2/scheduler-tick.mjs';
 import { runConsumerAcceptance } from '../../scripts/verify-service-consumer.mjs';
-import { validateDeliveryPackage } from '../../src/v2/delivery.mjs';
+import { computeManifestDigest, validateDeliveryPackage } from '../../src/v2/delivery.mjs';
 import { cloudV3PhaseAttribution } from '../../src/v2/cloud-v3-phase-attribution.mjs';
 import { createCloudPublication } from '../../src/v2/cloud-publication.mjs';
 import { batchServiceHistoryTarget, opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsPublication } from '../../web/src/ops-publication.ts';
@@ -183,7 +184,7 @@ test('first-case entry preflight optionally verifies the same-origin script from
 });
 
 async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredRequirement=false,stableOrigin=false,
-  queueTimeoutMs=180000,contextualModel=false,sqlForAttempt,fundProviderFixture=false,fundStagesFixture,reproduction,holdModel}={}) {
+  queueTimeoutMs=180000,contextualModel=false,sqlForAttempt,fundProviderFixture=false,fundStagesFixture,holdingsRowsFixture,reproduction,holdModel}={}) {
   const directory = mkdtempSync(join(tmpdir(), 'shuduo-pilot-journey-'));
   let now = Date.now(), app, store, base, cookie, csrf, cloudState, modelCalls = 0, jobCreates = 0, loseSubmission = false, modelFault=false;
   let loseArtifactAcknowledgement=false, loseWakeAcknowledgement=false, loseReleaseAcknowledgement=false,loseConsumptionAfter=undefined, packageWrites=0, warmWorkerReady=true;
@@ -276,22 +277,30 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     };
     const sqlModelFetch=async (url,request)=>{
       assert.ok(url.endsWith('/chat/completions'));
-      const prompt=JSON.parse(JSON.parse(request.body).messages[1].content);
+      const body=JSON.parse(request.body), prompt=JSON.parse(body.messages[1].content);
       if(reproduction){
-        if(url!==reproduction.baseUrl+'/chat/completions'||modelCalls!==0||!prompt.executionContract.fundStages||
-            prompt.context.tables.some(table=>Object.hasOwn(table,'rows')))throw Error('LOCAL_FUND_REPRODUCTION_REQUEST_MISMATCH');
+        const expectedContract = reproduction.scope === 'FUND' ? prompt.executionContract.fundStages :
+          prompt.executionContract.source === 'authorized_positions' && body.response_format.schema.anyOf[0].properties.positionRowsSql;
+        if(url!==reproduction.baseUrl+'/chat/completions'||modelCalls!==0||!expectedContract||
+            prompt.context.tables.some(table=>Object.hasOwn(table,'rows')))throw Error('LOCAL_MODEL_REPRODUCTION_REQUEST_MISMATCH');
         modelCalls++;
         return fetch(url,{...request,redirect:'error'});
       }
       const context=getContext(prompt.requirementBasis.contextId);
       const generated=await modelFixture({context,message:prompt.request,fundBasisDigest:prompt.requirementBasis.digest});
+      if(holdingsRowsFixture){
+        assert.equal(prompt.executionContract.source,'authorized_positions');
+        assert.ok(body.response_format.schema.anyOf[0].properties.positionRowsSql);
+        assert.ok(prompt.context.tables.every(table=>!Object.hasOwn(table,'rows')));
+        return Response.json({choices:[{message:{content:JSON.stringify({...generated,sql:undefined,positionRowsSql:holdingsRowsFixture})}}],usage:generated.usage});
+      }
       const reply=fundStagesFixture ? {...generated,sql:undefined,fundStages:fundStagesFixture} : generated;
       if (fundStagesFixture) assert.ok(prompt.executionContract.fundStages);
       return Response.json({choices:[{message:{content:JSON.stringify(reply)}}],usage:generated.usage});
     };
     app = createV2Server({ store, businessStore, root: directory, env, runner, agentWakeTransport, now: () => now, artifactStore,
       ingress: createFcIngress({publicHttpEnabled:true,publicReadOnly:env.V2_FC_PUBLIC_READ_ONLY==='true'}),
-      ...(fundProviderFixture ? {sqlModelFetch} : {generator:modelFixture}) });
+      ...(fundProviderFixture || holdingsRowsFixture || reproduction ? {sqlModelFetch} : {generator:modelFixture}) });
     app.auth.bootstrapAdmin({ email: env.V2_BOOTSTRAP_ADMIN_EMAIL, password: 'SyntheticJourney!2026', displayName: '虚构开发者' });
     const port=stableOrigin && base ? Number(new URL(base).port) : 0;
     await new Promise(r => app.server.listen(port, '127.0.0.1', r)); base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
@@ -3498,6 +3507,230 @@ test('an invited derived task progresses on original events after client disconn
   assert.deepEqual(f.store.get('agent',source.task.id,PROJECT),originalParent);
   assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:1});
   assert.equal(f.queueCounts().jobWriteAttempts,1);
+});
+
+test('invited registered holdings keep their compiled SQL protocol after controller restart', async t => {
+  const projection='SELECT position_id, client_id, security_code, market_value FROM authorized_positions';
+  const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,
+    stableOrigin:true,holdingsRowsFixture:projection});
+  const contextId='stock-cash-cash-change';
+  const body={message:'核对虚构股票持仓与现金，不计入其他品类',sql:'SELECT 1',contextId};
+  f.env.V2_INVITED_HOLDINGS_SQL_STAGES='true';
+  await f.restart();
+  const unbound=await f.call('/agent/tasks',body,randomUUID());
+  assert.equal(unbound.status,202);
+  assert.equal(unbound.body.holdingsSqlProtocol,undefined);
+
+  const key=randomUUID();
+  const starts=Math.max(f.now(),Date.parse(unbound.body.createdAt)+1);
+  f.later(starts-f.now());
+  f.env.V2_PUBLIC_DEVELOPMENT_STARTS_AT=new Date(starts).toISOString();
+  f.env.V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST=developmentRequestDigest(sha256(key),sha256(JSON.stringify(body)));
+  await f.restart();
+  assert.equal((await f.call('/agent/tasks',{...body,message:'改用其他范围'},key)).status,403);
+  const created=await f.call('/agent/tasks',body,key);
+  assert.equal(created.status,202,created.body.message);
+  assert.equal(created.body.holdingsSqlProtocol,holdingsSqlStagesProtocol);
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
+  delete f.env.V2_INVITED_HOLDINGS_SQL_STAGES;
+  await f.restart();
+  assert.equal((await f.call('/agent/tasks',body,key)).body.id,created.body.id);
+  const path='/agent/tasks/'+created.body.id;
+  const advance=task=>f.call(path+'/advance',{expectedVersion:task.version});
+  const generated=await advance(created.body);
+  assert.equal(generated.body.stage,'READY_FOR_RUN',generated.body.error);
+  const revision=f.store.get('revision',generated.body.revisionId,PROJECT);
+  const expectedSql=compileHoldingsRows(projection,{stockOnly:true});
+  assert.equal(revision.sql,expectedSql);
+  assert.deepEqual(revision.holdingsSqlGeneration,{protocol:holdingsSqlStagesProtocol,
+    basisDigest:generated.body.requirements.basis.digest,positionRowsSql:projection,sqlHash:sha256(expectedSql)});
+  await f.restart();
+  const incorrect={...revision.holdingsSqlGeneration,basisDigest:'f'.repeat(64)};
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:incorrect});
+  assert.equal((await advance(generated.body)).body.code,'HOLDINGS_SQL_GENERATION_CHANGED');
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:0});
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:revision.holdingsSqlGeneration});
+  const waiting=await advance(generated.body);
+  assert.equal(waiting.body.stage,'WAITING_FOR_RUN');
+  const run=f.store.get('run',waiting.body.runId,PROJECT);
+  const prepared=run.remoteSubmission.prepared;
+  assert.equal(JSON.parse(prepared.job.body).sql,expectedSql);
+  const family=validationFamilyForContext(contextId);
+  f.complete(prepared,process.env.SHUDUO_TEST_LOCAL_SPARK_INVITED_HOLDINGS==='true'
+    ? await measuredSpark(t,f,prepared,'invited holdings protocol recovery')
+    : {status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,durationMs:100,
+      rows:getContext(contextId).expected,validation:{passed:true,contractId:family.id,
+        regressions:family.contextIds.map(value=>({contextId:value,passed:true}))}});
+  await f.restart();
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:incorrect});
+  assert.equal((await advance(waiting.body)).body.code,'HOLDINGS_SQL_GENERATION_CHANGED');
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:revision.holdingsSqlGeneration});
+  const completed=await advance(waiting.body);
+  assert.equal(completed.body.status,'SUCCEEDED',completed.body.error);
+  assert.equal(completed.body.runId,run.id);
+  assert.equal(completed.body.revisionId,revision.id);
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:1});
+});
+
+test('invited structured holdings derivation reaches the original batch through signed events after client disconnect', async t => {
+  const reproduction=holdingsLoopbackReproduction();
+  const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,reproduction,
+    holdingsRowsFixture:'SELECT p.position_id, p.client_id, p.security_code, p.market_value FROM authorized_positions p'});
+  const contextId='stock-cash-equal-value-positions', context=getContext(contextId);
+  const owner=(await f.call('/auth/session')).body.user.id;
+  const parent=seedContextDerivation(f.store,PROJECT,{actorId:owner,contextId:'equal-value-positions'});
+  const originalParent=f.store.get('agent',parent.task.id,PROJECT);
+  const definition=liveLifecyclePlan(20,{contractId:currentLiveLifecycleContract.id}).selectedCases
+    .find(item=>item.id==='v3-change--equal-value-positions--stock-cash-equal-value-positions');
+  assert.ok(definition);
+  const key=randomUUID();
+  const body=agentContextDerivationBody({message:definition.request,sql:parent.sql,contextId,derivation:parent.derivation});
+  const starts=Math.max(f.now(),Date.parse(originalParent.createdAt)+1);
+  f.later(starts-f.now());
+  Object.assign(f.env,{
+    V2_INVITED_HOLDINGS_SQL_STAGES:'true',
+    V2_PUBLIC_DEVELOPMENT_STARTS_AT:new Date(starts).toISOString(),
+    V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST:developmentRequestDigest(sha256(key),sha256(JSON.stringify(body))),
+  });
+  await f.restart();
+  const created=await f.call('/agent/tasks',body,key);
+  assert.equal(created.status,202,created.body.message);
+  assert.equal(created.body.holdingsSqlProtocol,holdingsSqlStagesProtocol);
+  const id=created.body.id;
+  const delegated=await f.call('/agent/tasks/'+id+'/background',{expectedVersion:created.body.version,maxEvents:3});
+  assert.equal(delegated.status,202);
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
+
+  // Closing the last HTTP connection leaves only the saved grant and object events.
+  delete f.env.V2_INVITED_HOLDINGS_SQL_STAGES;
+  await f.restart();
+  const firstWake=f.wakes[0];
+  assert.equal((await f.privateCall(firstWake)).status,200);
+  assert.equal(f.store.get('agent',id,PROJECT).stage,'READY_FOR_RUN');
+  assert.equal((await f.privateCall(firstWake)).status,200);
+  const secondWake=f.wakes[1];
+  await f.restart();
+  assert.equal((await f.privateCall(secondWake)).status,200);
+  const waiting=f.store.get('agent',id,PROJECT);
+  assert.equal(waiting.stage,'WAITING_FOR_RUN');
+  const revision=f.store.get('revision',waiting.revisionId,PROJECT), generation=revision.holdingsSqlGeneration;
+  const prepared=f.store.get('run',waiting.runId,PROJECT).remoteSubmission.prepared;
+  assert.equal(revision.sql,compileHoldingsRows(generation.positionRowsSql,{stockOnly:true}));
+  assert.equal(generation.basisDigest,waiting.requirements.basis.digest);
+  assert.equal(generation.sqlHash,sha256(revision.sql));
+  assert.equal(JSON.parse(prepared.job.body).sql,revision.sql);
+  const family=validationFamilyForContext(contextId);
+  const result=reproduction ? await measuredSpark(t,f,prepared,'invited holdings derivation') : {
+    status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,durationMs:100,
+    rows:context.expected,validation:{passed:true,contractId:family.id,
+      regressions:family.contextIds.map(value=>({contextId:value,passed:true}))},
+  };
+  const values=rows=>rows.toSorted((a,b)=>a.client_id.localeCompare(b.client_id))
+    .map(row=>[row.client_id,Number(row.holding_market_value),Number(row.available_cash),Number(row.total_assets),Number(row.security_count)]);
+  assert.deepEqual(values(result.rows),values(context.expected));
+  f.complete(prepared,result);
+  const callback=f.resultEvent(prepared.resultKey);
+  await f.restart();
+  assert.equal((await f.privateCall(callback)).status,200);
+  assert.equal((await f.privateCall(callback)).status,200);
+  assert.equal(f.wakes.length,3);
+  assert.equal((await f.privateCall(f.wakes[2])).status,200);
+  assert.equal((await f.privateCall(f.wakes[2])).status,200);
+
+  const agentPath='/agent/tasks/'+id;
+  const completedBackground=(await f.call(agentPath+'/background')).body;
+  assert.equal(completedBackground.status,'COMPLETED');
+  assert.equal(completedBackground.consumedEvents,3);
+  const preparation=(await f.call(agentPath+'/workflow')).body.preparationSource;
+  assert.equal(preparation?.revisionId,revision.id);
+  const deliveryKey=randomUUID(), invalid={...generation,positionRowsSql:'SELECT 1 FROM authorized_positions'};
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:invalid});
+  const rejected=await f.call(agentPath+'/prepare-delivery',{expectedSource:preparation},deliveryKey);
+  assert.equal(rejected.body.code,'HOLDINGS_SQL_GENERATION_CHANGED');
+  assert.equal(f.store.list('delivery_package',PROJECT).length,0);
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:generation});
+  const delivery=await f.call(agentPath+'/prepare-delivery',{expectedSource:preparation},deliveryKey);
+  assert.equal(delivery.status,202,delivery.body.message);
+  const bundle=f.store.get('delivery_package',delivery.body.packageId,PROJECT);
+  assert.equal(Object.keys(bundle.files).length,8);
+  assert.deepEqual(bundle.manifest.source.holdingsCompilation,generation);
+  assert.deepEqual(validateDeliveryPackage(bundle,bundle.digest).source.holdingsCompilation,generation);
+  const changed=structuredClone(bundle);
+  changed.manifest.source.holdingsCompilation=invalid;
+  changed.digest=computeManifestDigest(changed.manifest);
+  assert.throws(()=>validateDeliveryPackage(changed,changed.digest),/持仓明细无法还原/);
+
+  const advancePath='/agent/deliveries/'+delivery.body.id+'/advance';
+  const queued=await f.call(advancePath,{expectedVersion:delivery.body.version,
+    rehearsal:{packageId:bundle.id,packageDigest:bundle.digest},dispatchInBackground:true});
+  assert.equal(queued.status,202,queued.body.message);
+  assert.equal(queued.body.rehearsalBackground.state,'QUEUED');
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:1});
+  const rehearsalWake=f.wakes.at(-1);
+  await f.restart();
+  assert.equal((await f.privateCall(rehearsalWake)).body.state,'BATCH_RESERVED');
+  assert.equal((await f.privateCall(rehearsalWake)).body.state,'REPLAYED');
+  const reserved=f.store.get('agent_delivery_task',delivery.body.id,PROJECT);
+  const rehearsalJob=reserved.remoteSubmission.prepared, rehearsalInput=JSON.parse(rehearsalJob.job.body);
+  assert.equal(rehearsalJob.job.jobId,reserved.verificationId);
+  assert.equal(rehearsalInput.sql,bundle.files['main.sql']);
+  assert.equal(rehearsalInput.testSql,bundle.files['tests.sql']);
+  f.complete(rehearsalJob,{...result,testSqlValidation:{passed:true,sqlHash:sha256(rehearsalInput.testSql)}});
+  const rehearsalEvent=f.resultEvent(rehearsalJob.resultKey);
+  f.expire();
+  f.env.V2_FC_PUBLIC_READ_ONLY='true';
+  await f.restartWithExpiredReadiness();
+  assert.equal((await f.privateCall(rehearsalEvent)).body.state,'REHEARSAL_SETTLED');
+  assert.equal((await f.privateCall(rehearsalEvent)).body.state,'REHEARSAL_ALREADY_SETTLED');
+  const verification=f.store.get('delivery_verification',reserved.verificationId,PROJECT);
+  assert.equal(verification.settlementEvidence.trigger,'SIGNED_RESULT_EVENT');
+  assert.equal(verification.packageDigest,bundle.digest);
+  const reviewPath=agentReviewEvidencePath({taskId:id,deliveryId:delivery.body.id,requestSha256:sha256(body.message)});
+  const approvalBasis=(await f.call(reviewPath)).body;
+  assert.equal(approvalBasis.status,'REVIEW_EVIDENCE_READY',approvalBasis.reason);
+  assert.equal(approvalBasis.delivery.verificationId,reserved.verificationId);
+  assert.equal(approvalBasis.delivery.packageDigest,bundle.digest);
+  assert.equal(f.store.list('release_approval',PROJECT).length,0);
+  f.store.update('delivery_verification',verification.id,PROJECT,{mode:'LOCAL_REPLAY_OF_REMOTE_PLAN'});
+  assert.equal((await f.call(reviewPath)).body.status,'UNCONFIRMED');
+  f.store.update('delivery_verification',verification.id,PROJECT,{mode:verification.mode});
+  const saved=(await f.call('/agent/requests/'+key)).body;
+  const evidence=(await f.call('/agent/requests/'+key+'/execution-evidence')).body;
+  assert.equal(saved.status,'SUCCEEDED');
+  assert.equal(saved.id,id);
+  assert.equal(saved.revisionId,revision.id);
+  assert.equal(saved.runId,waiting.runId);
+  assert.deepEqual(saved.derivedFrom,waiting.derivedFrom);
+  assert.deepEqual(f.store.get('agent',parent.task.id,PROJECT),originalParent);
+  assert.equal(evidence.status,'EXECUTION_RECORDED');
+  assert.equal(evidence.development.runId,waiting.runId);
+  assert.deepEqual(evidence.developmentDrivers,[{attempt:1,modelTrigger:'SIGNED_BACKGROUND_EVENT',
+    spark:{runId:waiting.runId,submissionTriggers:['SIGNED_BACKGROUND_EVENT']}}]);
+  const workflow=await f.call(agentPath+'/workflow');
+  assert.equal(workflow.status,200);
+  const selection={taskId:id,contextId,revisionId:revision.id,runId:waiting.runId,manual:false};
+  const review=(await checkedAgentWorkflow(workflow.body,selection)).holdingsSqlReview;
+  assert.deepEqual(review,{revisionId:revision.id,positionRowsSql:generation.positionRowsSql});
+  const tamperedWorkflow=structuredClone(workflow.body);
+  tamperedWorkflow.package.manifest.source.holdingsCompilation=invalid;
+  tamperedWorkflow.package.digest=computeManifestDigest(tamperedWorkflow.package.manifest);
+  tamperedWorkflow.delivery.packageDigest=tamperedWorkflow.package.digest;
+  await assert.rejects(()=>checkedAgentWorkflow(tamperedWorkflow,selection));
+  f.store.update('delivery_package',bundle.id,PROJECT,{files:{...bundle.files,'main.sql':'SELECT 1'}});
+  assert.equal((await f.call(agentPath+'/workflow')).status,422);
+  f.store.update('delivery_package',bundle.id,PROJECT,{files:bundle.files});
+  f.store.update('revision',revision.id,PROJECT,{holdingsSqlGeneration:invalid});
+  assert.equal((await f.call(agentPath+'/workflow')).body.code,'HOLDINGS_SQL_GENERATION_CHANGED');
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:2});
+  assert.equal(f.queueCounts().jobWriteAttempts,2);
+  if(reproduction)writeFileSync(join(reproduction.outputDir,'acceptance.json'),JSON.stringify({
+    scope:'LOCAL_MODEL_SPARK_SIGNED_EVENT_REPRODUCTION', parent:'SYNTHETIC_SAVED_SOURCE',
+    contextId, model:reproduction.model, modelCalls:1, tokens:saved.usedTokens, sparkRuns:1,
+    sparkEngineVersion:result.engineVersion, sparkDurationMs:result.durationMs, assertions:result.validation.regressions.length,
+    simulatedFileRehearsal:true, backgroundEvents:completedBackground.consumedEvents,
+    sqlHash:generation.sqlHash, sameTaskVersionAndBatch:true, duplicateQueueSubmissions:0,
+    formalCasesAdded:0,
+  },null,2)+'\n',{mode:0o600,flag:'wx'});
 });
 
 async function fundPilotJourney(t,{publication=false,staged=false,reproduction}={}) {
