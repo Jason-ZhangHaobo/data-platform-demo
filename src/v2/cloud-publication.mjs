@@ -13,6 +13,7 @@ import {exactPublicationReceipt,exactPublicationReviewBasis,passedCloudReleaseBa
 import {publicationAttestationKeys} from './publication-request.mjs';
 import {fundDevelopmentBinding} from "./fund-delivery.mjs";
 import {verifiedWorkerResultDigest} from "./worker-result-evidence.mjs";
+import {publishedSqlColumnLineage,retainedSparkColumnLineage} from "./sql-column-lineage.mjs";
 import {uuid} from "./live-lifecycle-checkpoint.mjs";
 import {publicationWakeKey,publicationWakeView} from "./publication-wake.mjs";
 
@@ -44,7 +45,7 @@ const internalSelector = (selector = {}) => {
   return validatePublicationSelector(input, actorId);
 };
 const clean = item => {
-  const { remoteSubmission, submittedBy, rows, log, stdout, stderr, initiationId, initiationRequestDigest, ...result } = item;
+  const { remoteSubmission, submittedBy, rows, log, stdout, stderr, initiationId, initiationRequestDigest, columnLineage, ...result } = item;
   return Object.hasOwn(result, "validation") ? { ...result, validation: validationWithoutRawComparisons(result.validation) } : result;
 };
 
@@ -403,7 +404,7 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
       const workerResultDigest=resultEvent?.digest ?? verifiedWorkerResultDigest(receipt);
       store.deduplicate(`${project}:cloud-release-result:${run.id}`,workerResultDigest??hash(JSON.stringify(receipt)),
         ()=>{
-          const saved=recordBatchResult(latest,latestRelease,item,receipt,passed,workerResultDigest);
+          const saved=recordBatchResult(latest,latestRelease,item,receipt,passed,workerResultDigest,plan.source);
           if (resultEvent) recordTickSummary(release.id,resultEvent.tick);
           return saved;
         });
@@ -411,10 +412,22 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     await persist();
     return true;
   }
-  function recordBatchResult(run, release, item, receipt, passed, workerResultDigest) {
+  function recordBatchResult(run, release, item, receipt, passed, workerResultDigest, planSource) {
     const values = Object.fromEntries(["engine", "engineVersion", "mainSqlExecuted", "testSqlValidation", "validation", "durationMs", "rows", "columns", "log", "inputEvidence"].filter(k => receipt[k] !== undefined).map(k => [k, receipt[k]]));
     if (release.reviewDigest && !(Number.isFinite(values.durationMs) && values.durationMs>0)) delete values.durationMs;
+    const prepared=run.remoteSubmission?.prepared;
+    let lineage;
+    if(passed && release.sourceKind==="AGENT" && receipt.columnLineage && workerResultDigest && planSource &&
+      release.sourceRevisionId===planSource.revisionId && release.sourceCodeHash===planSource.sqlHash &&
+      prepared?.job?.jobId===run.id && prepared.job.projectId===project &&
+      typeof prepared.serialized==="string" && receipt.queueJobDigest===hash(prepared.serialized)){
+      const {revisionId,sqlHash,contextId}=planSource;
+      const columnLineage=retainedSparkColumnLineage({...run,...values,status:"SUCCEEDED",
+        revisionId,revisionHash:sqlHash,contextId,columnLineage:receipt.columnLineage},store.get("revision",revisionId,project));
+      if(columnLineage)lineage={source:{revisionId,sqlHash,contextId},columnLineage};
+    }
     const saved = patch("release_run", run, { ...values, ...(workerResultDigest?{workerResultDigest}:{}),
+      ...lineage,
       status: passed ? "SUCCEEDED" : "FAILED", stage: "COMPLETED", finishedAt: stamp(), ...(passed ? {} : { error: "云端发布批次执行或独立校验未通过" }) });
     store.create("monitor_event", project, { releaseId: release.id, releaseRunId: run.id, type: passed ? "BATCH_SUCCEEDED" : "BATCH_FAILED", status: saved.status, observedAt: stamp(), packageDigest: item.digest });
     if (!passed) store.create("monitor_alert", project, { releaseId: release.id, releaseRunId: run.id, status: "OPEN", severity: "ERROR", code: "CLOUD_RELEASE_BATCH_FAILED", message: saved.error, openedAt: stamp() });
@@ -686,7 +699,13 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
             (item.recoveryReleaseId !== undefined && item.recoveryReleaseId !== release.id)) ||
           monitoring?.status === "UNCONFIRMED")
         throw savedUnconfirmed();
-      return historical ? {...view,readMode:"SAVED_HISTORY",...(monitoring?{monitoringVerified:monitoring.status==="VERIFIED"}:{})} : view;
+      if(!historical)return view;
+      const runs=view.runs.map(batch=>{
+        const run=get("release_run",batch.id);
+        const lineage=publishedSqlColumnLineage({store,project,run,assetId:"run:"+batch.id});
+        return lineage.status==="UNAVAILABLE" ? batch : {...batch,fieldLineage:lineage};
+      });
+      return {...view,runs,readMode:"SAVED_HISTORY",...(monitoring?{monitoringVerified:monitoring.status==="VERIFIED"}:{})};
     } catch {
       throw savedUnconfirmed();
     }

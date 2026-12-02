@@ -30,6 +30,7 @@ import { fundContextIds } from '../../src/v2/fund-contexts.mjs';
 import { fundRequirementScope } from '../../src/v2/fund-requirement-contract.mjs';
 import { fundExecutionBody } from '../../src/v2/fund-preparation-client.mjs';
 import { sqlRequirementBasis } from '../../src/v2/sql-requirements.mjs';
+import { sqlLineageSchemaHash } from '../../src/v2/sql-column-lineage.mjs';
 import { compileHoldingsRows, holdingsSqlStagesProtocol } from '../../src/v2/holdings-sql-stages.mjs';
 import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
 import { agentReviewEvidencePath, publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from '../../src/v2/publication-request.mjs';
@@ -338,7 +339,21 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
         runs++;
         assert.equal(input.context.id,expectedFundResult?.inputEvidence.contextId??'cash-change');
         assert.ok(input.testSql);
-        return useLocalSpark ? runSpark(input,{...runtimeConfig(reproduction?process.env:{}),artifactRoot:directory,retainArtifacts:false}) : expectedFundResult??fixtureSparkResult(input);
+        if(useLocalSpark)return runSpark(input,{...runtimeConfig(reproduction?process.env:{}),artifactRoot:directory,retainArtifacts:false});
+        if(expectedFundResult)return expectedFundResult;
+        const result=fixtureSparkResult(input);
+        if(stage.startsWith('publication-batch-')){
+          const sources={client_id:[['accounts','client_id']],holding_market_value:[['positions','market_value']],
+            available_cash:[['cash','available_cash']],total_assets:[['cash','available_cash'],['positions','market_value']],
+            security_count:[['positions','security_code']]};
+          result.columns=Object.keys(sources).map(name=>({name,type:'string'}));
+          result.columnLineage={protocol:'shuduo-sql-value-lineage/v1',dialect:'spark',analysis:'STATIC_VALUE_DEPENDENCIES',
+            rowSetImpactAnalyzed:false,status:'COMPLETE',parser:'sqlglot',parserVersion:'fixture',
+            contextId:input.context.id,sourceSqlHash:sha256(input.sql),schemaHash:sqlLineageSchemaHash(input.context),
+            fields:Object.entries(sources).map(([target,fields])=>({target,status:'RESOLVED',expression:target,
+              sources:fields.map(([table,column])=>({table,column}))})),workerDebug:'PRIVATE_WORKER_DEBUG'};
+        }
+        return result;
       },
     });
     await new Promise((ready,reject)=>{worker.server.once('error',reject);worker.server.listen(0,'127.0.0.1',ready);});
@@ -2002,6 +2017,16 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal((await f.call('/auth/session')).body.readOnly,true);
     const completedHistoryQueue=f.queueCounts();
     const completedHistory=await f.call(historyPath);
+    const lineageSelection={taskId:created.body.id,scope:'PRIVATE_CLOUD_TEST',releaseId};
+    const traced=checkedAgentPublication(completedHistory.body,lineageSelection);
+    assert.deepEqual(traced.runs.map(run=>run.fieldLineage?.runId),batchIds);
+    assert.deepEqual(traced.runs[0].fieldLineage.fields.find(field=>field.target==='total_assets').sources,
+      [{table:'cash',column:'available_cash'},{table:'positions',column:'market_value'}]);
+    assert.ok(!JSON.stringify(completedHistory.body).includes('PRIVATE_WORKER_DEBUG'));
+    const alteredLineage=structuredClone(completedHistory.body);
+    alteredLineage.runs[0].fieldLineage.runId=batchIds[1];
+    assert.equal(checkedAgentPublication(alteredLineage,lineageSelection).runs[0].fieldLineage,undefined);
+    assert.ok(checkedAgentPublication(alteredLineage,lineageSelection).runs[1].fieldLineage);
     assert.equal(completedHistory.status,200,completedHistory.body.message);
     assert.equal(completedHistory.body.monitoringVerified,true);
     assert.deepEqual(completedHistory.body.runs.map(run=>run.id),batchIds);

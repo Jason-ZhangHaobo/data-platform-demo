@@ -19,6 +19,7 @@ type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promi
 type Source=InvitedEditorSource & {runId:string};
 type Props={source:Source;workflow:Workflow;access:InvitedStartWindow;verified:boolean;api:Api};
 const InvitedBatchConsumption=lazy(()=>import('./InvitedBatchConsumption'));
+const SqlColumnLineagePanel=lazy(()=>import('./SqlColumnLineagePanel').then(module=>({default:module.SqlColumnLineagePanel})));
 type SavedApproval=ReturnType<typeof checkedExactPublicationApproval>;
 type Saved={history:Publication;approval?:SavedApproval;requestFound:boolean};
 type Review={preflight:CloudPublicationPreflight;window:PublicationTarget};
@@ -49,7 +50,10 @@ function PublicationBatches({history,source,current}:{history:Publication;source
           {checks?.testSql!==undefined&&<><dt>测试 SQL</dt><dd>{checks.testSql?'通过':'未通过'}</dd></>}
           {checks?.regression&&<><dt>回归断言</dt><dd>{checks.regression.passed} / {checks.regression.total} 通过</dd></>}
           {event&&<><dt>监控事件</dt><dd>{event.type==='BATCH_SUCCEEDED'?'批次成功':'批次失败'} · {beijing.format(new Date(event.observedAt))}（北京）</dd></>}
-        </dl></li>;
+        </dl>
+        {batch.fieldLineage&&<Suspense fallback={<p role="status">正在加载此批字段来源…</p>}>
+          <SqlColumnLineagePanel items={[batch.fieldLineage]}/>
+        </Suspense>}</li>;
     })}</ol>
     {alerts.map(alert=><p key={alert.id} role={alert.status==='OPEN'?'alert':undefined}>{alert.status==='OPEN'?'未解除告警':'已恢复告警'} · {alert.message}</p>)}
     {href&&<a className="button" href={href}>在运维监控查看原批次</a>}
