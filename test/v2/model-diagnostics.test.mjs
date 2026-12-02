@@ -132,7 +132,8 @@ test("Qwen 3.7 SQL protocol explicitly disables thinking and binds JSON output w
 test("SQL schema can bind provider output to the selected contract while preserving clarification", async () => {
   const context = getContext("stock-cash-t1");
   const sql = "SELECT 1 AS placeholder";
-  const demoProvider = { ...env, V2_MODEL: "local-compatible-model", V2_SQL_MODEL_USE_JSON_SCHEMA: "true" };
+  const demoProvider = { ...env, V2_MODEL: "local-compatible-model",
+    V2_MODEL_BASE_URL: "https://127.0.0.1:17433/v1", V2_SQL_MODEL_USE_JSON_SCHEMA: "true" };
   const result = await generateSql({ ...input, context, currentSql: sql }, demoProvider, async (_url, options) => {
     const request = JSON.parse(options.body);
     const prompt = JSON.parse(request.messages[1].content);

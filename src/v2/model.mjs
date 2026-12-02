@@ -18,17 +18,24 @@ export class ModelUnavailable extends Error {
     this.status = 503;
   }
 }
+const qwen37Plus = /^qwen3\.7-plus(?:-\d{4}-\d{2}-\d{2})?$/;
+
 export function modelSettings(env = process.env) {
   const model = env.V2_MODEL ?? "qwen3.7-plus";
   return {
     configured: Boolean(env.DASHSCOPE_API_KEY),
     model,
-    requestOptions: /^qwen3\.7-plus(?:-\d{4}-\d{2}-\d{2})?$/.test(model)
+    requestOptions: qwen37Plus.test(model)
       ? { enable_thinking: false, response_format: { type: "json_object" } } : {},
     baseUrl:
       env.V2_MODEL_BASE_URL ??
       "https://dashscope.aliyuncs.com/compatible-mode/v1",
   };
+}
+
+function isDashScopeChatEndpoint(url) {
+  return /^(?:dashscope(?:-intl|-us)?\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)$/.test(url.hostname) &&
+    /^\/compatible-mode\/v1\/?$/.test(url.pathname);
 }
 
 function sqlResponseFormat(basis, stagedFundSql, stagedPositionRowsSql) {
@@ -354,9 +361,19 @@ export async function generateSql(
   ];
   // UTF-8 bytes plus framing are a deliberately conservative request estimate.
   // Actual usage is accounted after each call; missing usage consumes the remaining budget.
+  const schemaFormat = env.V2_SQL_MODEL_USE_JSON_SCHEMA === "true" || invitedHoldings
+    ? sqlResponseFormat(requirementBasis, stagedFundSql, stagedPositionRowsSql) : undefined;
+  const dashScopeSchema = Boolean(schemaFormat && isDashScopeChatEndpoint(base));
+  const responseFormat = dashScopeSchema ? {
+    type: "json_schema",
+    json_schema: { name: "shuduo_sql_development", strict: true, schema: { type: "object", ...schemaFormat.schema } },
+  } : schemaFormat;
+  const cappedCompletion = dashScopeSchema && qwen37Plus.test(settings.model);
   const estimatedInput =
-    Buffer.byteLength(JSON.stringify(messages), "utf8") + 256;
-  const limit = Math.min(outputLimit, inputBudget - estimatedInput);
+    Buffer.byteLength(JSON.stringify(messages), "utf8") + 256 +
+    (dashScopeSchema ? Buffer.byteLength(JSON.stringify(responseFormat), "utf8") : 0);
+  // DashScope documents a deviation of up to ten tokens on the combined cap.
+  const limit = Math.min(outputLimit, inputBudget - estimatedInput) - (cappedCompletion ? 10 : 0);
   if (limit < 256) {
     failureCode = "MODEL_CONTEXT_BUDGET";
     throw new Error("上下文超过本次预算，请缩小代码与元数据范围");
@@ -375,10 +392,10 @@ export async function generateSql(
       },
       body: JSON.stringify({
         model: settings.model,
-        ...settings.requestOptions,
-        ...((env.V2_SQL_MODEL_USE_JSON_SCHEMA === "true" || invitedHoldings) && { response_format: sqlResponseFormat(requirementBasis, stagedFundSql, stagedPositionRowsSql) }),
+        ...(cappedCompletion ? {} : settings.requestOptions),
+        ...(responseFormat && { response_format: responseFormat }),
         temperature: 0.1,
-        max_tokens: limit,
+        ...(cappedCompletion ? { max_completion_tokens: limit } : { max_tokens: limit }),
         messages,
       }),
     },
@@ -392,6 +409,8 @@ export async function generateSql(
   }
   phase = "PARSE"; failureCode = "MODEL_RESPONSE_INVALID";
   const payload = await response.json();
+  if (dashScopeSchema && payload.choices?.[0]?.finish_reason === "length")
+    throw new Error("模型结构化结果达到输出上限，未提交计算");
   let content = payload.choices?.[0]?.message?.content ?? "";
   content = content
     .replace(/^\s*```(?:json)?\s*/, "")
