@@ -22,6 +22,13 @@ export function storedRunSqlColumnLineage({run,revision,assetId='run:'+run.id}){
  }catch{return unavailable('分析与原代码、结构或输出字段不一致，未采用其他版本的来源');}
 }
 
+// Keep only the checked projection. The Worker envelope is not a workspace API response.
+export function retainedSparkColumnLineage(run, revision) {
+ const {assetId,runId,revisionId,notice,...analysis}=storedRunSqlColumnLineage({run,revision});
+ if(analysis.status==='UNAVAILABLE')return;
+ return {protocol:'shuduo-sql-value-lineage/v1',dialect:'spark',contextId:revision.contextId,...analysis};
+}
+
 export function publishedSqlColumnLineage({store,project,run,assetId='dataset:customer_assets_t1'}){
  const unavailable=reason=>({assetId,runId:run.id,status:'UNAVAILABLE',analysis:'STATIC_VALUE_DEPENDENCIES',rowSetImpactAnalyzed:false,fields:[],reason});
  if(!run.columnLineage)return unavailable('此发布批次尚未保存字段值来源分析；保留版本绑定血缘，不按新代码补造历史');

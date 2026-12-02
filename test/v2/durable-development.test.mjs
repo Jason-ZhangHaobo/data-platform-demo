@@ -3,11 +3,42 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { MetadataStore } from "../../src/v2/store.mjs";
 import { createV2Server, PROJECT } from "../../src/v2/server.mjs";
 import { referenceSql, getContext, contextIds } from "../../src/v2/context.mjs";
 import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult } from "../../src/v2/remote-spark-queue.mjs";
 import { manualRunLocation, manualRunRecovery } from "../../web/src/manual-run-recovery.ts";
+import { developmentSqlValueLineage } from "../../web/src/sql-column-lineage.ts";
+import { sqlLineageSchemaHash } from "../../src/v2/sql-column-lineage.mjs";
+import { reconcileDurableDevelopment } from "../../src/v2/durable-development.mjs";
+
+const hash = text => createHash("sha256").update(text).digest("hex");
+const fieldSources = {
+  client_id: [["accounts", "client_id"]],
+  holding_market_value: [["positions", "market_value"]],
+  available_cash: [["cash", "available_cash"]],
+  total_assets: [["cash", "available_cash"], ["positions", "market_value"]],
+  security_count: [["positions", "security_code"]],
+};
+const columns = Object.keys(fieldSources).map(name => ({ name, type: "string" }));
+function originalLineage(revision) {
+  const context = getContext(revision.contextId), schemaHash = sqlLineageSchemaHash(context);
+  return {
+    protocol: "shuduo-sql-value-lineage/v1", dialect: "spark", analysis: "STATIC_VALUE_DEPENDENCIES",
+    rowSetImpactAnalyzed: false, status: "COMPLETE", parser: "sqlglot", parserVersion: "27.14.0",
+    contextId: context.id, sourceSqlHash: revision.hash, schemaHash,
+    fields: Object.entries(fieldSources).map(([target,sources]) => ({target,status:"RESOLVED",
+      expression:target,sources:sources.map(([table,column])=>({table,column}))})),
+    conditionReferences: {
+      protocol: "shuduo-sql-condition-references/v1", analysis: "STATIC_CONDITION_REFERENCES",
+      sourceSqlHash: revision.hash, schemaHash, semanticImpactAnalyzed: false, status: "COMPLETE",
+      scopeCount: 1, totalClauses: 1, truncated: false,
+      clauses: [{id:"C1",scopeId:"S1",scopeLabel:"主查询",kind:"WHERE",status:"RESOLVED",
+        expression:"positions.trade_date = ?",sources:[{table:"positions",column:"trade_date"}]}],
+    },
+  };
+}
 
 function queue() {
   const objects = new Map(); let creates = 0, loseResponse = false;
@@ -78,13 +109,16 @@ test("task submission returns before a result exists and survives controller res
   assert.equal(replay.body.id, run.body.id);
   assert.equal(q.creates, 1);
   const prepared = app.store.get("run", run.body.id, PROJECT).remoteSubmission.prepared;
+  const lineage = originalLineage(revision);
   await app.close();
   q.objects.set(prepared.resultKey, JSON.stringify(createQueuedSparkResult(prepared.job, {
     status: "SUCCEEDED", engine: "Apache Spark", engineVersion: "3.5.9", mainSqlExecuted: true,
-    rows: getContext("holdings-t1").expected, durationMs: 1234,
+    rows: getContext("holdings-t1").expected, columns, durationMs: 1234,
     log: "Synthetic signed worker output", stdout: "Synthetic stdout", stderr: "Synthetic stderr",
     validation: { passed: true, regressions: contextIds.map(contextId => ({ contextId, passed: true })) },
     id: "must-not-overwrite-run-id", revisionHash: "must-not-overwrite-revision",
+    queueJobDigest: hash(prepared.serialized),
+    columnLineage: { ...lineage, workerDebug: "DO_NOT_FORWARD_WORKER_DEBUG" },
   }, q.config)));
   app = await open(path, q.runner);
   try {
@@ -98,9 +132,48 @@ test("task submission returns before a result exists and survives controller res
     assert.equal(restored.body.stdout, "Synthetic stdout");
     assert.equal(restored.body.stderr, "Synthetic stderr");
     assert.equal(restored.body.remoteSubmission, undefined);
+    assert.deepEqual(restored.body.columnLineage, lineage);
+    const presentation = await developmentSqlValueLineage({run:restored.body,
+      revisionId:revision.id,sql:revision.sql,context:getContext(revision.contextId)});
+    assert.equal(presentation.state,"READY");
+    assert.equal(presentation.item.conditionReferences.totalClauses,1);
     const reread = (await app.request("GET", `/runs/${run.body.id}`)).body;
     assert.equal(reread.status, "SUCCEEDED");
     assert.equal(reread.log, restored.body.log);
+    assert.equal(q.creates,1);
+    // A terminal record written by the previous controller may lack the optional artifact.
+    const legacy = app.store.update("run",run.body.id,PROJECT,{columnLineage:undefined});
+    let settled;
+    await reconcileDurableDevelopment(legacy,{runner:q.runner.durable,store:app.store,project:PROJECT,
+      contextIds,contractId:legacy.validation.contractId,persist:async()=>{},
+      settleResultEvent:record=>{settled=record;}});
+    assert.equal(settled.status,"SUCCEEDED");
+    assert.equal(settled.columnLineage,undefined);
+    assert.equal(q.creates,1);
+  } finally { await app.close(); }
+});
+
+test("wrong lineage or missing job binding cannot attach evidence to a verified Spark run", async () => {
+  const path = join(mkdtempSync(join(tmpdir(),"shuduo-lineage-invalid-")),"store.sqlite");
+  const q = queue(), app = await open(path,q.runner);
+  try {
+    const revision = (await app.request("POST","/revisions",{sql:referenceSql,contextId:"holdings-t1"})).body;
+    const lineage=originalLineage(revision);
+    for (const [index,patch] of [{sourceSqlHash:"a".repeat(64)},{schemaHash:"b".repeat(64)},undefined].entries()) {
+      const {body:run}=await app.request("POST","/runs",{revisionId:revision.id},"lineage-negative-"+index);
+      const prepared=app.store.get("run",run.id,PROJECT).remoteSubmission.prepared;
+      q.objects.set(prepared.resultKey,JSON.stringify(createQueuedSparkResult(prepared.job,{
+        status:"SUCCEEDED",engine:"Apache Spark",engineVersion:"3.5.9",mainSqlExecuted:true,columns,
+        rows:getContext("holdings-t1").expected,
+        validation:{passed:true,regressions:contextIds.map(contextId=>({contextId,passed:true}))},
+        columnLineage:{...lineage,...patch},
+        ...(patch ? {queueJobDigest:hash(prepared.serialized)} : {}),
+      },q.config)));
+      const settled=(await app.request("GET","/runs/"+run.id)).body;
+      assert.equal(settled.status,"SUCCEEDED");
+      assert.equal(settled.columnLineage,undefined);
+    }
+    assert.equal(q.creates,3);
   } finally { await app.close(); }
 });
 
