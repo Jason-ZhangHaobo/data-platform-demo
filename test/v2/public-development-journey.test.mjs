@@ -290,7 +290,10 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
       const generated=await modelFixture({context,message:prompt.request,fundBasisDigest:prompt.requirementBasis.digest});
       if(holdingsRowsFixture){
         assert.equal(prompt.executionContract.source,'authorized_positions');
-        assert.ok(body.response_format.schema.anyOf[0].properties.positionRowsSql);
+        assert.equal(body.response_format.json_schema.strict,true);
+        assert.ok(body.response_format.json_schema.schema.anyOf[0].properties.positionRowsSql);
+        assert.ok(body.max_completion_tokens>=256);
+        assert.equal(body.max_tokens,undefined);
         assert.ok(prompt.context.tables.every(table=>!Object.hasOwn(table,'rows')));
         return Response.json({choices:[{message:{content:JSON.stringify({...generated,sql:undefined,positionRowsSql:holdingsRowsFixture})}}],usage:generated.usage});
       }

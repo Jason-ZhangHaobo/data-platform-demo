@@ -49,6 +49,8 @@ node bin/shuduo.mjs agent publication-history --id TASK_ID --source-kind AGENT -
 
 模型返回需求理解和授权持仓明细 SQL。平台按登记口径组合顾问客户、交易日、持仓去重和独立现金聚合，再交由 Spark 执行五组独立断言。生成协议随任务保存。控制面重启后，原任务继续使用所选协议。提交和回读 Spark 批次时均核对需求、模型明细和完整 SQL 指纹，核对失败时保留现有任务和批次。
 
+百炼 OpenAI 兼容入口在 `response_format.json_schema` 中提交严格结构。Qwen3.7-Plus 的输出额度包含推理与回答，按单次已保留预算扣除请求与 Schema 的保守估算，并预留百炼记载的最大输出误差。提供方标记输出截断时保留原请求核验状态。[百炼结构化输出](https://help.aliyun.com/zh/model-studio/qwen-structured-output) · [百炼 Chat Completions 参数](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)
+
 本机隔离验证从已保存的测试全品类版本派生股票口径。客户端断开后，由签名后台事件驱动真实本机 Qwen 和 Spark。重复投递及控制面重开后仍为一次模型请求、一次 Spark 提交，关闭开发窗口后可回读原任务、代码和运行批次。两笔同额股票均计入市值，同一证券代码计一只，现金独立汇总。本机队列和测试全品类父版本仅用于复现，正式环境的模型、触发、实例恢复与后续交付按实际证据验收。
 
 在原任务的交付文件中展开「模型生成的持仓明细 SQL」，可对照同一版 `main.sql`。八文件清单的 `source.holdingsCompilation` 保存明细、对应的需求摘要和完整 SQL 指纹。下载后用同一包摘要核对时，CLI 会重新编译明细并比对完整 SQL。开发记录、交付清单或实际 SQL 发生不一致时，服务端拒绝把该包作为已核验版本交付。
