@@ -6,6 +6,7 @@ import { verifiedWorkerResultDigest } from "./worker-result-evidence.mjs";
 import { createFundTestSql, fundRunMatchesRegisteredResult } from "./fund-delivery.mjs";
 import { fundContext } from "./fund-lookthrough.mjs";
 import { agentExecutionTrigger } from "./agent-execution-drivers.mjs";
+import { retainedSparkColumnLineage } from "./sql-column-lineage.mjs";
 
 const terminal = new Set(["SUCCEEDED", "FAILED", "VALIDATION_FAILED", "CANCELLED"]);
 
@@ -122,6 +123,13 @@ export async function reconcileDurableDevelopment(run, { runner, store, project,
     "status", "engine", "engineVersion", "mainSqlExecuted", "validation", "rows", "columns", "durationMs",
     "log", "stdout", "stderr", "code", "error", "isolation", "adapter", "mode", "remoteWorker","inputEvidence","testSqlValidation",
   ].filter(key => result[key] !== undefined).map(key => [key, result[key]]));
+  const columnLineage = result.columnLineage && (workerResultDigest ?? verifiedWorkerResultDigest(result)) &&
+    prepared.job?.jobId === run.id && prepared.job?.projectId === project &&
+    typeof prepared.serialized === "string" &&
+    result.queueJobDigest === createHash("sha256").update(prepared.serialized).digest("hex")
+    ? retainedSparkColumnLineage({ ...current, ...receipt, columnLineage: result.columnLineage },
+      store.get("revision", current.revisionId, project))
+    : undefined;
   const outcome = {
     ...receipt, durationMs: typeof receipt.durationMs === "number" ? receipt.durationMs : undefined,
     stage: "COMPLETED",
@@ -130,10 +138,12 @@ export async function reconcileDurableDevelopment(run, { runner, store, project,
   // An older controller may have persisted the run just before it stopped.
   // Only the matching signed receipt can complete that pending Agent update.
   if (settleResultEvent && terminal.has(current.status) &&
-      !Object.entries(outcome).every(([key,value])=>isDeepStrictEqual(current[key],value)))
+      (!Object.entries(outcome).every(([key,value])=>isDeepStrictEqual(current[key],value)) ||
+        (current.columnLineage !== undefined && !isDeepStrictEqual(current.columnLineage,columnLineage))))
     throw Object.assign(new Error("原开发回执与已保存批次不一致"), {status:409,code:"REMOTE_SPARK_RESULT_MISMATCH"});
   const save = () => store.update("run", run.id, project, {
     ...outcome, finishedAt: terminal.has(current.status) ? current.finishedAt : new Date().toISOString(),
+    ...(!terminal.has(current.status) && columnLineage ? {columnLineage} : {}),
     ...(workerResultDigest ? {workerResultDigest} : {}),
   }, {expectedVersion:run.version});
   if (settleResultEvent) {
