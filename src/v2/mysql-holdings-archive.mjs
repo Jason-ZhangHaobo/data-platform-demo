@@ -1,11 +1,13 @@
 import {ingestionSchemaHash, ingestionTaskConfigHash} from './ingestion.mjs';
 import {syncSnapshotDigest} from './sync-run-snapshot.mjs';
+import {mysqlMirrorMode} from './sync-standard-receipt.mjs';
 
 const textTypes = new Set(['CHAR', 'VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT']);
 const digest = /^[a-f0-9]{64}$/;
 export const mysqlArchiveStrategies = Object.freeze({
   FULL: 'BOUNDED_FULL_SNAPSHOT',
   INCREMENTAL_UPSERT: 'BOUNDED_SNAPSHOT_DIFF_UPSERT',
+  [mysqlMirrorMode]: 'BOUNDED_SNAPSHOT_DIFF_MIRROR',
 });
 
 export function mysqlArchiveMetadataMatches({store, project}, task, revisionId, metadata) {
@@ -24,7 +26,8 @@ export function mysqlArchiveMetadataMatches({store, project}, task, revisionId, 
 }
 
 export function mysqlArchiveRunMatches(resources, task, run, metadata) {
-  if (task.sourceType !== 'SERVER_MYSQL' || !Object.hasOwn(mysqlArchiveStrategies,task.mode) || task.targetTable !== 'raw_positions' ||
+  if (task.sourceType !== 'SERVER_MYSQL' || !Object.hasOwn(mysqlArchiveStrategies,task.mode) ||
+      (task.mode===mysqlMirrorMode ? run.readCount!==run.finalCount : task.targetTable!=='raw_positions') ||
       run.sourceType !== task.sourceType || run.sourceStrategy !== mysqlArchiveStrategies[task.mode] ||
       run.standardReceiptVersion !== 1 || !digest.test(run.landingReceiptHash ?? '') ||
       task.configHash !== ingestionTaskConfigHash(task) ||

@@ -11,7 +11,7 @@ import { checkedPublishedReportArtifacts } from "./report-provenance.mjs";
 import { publishedSqlColumnLineage } from "./sql-column-lineage.mjs";
 import { syncReportAsset, syncReportLineage, syncReportFields } from "./sync-sql-report.mjs";
 import { readSyncSqlInput, syncSqlLandingContext } from "./sync-sql-input.mjs";
-import { archivedSyncSqlInput } from "./sync-sql-archive.mjs";
+import { archivedSyncSqlInput, materializedSyncSqlInput } from "./sync-sql-archive.mjs";
 import {verifySavedMaterializedInput} from './materialized-saved-input.mjs';
 import {archivedSyncInputKind,materializedSyncInputKind,syncSqlSelectionFromBinding} from './sync-sql-selection.mjs';
 import { certifiedSyncSqlSource, readSyncSqlCallEvidence, readSyncSqlPaginationCoverage } from "./sync-sql-service-source.mjs";
@@ -58,8 +58,10 @@ export function verifySavedSyncSqlInput({ read, input, context, csv, readSnapsho
 }
 
 function verifyMysqlPackageInput({store, project, ingestion}, input, context) {
-  requireEvidence(input.kind === archivedSyncInputKind && typeof ingestion?.retainedRunSnapshot === 'function', 'MYSQL_ARCHIVE_REQUIRED');
-  const archive = archivedSyncSqlInput({store, project, ingestion}, input.taskId, input.runId);
+  const mirror=input.kind===materializedSyncInputKind && input.mode==='INCREMENTAL_MIRROR';
+  requireEvidence((input.kind === archivedSyncInputKind || mirror) && typeof ingestion?.retainedRunSnapshot === 'function', 'MYSQL_ARCHIVE_REQUIRED');
+  const readArchive=mirror?materializedSyncSqlInput:archivedSyncSqlInput;
+  const archive = readArchive({store, project, ingestion}, input.taskId, input.runId);
   const {actorId, agentTaskId, developmentMode, snapshotId, snapshotHash} = input;
   const binding = {...archive.selection, ...archive.source, snapshotId, snapshotHash};
   requireEvidence(archive.sourceType === 'SERVER_MYSQL' && same(input, {...binding,actorId,agentTaskId,developmentMode}), 'INPUT_CHANGED');
@@ -73,8 +75,8 @@ function verifyMysqlPackageInput({store, project, ingestion}, input, context) {
   return {syncRunId:run.id, metadataVersionId:input.metadataVersionId, sourceRevisionId:input.sourceRevisionId,
     snapshotHash:input.snapshotHash, contentHash:run.sourceHash, targetHash:run.targetHash,
     rows:input.rowCount, finishedAt:run.finishedAt,
-    proof:{protocol:'shuduo-mysql-archive-input-proof/v1', scope:incremental?'RETAINED_MYSQL_UPSERT_SNAPSHOT':'RETAINED_MYSQL_FULL_SNAPSHOT',
-      sourceType:'SERVER_MYSQL', mode:incremental?'INCREMENTAL_UPSERT':'FULL', targetTable:input.targetTable, syncTaskId:input.taskId,
+    proof:{protocol:'shuduo-mysql-archive-input-proof/v1', scope:mirror?'RETAINED_MYSQL_MIRROR_SNAPSHOT':incremental?'RETAINED_MYSQL_UPSERT_SNAPSHOT':'RETAINED_MYSQL_FULL_SNAPSHOT',
+      sourceType:'SERVER_MYSQL', mode:archive.syncMode??'FULL', targetTable:input.targetTable, syncTaskId:input.taskId,
       landingReceiptHash:run.landingReceiptHash, landingSnapshotHash:input.landingSnapshotHash,
       targetRows:input.rowCount, upstreamCoverageVerified:false,
       ...(incremental?{retainedRows:archive.retainedRows}:{})}};

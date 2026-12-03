@@ -101,6 +101,8 @@ export function customerAnalysisKindForBinding(task,binding) {
       task.targetTable==='raw_positions' && Object.hasOwn(mysqlArchiveStrategies,task.mode)) return customerAnalysisKind;
   if (task?.sourceType==='LOCAL_CSV' && binding?.kind===materializedSyncInputKind &&
       task.targetTable===binding.targetTable && task.mode===binding.mode) return materializedCustomerAnalysisKind;
+  if (task?.sourceType==='SERVER_MYSQL' && binding?.kind===materializedSyncInputKind &&
+      binding.mode==='INCREMENTAL_MIRROR' && task.mode===binding.mode && task.targetTable===binding.targetTable) return materializedCustomerAnalysisKind;
 }
 
 function checkedCustomerSnapshot({store,project,ingestion,resolved,actorId}) {
@@ -127,6 +129,7 @@ function checkedCustomerSnapshot({store,project,ingestion,resolved,actorId}) {
   const sync=store.get('offline_sync_run',binding.runId,project);
   const materializedSource=materialized?{
     syncMode:binding.mode,targetTable:binding.targetTable,targetRows:binding.rowCount,targetHash:binding.targetHash,
+    ...(binding.mode==='INCREMENTAL_MIRROR'?{landingReceiptHash:binding.landingReceiptHash}:{}),
     ...(binding.mode==='INCREMENTAL_CHANGELOG'?{changeEpochId:binding.changeEpochId,changeStateHash:binding.changeStateHash}:{}),
   }:undefined;
   return {frozen,binding,sync,archive,kind,sourceType:task.sourceType,materializedSource};

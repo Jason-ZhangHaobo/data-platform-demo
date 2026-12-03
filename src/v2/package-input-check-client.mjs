@@ -13,13 +13,14 @@ function validProof(proof, rows) {
   if (proof === undefined) return true; // The original full CSV replay uses the v1 input fields alone.
   if (proof?.protocol === 'shuduo-mysql-archive-input-proof/v1') {
     const incremental = proof.mode === 'INCREMENTAL_UPSERT';
+    const mirror = proof.mode === 'INCREMENTAL_MIRROR';
     return exact(proof, ['protocol','scope','sourceType','mode','targetTable','syncTaskId','landingReceiptHash',
       'landingSnapshotHash','targetRows','upstreamCoverageVerified',...(incremental?['retainedRows']:[])]) &&
-      proof.sourceType === 'SERVER_MYSQL' && proof.targetTable === 'raw_positions' &&
-      (incremental?proof.scope==='RETAINED_MYSQL_UPSERT_SNAPSHOT'&&Number.isInteger(proof.retainedRows)&&
+      proof.sourceType === 'SERVER_MYSQL' && (mirror?typeof proof.targetTable==='string'&&/^[a-z][a-z0-9_]{0,62}$/.test(proof.targetTable):proof.targetTable==='raw_positions') &&
+      (mirror?proof.scope==='RETAINED_MYSQL_MIRROR_SNAPSHOT':incremental?proof.scope==='RETAINED_MYSQL_UPSERT_SNAPSHOT'&&Number.isInteger(proof.retainedRows)&&
         proof.retainedRows>=0&&proof.retainedRows<=rows:proof.mode==='FULL'&&proof.scope==='RETAINED_MYSQL_FULL_SNAPSHOT') &&
       uuid(proof.syncTaskId) && sha(proof.landingReceiptHash) && sha(proof.landingSnapshotHash) &&
-      rows > 0 && proof.targetRows === rows && proof.upstreamCoverageVerified === false;
+      (mirror || rows>0) && proof.targetRows === rows && proof.upstreamCoverageVerified === false;
   }
   if (proof?.protocol !== 'shuduo-materialized-input-proof/v1') return false;
   const changelog = proof.mode === 'INCREMENTAL_CHANGELOG';
@@ -54,6 +55,9 @@ function matchesFrozenInput(origin, expected) {
   // extra bindings carried by each proof variant.
   const proof = origin.proof;
   if (proof && expected.landingSnapshotHash !== undefined && expected.landingSnapshotHash !== proof.landingSnapshotHash) return false;
+  if(expected.mode==='INCREMENTAL_MIRROR' && (proof?.mode!==expected.mode || proof.sourceType!=='SERVER_MYSQL' ||
+      expected.landingReceiptHash!==undefined&&proof.landingReceiptHash!==expected.landingReceiptHash ||
+      expected.targetTable!==undefined&&proof.targetTable!==expected.targetTable)) return false;
   return proof?.sourceType !== 'SERVER_MYSQL' || expected.taskId === undefined || expected.taskId === proof.syncTaskId;
 }
 
