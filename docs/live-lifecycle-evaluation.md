@@ -361,6 +361,24 @@ node bin/shuduo.mjs agent v3-check-monitoring-file --checkpoint /protected/origi
 
 隔离 Chrome 用同页核验虚构现金变更从两批等待、第一批成功，到两批原监控齐备。前两个阶段均没有消费或报表入口，最后显示与各自批次绑定的四个入口。全程九次监控 GET、零手动刷新及零浏览器写请求。签名回执和 Spark 结果均来自本机测试夹具，单列为界面验收。
 
+### 现金变更的隔离签名全链路
+
+使用正式评测目录里的虚构「现金变更」需求、SQL 种子和独立预期，在隔离 HTTP 工作台建立新测试任务。本机 Qwen3.5-4B 生成登记持仓明细，由平台编译为 Spark SQL。控制面重开后通过保存的签名事件推进。真实 Spark 3.5.9 通过五组独立断言，模型明细和编译出的 SQL 与八份文件绑定。
+
+演练、两个排期批次均由本机签名 Worker 实际执行。队列传输、定时器事件和工程师审批使用隔离测试环境。发布登记后先关窗，再用新的测试授权续接同一发布。旧签名触发被拒绝。首批完成、次批待调度时，可读取两批各自状态。两批同源 DAPI／XAPI 调用经独立 HTTP 核对，两位虚构客户各为 2,300 元和 950 元。两个原测试应用已撤销。接口换版后仍可下载原固定版本调用。
+
+同一测试只发出一次模型请求，Spark 共运行四次，覆盖开发、文件演练和两个发布批次。已保存的完成回执再次续接时只核验本地原件，零远程读回。这个结果记录为 `LOCAL_MATCHED_ONLY`，线上「现金变更」继续等原两批的正式回执。
+
+接入[本机模型与 Spark](v2-quickstart.md#使用本机模型验证-sql-开发)后，可在仓库根目录重放本节。模型配置文件仅包含 `model`、`baseUrl` 与 `apiKey`，应仅本人可读，地址须为 HTTPS 回环下的 `/v1`。输出目录使用尚未创建的受保护路径。
+
+```bash
+SHUDUO_TEST_HOLDINGS_MODEL_CONFIG="$LOCAL_MODEL_CONFIG" \
+SHUDUO_TEST_HOLDINGS_OUTPUT_DIR="$LOCAL_ACCEPTANCE_OUTPUT" \
+NODE_EXTRA_CA_CERTS="$LOCAL_MODEL_CA" node --test \
+  --test-name-pattern='^real loopback model and Spark reproduce the signed cash-change lifecycle$' \
+  test/v2/public-development-journey.test.mjs
+```
+
 ### 真实 MySQL 中的原批准和双批恢复验收
 
 隔离 CI 使用真实 MySQL 保存同一次审阅、批准、发布和两个批次。验收分别中断已提交的批准响应和发布响应，再终止控制面进程。原账号沿同一请求号找回原批准和发布。第一批进入签名队列后再次终止进程，新进程按原事件核对迟到结果，并继续第二批。
