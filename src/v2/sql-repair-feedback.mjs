@@ -4,12 +4,14 @@ import { getContext,validationFamilyForContext } from "./context.mjs";
 import {createHash}from'node:crypto';
 import {sqlLineageSchemaHash}from'./sql-column-lineage.mjs';
 import{sqlConditionReferences}from'./sql-condition-references.mjs';
+import {syncSqlContextId, syncSqlContractId} from './sync-sql-contract.mjs';
 
 const protocol = "SECURITIES_SQL_REPAIR_FEEDBACK_V1";
 const legacyFields = ["client_id", "holding_market_value", "available_cash", "total_assets", "security_count"];
 const legacyKinds = ["VALUE_MISMATCH", "INVALID_NUMBER", "CLIENT_COUNT", "DUPLICATE_CLIENT", "CLIENT_SCOPE", "OUTPUT_FIELDS"];
 const fieldsFor=id=>fundRequirementScope(id)?.metrics.map(metric=>metric.field)??distributionMetadataForContext(id)?.fields.map(f=>f.name)??legacyFields;
 const kindsFor=id=>distributionMetadataForContext(id)?[...legacyKinds,"ROW_COUNT","DUPLICATE_KEY","GROUP_SCOPE","DECIMAL_RANGE"]:legacyKinds;
+const syncFeedbackContract = (contextId, contractId) => contextId === syncSqlContextId && contractId === syncSqlContractId;
 
 export function fundSqlRepairMessage(run, contextId) {
   const fallback = "Spark 未完成基金 SQL。请核对当前查询的语法、登记字段、参数和只读范围。";
@@ -59,8 +61,11 @@ const classify = (issues,fields,issueKinds) => {
 // remains a separate input to the model; this adds which checks already passed.
 export function buildSqlRepairFeedback(run, contextId, {currentSql}={}) {
   const family = validationFamilyForContext(contextId), validation = run?.validation;
+  const frozen = syncFeedbackContract(contextId, validation?.contractId) &&
+    run.validationContractId === syncSqlContractId && /^[a-f0-9]{64}$/.test(run.syncInput?.snapshotHash ?? "");
   if (!family || run?.contextId !== contextId || run.status !== "VALIDATION_FAILED" || validation?.passed !== false ||
-      validation.contractId !== family.id || !Array.isArray(validation.regressions) || validation.regressions.length !== family.contextIds.length)
+      (validation.contractId !== family.id && !frozen) ||
+      !Array.isArray(validation.regressions) || validation.regressions.length !== family.contextIds.length)
     return undefined;
   const fields=fieldsFor(contextId),issueKinds=kindsFor(contextId);
   const cases = new Map();
@@ -72,7 +77,7 @@ export function buildSqlRepairFeedback(run, contextId, {currentSql}={}) {
   const trace=run.columnLineage,sourceSqlHash=typeof currentSql==='string'?createHash('sha256').update(currentSql).digest('hex'):undefined;
   const valueLineage=trace?.protocol==='shuduo-sql-value-lineage/v1'&&run.engine==='Apache Spark'&&run.mainSqlExecuted===true&&run.revisionHash===sourceSqlHash&&trace.sourceSqlHash===sourceSqlHash&&trace.contextId===contextId&&
     ['COMPLETE','PARTIAL'].includes(trace.status)?{...trace,protocol:'shuduo-sql-value-lineage-summary/v1'}:undefined;
-  return safeSqlRepairFeedback({ protocol, contextId, contractId: family.id, checks: family.contextIds.map(id => cases.get(id)),...(valueLineage?{valueLineage}:{}) }, contextId,{currentSql});
+  return safeSqlRepairFeedback({ protocol, contextId, contractId: validation.contractId, checks: family.contextIds.map(id => cases.get(id)),...(valueLineage?{valueLineage}:{}) }, contextId,{currentSql});
 }
 
 function safeValueLineage(value,contextId,currentSql){
@@ -88,7 +93,8 @@ function safeValueLineage(value,contextId,currentSql){
 
 export function safeSqlRepairFeedback(value, contextId,{currentSql}={}) {
   const family = validationFamilyForContext(contextId),fields=fieldsFor(contextId),issueKinds=kindsFor(contextId);
-  if (!family || value?.protocol !== protocol || value.contextId !== contextId || value.contractId !== family.id ||
+  if (!family || value?.protocol !== protocol || value.contextId !== contextId ||
+      (value.contractId !== family.id && !syncFeedbackContract(contextId, value.contractId)) ||
       !Array.isArray(value.checks) || value.checks.length !== family.contextIds.length) return undefined;
   const checks = [];
   for (const id of family.contextIds) {
@@ -105,5 +111,5 @@ export function safeSqlRepairFeedback(value, contextId,{currentSql}={}) {
   const failedCaseCount = checks.filter(check => !check.passed).length;
   if (!failedCaseCount) return undefined;
   const valueLineage=safeValueLineage(value.valueLineage,contextId,currentSql);
-  return { protocol, contextId, contractId: family.id, checks, passedCaseCount: checks.length - failedCaseCount, failedCaseCount,...(valueLineage?{valueLineage}:{}) };
+  return { protocol, contextId, contractId: value.contractId, checks, passedCaseCount: checks.length - failedCaseCount, failedCaseCount,...(valueLineage?{valueLineage}:{}) };
 }
