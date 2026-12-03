@@ -1512,7 +1512,7 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
   return {current,drivers:attempts,preparedFiles,deliveryRequestId};
 }
 
-async function requestBoundPublicationJourney(t,{separateApproval=false,backgroundPublication=false,agentConsumption=false,
+async function requestBoundPublicationJourney(t,{separateApproval=false,backgroundPublication=false,approveAndDispatch=false,agentConsumption=false,
   withAgentEvidence=false,backgroundDevelopment=false,cashChange=false,reproduction}={}) {
   const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,contextualModel:true,stableOrigin:true,
     reproduction,
@@ -1774,12 +1774,14 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal((await f.call(publication,{...selector,attestations,reviewDigest:'0'.repeat(64)},randomUUID())).status,409);
   assert.equal(f.store.list('release',PROJECT).length,0);
   const request=cloudPublicationRequest(selector,bundle.id,attestations,preflight.body.reviewDigest);
+  const reviewFile=join(f.directory,'exact-publication-review.json');
+  writeFileSync(reviewFile,JSON.stringify(request.body),{mode:0o600});
   const readPublicationTool=async(name,args)=>{
     const response=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{client}));
     assert.ok(response.result?.structuredContent,JSON.stringify(response));
     return response.result.structuredContent;
   };
-  if(separateApproval){
+  if(separateApproval&&!approveAndDispatch){
     assert.match(preflight.body.approvalRequestId,/^approval-[a-f0-9]{64}$/);
     assert.equal((await f.call(preflightPath)).body.approvalRequestId,preflight.body.approvalRequestId);
     assert.equal((await f.call(publication,{...request.body,approvalOnly:true},'invalid request')).status,422);
@@ -1798,8 +1800,6 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal(afterReload.body.reviewDigest,preflight.body.reviewDigest);
     const approvalLookup=publicationRequestReceiptPath(created.body.id,request.idempotencyKey);
     assert.deepEqual((await f.call(approvalLookup)).body,approved);
-    const reviewFile=join(f.directory,'exact-publication-review.json');
-    writeFileSync(reviewFile,JSON.stringify(request.body),{mode:0o600});
     for(const [action,flags] of [['publish',['--file',reviewFile,'--approve-only']],['publication-request',[]]]){
       let received;
       assert.equal(await runV2Cli(['agent',action,'--id',created.body.id,'--request-id',request.idempotencyKey,...flags],{},
@@ -1834,15 +1834,31 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   const originalPublicationPath=publicationRequestReceiptPath(created.body.id,request.idempotencyKey);
   if(backgroundPublication){
     assert.equal(preflight.body.backgroundPublicationSupported,true);
+    const approvalDispatchBody={...request.body,approveAndDispatch:true};
+    if(approveAndDispatch){
+      assert.equal(preflight.body.approvalAndDispatchSupported,true);
+      assert.equal((await f.call(publication,{...approvalDispatchBody,approvalOnly:true},request.idempotencyKey)).status,422);
+      assert.equal((await f.call(publication,{...approvalDispatchBody,reviewDigest:'0'.repeat(64)},request.idempotencyKey)).status,409);
+      assert.equal(f.store.list('release_approval',PROJECT).length,0);
+    }
     const delegated={...request.body,dispatchInBackground:true};
     assert.equal((await f.call(publication,{...delegated,approvalId:undefined},request.idempotencyKey)).status,422);
-    assert.equal((await f.call(publication,{...delegated,approvalId:randomUUID()},request.idempotencyKey)).status,409);
+    if(!approveAndDispatch)assert.equal((await f.call(publication,{...delegated,approvalId:randomUUID()},request.idempotencyKey)).status,409);
     const priorWakes=f.wakes.length;
     f.loseWake();
-    const reviewFile=join(f.directory,'exact-publication-review.json');
     let queued;
+    const delegationFlags=approveAndDispatch?['--approve-and-dispatch']:['--approval-id',request.body.approvalId,'--dispatch-in-background'];
     assert.equal(await runV2Cli(['agent','publish','--id',created.body.id,'--request-id',request.idempotencyKey,'--file',reviewFile,
-      '--approval-id',request.body.approvalId,'--dispatch-in-background'],{},{client,output:line=>{queued=JSON.parse(line);},error:line=>assert.fail(line)}),0);
+      ...delegationFlags],{},{client,output:line=>{queued=JSON.parse(line);},error:line=>assert.fail(line)}),0);
+    if(approveAndDispatch) {
+      request.body={...request.body,approvalId:queued.approvalId};
+      f.later(100);
+      const {approveAndDispatch:combinedIntent,...reviewed}=approvalDispatchBody;
+      assert.equal(combinedIntent,true);
+      assert.equal((await f.call(publication,{...reviewed,approvalOnly:true},request.idempotencyKey)).status,409);
+      assert.equal(f.store.list('release_approval',PROJECT).length,1);
+      assert.equal(f.store.list('release',PROJECT).length,0);
+    }
     wakeId=queued.background?.wakeId;
     assert.ok(wakeId);
     assert.equal(queued.background.state,'DELIVERY_UNKNOWN');
@@ -1879,7 +1895,8 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal(f.store.list('publication_wake',PROJECT).length,1);
     accepted=await f.call(originalPublicationPath);
     assert.equal(accepted.status,200,accepted.body.message);
-    assert.deepEqual(await readPublicationTool('agent_publication_create',{taskId:created.body.id,requestId:request.idempotencyKey,...delegated}),accepted.body);
+    assert.deepEqual(await readPublicationTool('agent_publication_create',{taskId:created.body.id,requestId:request.idempotencyKey,
+      ...(approveAndDispatch?approvalDispatchBody:delegated)}),accepted.body);
   }else{
     accepted=await f.call(publication,request.body,request.idempotencyKey);
     assert.equal(accepted.status,202,accepted.body.message);
@@ -2678,7 +2695,7 @@ test('a signed Agent delegate consumes the exact DAPI and XAPI once despite a lo
 test('v3 keeps separate signed and independent HTTP consumption on both original batches',t=>
   requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true}));
 test('one signed holdings case repairs its Spark result and reaches both consumers after reviewed publication',t=>
-  requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,backgroundDevelopment:true}));
+  requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,approveAndDispatch:true,withAgentEvidence:true,backgroundDevelopment:true}));
 test('the signed cash-change case reaches both exact consumers with its own independent cash expectations',t=>
   requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,backgroundDevelopment:true,cashChange:true}));
 test('real loopback model and Spark reproduce the signed cash-change lifecycle',async t=>{

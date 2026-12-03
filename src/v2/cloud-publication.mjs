@@ -248,11 +248,13 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     ? exactReceipt(originalRequestRelease(agentId, requestId, actorId)) : separateApprovalReceipt(agentId,requestId,actorId);
   async function publish({ agent, manualDelivery, sourceKind = "AGENT", sourceRunId, packageDigest, verificationId, attestations,
     reviewDigest, actorId, idempotencyKey, initiatedBySession = false, approvalOnly, approvalId, approvalWindow,
-    deferToWake, activationWakeId, assertWakeAuthority }) {
+    approveAndDispatch, deferToWake, activationWakeId, assertWakeAuthority }) {
     if (!enabled) throw fail(503, "云端发布驱动尚未配置");
     const subject=standaloneManual?manualDelivery:agent;if(!subject||typeof subject.id!=='string'||standaloneManual&&agent!==undefined)throw fail(422,'发布缺少指定来源任务');
-    const separate=approvalOnly!==undefined || approvalId!==undefined;
-    if ((deferToWake || activationWakeId) && (!approvalId || approvalOnly || (deferToWake&&!initiatedBySession) ||
+    const separate=approvalOnly!==undefined || approvalId!==undefined || approveAndDispatch===true;
+    if (approveAndDispatch!==undefined && (approveAndDispatch!==true || !deferToWake || activationWakeId || approvalOnly!==undefined || approvalId!==undefined))
+      throw fail(422,"审阅并委托后台须由原受邀会话明确提交");
+    if ((deferToWake || activationWakeId) && ((!approvalId && !approveAndDispatch) || approvalOnly || (deferToWake&&!initiatedBySession) ||
         (activationWakeId&&(!assertWakeAuthority||deferToWake||initiatedBySession)))) throw fail(422,"后台发起须绑定同一人工批准");
     if (separate && (standaloneManual || sourceKind!=="AGENT" || !reviewDigest || (!initiatedBySession&&!activationWakeId) || !identifier(idempotencyKey) ||
         !approvalWindow || !Number.isFinite(approvalWindow.startsAt) || !Number.isFinite(approvalWindow.expiresAt) ||
@@ -300,16 +302,24 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     };
     const samePackage = store.list("release", project).filter(r => r.mode === cloudPublicationMode && r[sourceField] === subject.id && r.packageDigest === item.digest);
     const approvalKey=approvalRequestKey(actorId,idempotencyKey);
-    if (approvalOnly) {
+    const wakeBinding = originalApprovalId => ({
+      taskId:subject.id,actorId,requestId:idempotencyKey,approvalId:originalApprovalId,
+      sourceRunId,packageDigest,verificationId,reviewDigest,approvalWindow,
+    });
+    if (approvalOnly || approveAndDispatch) {
       businessSchedule(plan);
       const savedApprovalId=store.deduplicatedId(approvalKey);
-      const scopedSignature=hash(JSON.stringify({signature,approvalWindow}));
+      const scopedSignature=hash(JSON.stringify({signature,approvalWindow,...(approveAndDispatch?{approveAndDispatch:true}:{})}));
       if (!savedApprovalId && (samePackage.length || store.list("release_approval",project).some(record=>
         record.agentTaskId===subject.id && record.submittedBy===actorId && record.packageDigest===packageDigest &&
         isDeepStrictEqual(record.publicationWindow,approvalWindow))))
         throw fail(409,"该版本已保存批准或发布，请按原请求核对");
-      store.deduplicate(approvalKey,scopedSignature,()=>recordApproval({agentTaskId:subject.id,publicationWindow:approvalWindow,
+      const saved=store.deduplicate(approvalKey,scopedSignature,()=>recordApproval({agentTaskId:subject.id,publicationWindow:approvalWindow,
         approvalRequestId:idempotencyKey,approvalRequestDigest:hash(idempotencyKey)}).approval);
+      if (approveAndDispatch) {
+        if (!releaseRequestExists(actorId,idempotencyKey)) await deferToWake(wakeBinding(saved.id));
+        return publicationRequestReceipt(subject.id,idempotencyKey,actorId);
+      }
       await persist();
       return separateApprovalReceipt(subject.id,idempotencyKey,actorId);
     }
@@ -322,7 +332,7 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
           approval.sourceRunId!==fresh.sourceRunId || approval.sourceRevisionId!==plan.source.revisionId ||
           approval.sourceCodeHash!==plan.source.sqlHash || !isDeepStrictEqual(approval.publicationWindow,approvalWindow))
         throw fail(409,"须使用原窗口、原请求和确切版本的独立批准");
-      binding={taskId:subject.id,actorId,requestId:idempotencyKey,approvalId,sourceRunId,packageDigest,verificationId,reviewDigest,approvalWindow};
+      binding=wakeBinding(approvalId);
       wakeId=store.deduplicatedId(publicationWakeKey(project,approvalId));
       if (activationWakeId && (wakeId!==activationWakeId || !isDeepStrictEqual(get("publication_wake",wakeId).binding,binding)))
         throw fail(409,"原后台发布授权与批准不一致");

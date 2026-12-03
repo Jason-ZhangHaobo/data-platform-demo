@@ -428,7 +428,8 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
     if (!workflow || !selector || !exactApproval || !current()) throw Error("发布窗口已关闭或交付版本已变化。");
     const next=await checkedCloudPublicationPreflight(await api(publicationPreflightPath(taskId,selector)),workflow);
     if (!current() || next.reviewDigest!==exactApproval.source.reviewDigest || next.approvalRequestId!==exactApproval.requestId ||
-        next.backgroundPublicationSupported!==reviewedCloud?.backgroundPublicationSupported)
+        next.backgroundPublicationSupported!==reviewedCloud?.backgroundPublicationSupported||
+        next.approvalAndDispatchSupported!==reviewedCloud?.approvalAndDispatchSupported)
       throw Error("原审阅或批准请求已变化，请关闭后重新打开审阅。");
   }
   useEffect(() => {
@@ -567,6 +568,7 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
             requestId={exactApproval.requestId} expected={exactApproval.source} window={exactApproval.window} api={api}
             disabled={!activeReview.current.allowed||working||!workflow.publication.available} confirmed={reviewAttestationsComplete(confirmed,true)}
             backgroundSupported={reviewedCloud?.backgroundPublicationSupported}
+            approvalAndDispatchSupported={reviewedCloud?.approvalAndDispatchSupported}
             beforeWrite={checkExactApprovalWrite} onSaved={()=>setConfirmedApprovalKey(exactApprovalKey)} onClose={()=>{setReview(false);setConfirmed({});}} onReleased={releaseId=>{
               if(!alive.current||activePublicationKey.current!==publicationKey)return;
               pinnedReleases.current.set(publicationKey,releaseId);setReview(false);setConfirmed({});

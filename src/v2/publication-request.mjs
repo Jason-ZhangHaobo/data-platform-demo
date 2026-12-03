@@ -56,7 +56,12 @@ export function publicationRequestReceiptPath(taskId, requestId) {
   return `/agent/tasks/${taskId}/publication/requests/${requestId}`;
 }
 
-export function publicationApprovalStep({approvalOnly,approvalId,reviewDigest,requestId,selector,dispatchInBackground}) {
+export function publicationApprovalStep({approvalOnly,approvalId,reviewDigest,requestId,selector,dispatchInBackground,approveAndDispatch}) {
+  if (approveAndDispatch!==undefined && (approveAndDispatch!==true || approvalOnly!==undefined || approvalId!==undefined ||
+      dispatchInBackground!==undefined || !exactPreflightSelector(selector) || !safeId(requestId) ||
+      typeof reviewDigest!=="string" || !/^[a-f0-9]{64}$/.test(reviewDigest)))
+    throw new Error("审阅并委托后台须明确指定原请求和确切审阅版本");
+  if (approveAndDispatch) return {approveAndDispatch:true};
   if (dispatchInBackground!==undefined && (dispatchInBackground!==true || approvalId===undefined || approvalOnly!==undefined))
     throw new Error("后台发起须使用原批准编号");
   if (approvalOnly === undefined && approvalId === undefined) return {};
