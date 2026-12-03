@@ -1,5 +1,6 @@
 import {lazy, Suspense, useEffect, useRef, useState} from "react";
-import {opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication, shouldObserveOpsPublication} from "./ops-publication";
+import {Download} from "lucide-react";
+import {opsPublicationTarget, publicationBatchReportHref, publicationHistoryExportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication, shouldObserveOpsPublication} from "./ops-publication";
 import {createPublicationReader, observePublication} from "./publication-read";
 const OpsBatchReportPanel = lazy(async () => ({default:(await import("./OpsBatchReportPanel")).OpsBatchReportPanel}));
 const SqlColumnLineagePanel = lazy(async () => ({default:(await import("./SqlColumnLineagePanel")).SqlColumnLineagePanel}));
@@ -45,6 +46,7 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   }, [key, observe]);
   if (target === undefined) return null;
   const publication = target && evidence?.source ? {...target,source:evidence.source} : undefined;
+  const downloadHref = publication && publicationHistoryExportHref(publication);
   const activeSelection=selected?.key===key?selected:undefined;
   const activeLineage=lineage?.selection===activeSelection?lineage:undefined;
   const report = evidence?.batches.find(batch => batch.id === target?.reportBatchId);
@@ -99,6 +101,7 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
         {evidence.failureSettlement && <p role="status">{evidence.failureSettlement==="CONFIRMED"
           ? "原发布失败已确认，两个批次的回执均已核对。" : "原发布失败仍待核对，原批次及预留保留。"}</p>}
         <div className="agent-delivery-actions">
+          {downloadHref && <a className="button" href={downloadHref} download><Download size={14}/>下载原两批回执</a>}
           {evidence.source && <a className="button" href={publicationMonitorHref({...target,source:evidence.source},!agent)}>{agent?"返回运维查看原批次":"查看原任务的发布证据"}</a>}
           {agent && <a className="button" href={"/v2/?module=agent-center&task="+target.taskId}>打开当前任务</a>}
         </div>

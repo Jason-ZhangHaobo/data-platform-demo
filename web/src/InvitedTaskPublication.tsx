@@ -1,5 +1,5 @@
 import {lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react';
-import {RefreshCw,ShieldCheck} from 'lucide-react';
+import {Download,RefreshCw,ShieldCheck} from 'lucide-react';
 import {publicationHistoryPath,publicationPreflightPath,publicationRequestReceiptPath} from '../../src/v2/publication-request.mjs';
 import {privateReleasePendingLabel} from '../../src/v2/private-release-stage.mjs';
 import {AgentPublicationApprovalActions} from './AgentPublicationApprovalActions';
@@ -10,7 +10,7 @@ import {invitedApprovalProgress,invitedBatchAssertions,invitedPublicationMonitor
 import {checkedCloudPublicationPreflight,type CloudPublicationPreflight,type Workflow} from './agent-workflow-read';
 import {reviewAttestationsComplete} from './delivery-presentation';
 import {createPublicationReader,observePublication} from './publication-read';
-import {publicationMonitorHref} from './ops-publication';
+import {publicationHistoryExportHref,publicationMonitorHref} from './ops-publication';
 import {invitedPublicationPin,pinInvitedPublication,type InvitedApprovalPin,type InvitedEditorSource} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import type {PublicationTarget} from './AuthDialog';
@@ -30,9 +30,10 @@ function PublicationBatches({history,source,current}:{history:Publication;source
   const {release,runs,alerts}=history;
   if(!release)return null;
   const {pair,complete}=invitedPublicationMonitor(history);
-  const href=pair&&release.packageDigest&&release.verificationId&&release.reviewDigest&&publicationMonitorHref({
+  const target=pair&&release.packageDigest&&release.verificationId&&release.reviewDigest?{
     taskId:source.taskId,releaseId:release.id,revisionId:source.revisionId,firstBatchId:pair.firstBatchId,secondBatchId:pair.secondBatchId,
-    source:{runId:source.runId,packageDigest:release.packageDigest,verificationId:release.verificationId,reviewDigest:release.reviewDigest}});
+    source:{runId:source.runId,packageDigest:release.packageDigest,verificationId:release.verificationId,reviewDigest:release.reviewDigest}}:undefined;
+  const downloadHref=current&&target&&publicationHistoryExportHref(target);
   return <div className="invited-batch-history" aria-label="原发布的两个批次">
     <p role="status">{!current?'以下为上次确认的原批次记录。':complete?'两个测试批次均已完成并通过监控核验':pair?.triggered!==undefined?
       `发布已登记，调度器已触发 ${pair.triggered} / 2 批。`:'发布已登记，调度依据待核对。'}</p>
@@ -56,7 +57,10 @@ function PublicationBatches({history,source,current}:{history:Publication;source
         </Suspense>}</li>;
     })}</ol>
     {alerts.map(alert=><p key={alert.id} role={alert.status==='OPEN'?'alert':undefined}>{alert.status==='OPEN'?'未解除告警':'已恢复告警'} · {alert.message}</p>)}
-    {href&&<a className="button" href={href}>在运维监控查看原批次</a>}
+    {target&&<div className="agent-delivery-actions">
+      {downloadHref&&<a className="button" href={downloadHref} download><Download size={14}/>下载原两批回执</a>}
+      <a className="button" href={publicationMonitorHref(target)}>在运维监控查看原批次</a>
+    </div>}
   </div>;
 }
 
