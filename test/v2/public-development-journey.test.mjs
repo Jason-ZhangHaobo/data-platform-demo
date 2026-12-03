@@ -2072,6 +2072,48 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
       batchIds.map(id=>[id,'SUCCEEDED',true,true]));
     assert.deepEqual(exported.events.filter(event=>event.type==='BATCH_SUCCEEDED').map(event=>event.releaseRunId).sort(),[...batchIds].sort());
     assert.ok(exported.runs.every(run=>!['rows','log','fieldLineage','remoteSubmission','workerResultDigest'].some(key=>key in run)));
+    const savedAttachment=join(f.directory,'publication-history.json');
+    const publicationCheckpoint=readFileSync(checkpoint,'utf8');
+    const compareAttachment=async(value,expectedCode=0)=>{
+      const bytes=JSON.stringify(value);
+      writeFileSync(savedAttachment,bytes,{mode:0o600});
+      const result=await cli('v3-check-monitoring-file',['--file',savedAttachment],expectedCode);
+      assert.deepEqual(requests,[]);
+      assert.equal(readFileSync(checkpoint,'utf8'),publicationCheckpoint);
+      assert.equal(readFileSync(savedAttachment,'utf8'),bytes);
+      return result;
+    };
+    assert.deepEqual(await compareAttachment(exported),{
+      scope:'OFFLINE_ATTACHMENT_COMPARISON',attachmentSha256:sha256(JSON.stringify(exported)),
+      releaseStatus:'COMPLETED_CLOUD_TEST',monitoring:'MATCHED',
+      batches:[1,2].map(sequence=>({sequence,status:'SUCCEEDED',schedulerTriggered:true})),
+      openAlerts:0,authenticatedReadbackRequired:true,
+    });
+    assert.equal((await compareAttachment(traced)).monitoring,'MATCHED');
+    const olderHistory = {...traced};
+    delete olderHistory.monitoringVerified;
+    assert.equal((await compareAttachment(olderHistory)).monitoring,'UNCONFIRMED');
+    const partialHistory=structuredClone(exported);
+    partialHistory.monitoringVerified=false;
+    partialHistory.release.status='ACTIVE_CLOUD_TEST';
+    partialHistory.events=partialHistory.events.filter(event=>event.releaseRunId!==batchIds[1]);
+    partialHistory.runs[1]=waitingDownload.body.runs[1];
+    const partialComparison=await compareAttachment(partialHistory);
+    assert.equal(partialComparison.monitoring,'UNCONFIRMED');
+    assert.deepEqual(partialComparison.batches.map(batch=>batch.status),['SUCCEEDED','SCHEDULED']);
+    for (const change of [
+      receipt=>{receipt.release.sourceCodeHash='0'.repeat(64);},
+      receipt=>{receipt.release.reviewDigest='1'.repeat(64);},
+      receipt=>{receipt.runs[1].sequence=1;},
+      receipt=>{receipt.runs[0].status='SCHEDULED';receipt.runs[0].schedulerTriggered=false;receipt.monitoringVerified=false;},
+      receipt=>{receipt.events.find(event=>event.type==='BATCH_SUCCEEDED').observedAt='2000-01-01T00:00:00Z';},
+      receipt=>{receipt.events.push(receipt.events.find(event=>event.type==='BATCH_SUCCEEDED'));},
+      receipt=>{receipt.alerts.push({id:randomUUID(),status:'OPEN',releaseId});},
+    ]) {
+      const modified=structuredClone(exported);
+      change(modified);
+      await compareAttachment(modified,1);
+    }
     assert.deepEqual(f.queueCounts(),completedHistoryQueue);
     for(const [kind,id] of [['release_approval',initialRelease.approvalId],['release',releaseId]]){
       assert.deepEqual(f.store.list(kind,PROJECT).map(item=>item.id),[id]);
