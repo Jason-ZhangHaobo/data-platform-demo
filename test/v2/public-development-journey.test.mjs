@@ -762,9 +762,9 @@ test('v3-inspect recovers the same delivery files and rehearsal after CLI termin
   assert.equal(existsSync(checkpoint+'.lock'),false);
 });
 
-async function measuredSpark(t,f,prepared,label,expectedStatus='SUCCEEDED'){
+async function measuredSpark(t,f,prepared,label,expectedStatus='SUCCEEDED',runtime=runtimeConfig({})){
   const input=JSON.parse(prepared.job.body);
-  const result=await runSpark(input,{...runtimeConfig({}),artifactRoot:f.directory,retainArtifacts:false});
+  const result=await runSpark(input,{...runtime,artifactRoot:f.directory,retainArtifacts:false});
   assert.equal(result.status,expectedStatus);
   assert.equal(result.engineVersion,'3.5.9');
   assert.equal(result.mainSqlExecuted,true);
@@ -1422,7 +1422,7 @@ test('cloud v3 startup saves the original key before one POST and reconciles a l
   assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
 });
 
-async function developWorkbenchInBackground(t,f,taskPath,created,definition,measure) {
+async function developWorkbenchInBackground(t,f,taskPath,created,definition,measure,reproduction) {
   const before=f.counts();
   const packageCount=f.store.list('delivery_package',PROJECT).length;
   const packageWrites=f.packageWrites();
@@ -1449,7 +1449,10 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
     assert.equal(receipt.status,200,receipt.body.code??receipt.body.message);
     return receipt.body;
   };
-  for(const attempt of [1,2]){
+  const expectedStatuses=reproduction?['SUCCEEDED']:['VALIDATION_FAILED','SUCCEEDED'];
+  const runtime=reproduction?runtimeConfig():undefined;
+  for(const [index,resultStatus] of expectedStatuses.entries()){
+    const attempt=index+1;
     const modelWake=takeWake();
     await fire(modelWake);
     await fire(modelWake);
@@ -1460,15 +1463,14 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
     const prepared=f.store.get('run',waiting.runId,PROJECT).remoteSubmission.prepared;
     assert.equal(prepared.job.jobId,waiting.runId);
     attempts.push({attempt,modelTrigger:'SIGNED_BACKGROUND_EVENT',spark:{runId:waiting.runId,submissionTriggers:['SIGNED_BACKGROUND_EVENT']}});
-    const resultStatus=attempt===1?'VALIDATION_FAILED':'SUCCEEDED';
     const family=validationFamilyForContext(definition.contextId);
-    f.complete(prepared,measure?await measuredSpark(t,f,prepared,`signed development attempt ${attempt}`,resultStatus):attempt===1?{
+    f.complete(prepared,measure?await measuredSpark(t,f,prepared,`signed development attempt ${attempt}`,resultStatus,runtime):resultStatus==='VALIDATION_FAILED'?{
       status:resultStatus,engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,rows:[{wrong_metric:1}],durationMs:100,
       validation:{passed:false,issues:['虚构持仓字段不符合业务契约'],regressions:family.contextIds.map(contextId=>({contextId,passed:false}))},
     }:undefined);
     await fire(f.resultEvent(prepared.resultKey));
     const finishWake=takeWake();
-    if(attempt===1){
+    if(resultStatus==='VALIDATION_FAILED'){
       await fire(finishWake);
       failedRun=f.store.get('run',waiting.runId,PROJECT);
       assert.equal(failedRun.status,'VALIDATION_FAILED');
@@ -1492,13 +1494,13 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
     assert.equal(restored.preparedDelivery.packageId,pending.packageId);
     assert.equal((await fire(finishWake)).state,'INACTIVE');
     assert.deepEqual(f.counts(),counts);
-    assert.deepEqual(f.store.get('run',failedRun.id,PROJECT),failedRun);
+    if(failedRun)assert.deepEqual(f.store.get('run',failedRun.id,PROJECT),failedRun);
   }
   const current=(await f.call(taskPath)).body, [delivery]=originalDeliveries();
   assert.equal(current.status,'SUCCEEDED');
-  assert.equal(current.attempts[0].status,'VALIDATION_FAILED');
-  assert.notEqual(attempts[0].spark.runId,current.runId);
-  assert.deepEqual(f.counts(),{modelCalls:before.modelCalls+2,jobCreates:before.jobCreates+2});
+  assert.deepEqual(current.attempts.map(({status})=>status),expectedStatuses);
+  if(failedRun)assert.notEqual(failedRun.id,current.runId);
+  assert.deepEqual(f.counts(),{modelCalls:before.modelCalls+attempts.length,jobCreates:before.jobCreates+attempts.length});
   assert.equal(originalDeliveries().length,1);
   assert.equal(f.store.list('delivery_package',PROJECT).length,packageCount+1);
   assert.equal(f.store.list('release',PROJECT).length,releaseCount);
@@ -1511,10 +1513,11 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
 }
 
 async function requestBoundPublicationJourney(t,{separateApproval=false,backgroundPublication=false,agentConsumption=false,
-  withAgentEvidence=false,backgroundDevelopment=false,cashChange=false}={}) {
+  withAgentEvidence=false,backgroundDevelopment=false,cashChange=false,reproduction}={}) {
   const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,contextualModel:true,stableOrigin:true,
+    reproduction,
     ...(backgroundDevelopment?{sqlForAttempt:(attempt,input)=>attempt===1?'SELECT 1 AS wrong_metric':referenceSqlForContext(input.context.id)}:{})});
-  const measure=process.env.SHUDUO_TEST_LOCAL_SPARK_WORKBENCH==='true';
+  const measure=Boolean(reproduction)||process.env.SHUDUO_TEST_LOCAL_SPARK_WORKBENCH==='true';
   const caseLimit=cashChange?2:1;
   const plan=liveLifecyclePlan(caseLimit,{contractId:currentLiveLifecycleContract.id});
   const definition=plan.selectedCases.at(-1);
@@ -1544,12 +1547,14 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   };
   const saved=()=>JSON.parse(readFileSync(checkpoint,'utf8'));
   f.env.V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST=developmentRequestDigest(sha256(key),sha256(JSON.stringify(body)));
-  if(backgroundDevelopment)f.env.V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT='5';
+  if(backgroundDevelopment&&!reproduction)f.env.V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT='5';
+  if(reproduction)f.env.V2_INVITED_HOLDINGS_SQL_STAGES='true';
   await f.restart();
   const created=await f.call('/agent/tasks',body,key);
   assert.equal(created.status,202,created.body.message);
   assert.equal(created.body.requestBound,true);
   assert.equal(created.body.derivedFrom,undefined);
+  if(reproduction)assert.equal(created.body.holdingsSqlProtocol,holdingsSqlStagesProtocol);
   // A local predecessor reference isolates the second case's signed journey.
   // The actual predecessor receipt handoff is exercised by the first-case tests.
   const previousCase=cashChange?{checkpointDigest:sha256('fixture holdings checkpoint'),
@@ -1571,7 +1576,8 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal(response.status,200,response.body.message);
     return response.body;
   };
-  const signedDevelopment=backgroundDevelopment?await developWorkbenchInBackground(t,f,taskPath,created.body,definition,measure):undefined;
+  const signedDevelopment=backgroundDevelopment
+    ?await developWorkbenchInBackground(t,f,taskPath,created.body,definition,measure,reproduction):undefined;
   let current, drivers;
   if(signedDevelopment){
     ({current,drivers}=signedDevelopment);
@@ -1600,6 +1606,12 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal(bundle.manifest.source.runId,current.runId);
   assert.equal(bundle.manifest.source.revisionId,current.revisionId);
   assert.equal(Object.keys(bundle.files).length,8);
+  if(reproduction) {
+    const generation=f.store.get('revision',current.revisionId,PROJECT).holdingsSqlGeneration;
+    assert.ok(generation);
+    assert.deepEqual(bundle.manifest.source.holdingsCompilation,generation);
+    assert.equal(bundle.files['main.sql'],compileHoldingsRows(generation.positionRowsSql,{stockOnly:false}));
+  }
   assert.deepEqual(f.counts(),beforeFiles);
   assert.equal(preparedFiles.body.preparationRequestId,undefined);
   assert.deepEqual((await f.call(evidencePath)).body.originalDelivery,{id:preparedFiles.body.id,requestId:deliveryRequestId});
@@ -2214,11 +2226,11 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal(legacyRead.publication.scheduledBatches,undefined);
   assert.equal(readFileSync(legacyPath,'utf8'),legacyBytes);
   const usage=saved().outcomes[0].workbenchUsage;
-  assert.equal(usage.modelCalls,signedDevelopment?2:1);
-  assert.equal(usage.remoteSparkRuns,signedDevelopment?5:4);
+  assert.equal(usage.modelCalls,drivers.length);
+  assert.equal(usage.remoteSparkRuns,drivers.length+3);
   assert.deepEqual(monitored.workbenchUsage,usage);
   assert.deepEqual(f.queueCounts(),queueBeforeReadback);
-  assert.deepEqual(f.counts(),{modelCalls:signedDevelopment?2:1,jobCreates:signedDevelopment?5:4});
+  assert.deepEqual(f.counts(),{modelCalls:drivers.length,jobCreates:drivers.length+3});
   if(agentConsumption){
     await consumeOriginalBatch(f,cli,{taskId:created.body.id,releaseId,packageDigest:bundle.digest,batchId:batchIds[0],sequence:1,origin,agentConsumption:true});
     return;
@@ -2549,13 +2561,20 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal(readFileSync(checkpoint,'utf8'),beforeCompletion);
     assert.equal(readFileSync(completionFile,'utf8'),completionBytes);
     assert.deepEqual(f.queueCounts(),queueBeforeReadback);
-    t.diagnostic(JSON.stringify({case:receipt.caseId,scope:receipt.scope,modelSource:'DETERMINISTIC_TEST_FIXTURE',
+    const acceptance={case:receipt.caseId,scope:receipt.scope,
+      modelSource:reproduction?'ACTUAL_LOOPBACK_MODEL':'DETERMINISTIC_TEST_FIXTURE',
       cloudEventTransport:'LOCAL_TEST_FIXTURE',publicationWindow:'CLOSED_AND_REOPENED_WITH_NEW_GRANT',
       completionByReconcile:true,reusedCompletionRemoteCalls:0,retiredVersionsRetainedInAttachment:true,
       publicationBatchSpark:measure||measureReopenedBatches?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       developmentSpark:measure?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       rehearsalSpark:measure||process.env.SHUDUO_TEST_LOCAL_SPARK_WORKER_REHEARSAL==='true'?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
-      phases:phaseAttribution.phases,verifiedCloudCases:0}));
+      phases:phaseAttribution.phases,verifiedCloudCases:0};
+    t.diagnostic(JSON.stringify(acceptance));
+    if(reproduction)writeFileSync(join(reproduction.outputDir,'acceptance.json'),JSON.stringify({
+      ...acceptance,model:reproduction.model,modelCalls:usage.modelCalls,modelTokens:current.usedTokens,
+      sparkRuns:usage.remoteSparkRuns,packageFiles:Object.keys(bundle.files).length,batches:batchIds.length,
+      rehearsalWorkerVerified:Boolean(workerReceipt),originalServiceApplicationsRevoked:savedApplications.length,
+    },null,2)+'\n',{mode:0o600,flag:'wx'});
     return;
   }
   const run=await cli('v3-run',['--completion-file',completionFile]);
@@ -2654,6 +2673,12 @@ test('one signed holdings case repairs its Spark result and reaches both consume
   requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,backgroundDevelopment:true}));
 test('the signed cash-change case reaches both exact consumers with its own independent cash expectations',t=>
   requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,backgroundDevelopment:true,cashChange:true}));
+test('real loopback model and Spark reproduce the signed cash-change lifecycle',async t=>{
+  const reproduction=holdingsLoopbackReproduction();
+  if(!reproduction){t.skip('Set the protected loopback holdings model configuration to run the real-engine acceptance');return;}
+  await requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,
+    backgroundDevelopment:true,cashChange:true,reproduction});
+});
 
 test('a killed publication CLI recovers both original batches through signed scheduling and authorized consumption',async t=>{
   // Local HTTP, real local artifact I/O, synthetic provider and Worker receipts.
