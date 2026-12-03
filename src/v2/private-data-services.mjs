@@ -227,7 +227,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       const made=serviceType==='DAPI'?manager.createDapi(body):manager.createXapi(body);
       return store.update('data_service',made.id,project,{createdBy:actorId,scope:'PRIVATE_CLOUD_TEST'});
     },draftDetail:(id,actorId)=>service(identity(actorId),id)});
-  async function readTaskEvidence(req, params, verifySavedRelease, {includeSavedPageCall=false}={}) {
+  async function readTaskEvidence(req, params, verifySavedRelease, {publicationAttachment=false}={}) {
     const a = actor(req), owner = a.user.id;
     const selection = privateServiceSourceSelection(params, true);
     if (!selection || (verifySavedRelease && (!selection.taskId || !selection.releaseId)))
@@ -267,6 +267,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
           })});
     }
     const report=await privateTaskConsumption({ taskId, manualDeliveryTaskId, packageDigest, releaseId, callIdDigest, batchId,
+      includeRetiredBatchVersions:publicationAttachment,
       now,
       getPackage: id => get("delivery_package", id),
       services: manager.list().filter(item => owned(a, item)), ownedService: id => service(a, id),
@@ -285,7 +286,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if (!batchId || callIdDigest) return report;
     const calls=manager.listCalls();
     for (const entry of report.services) {
-      const pages=await invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall});
+      const pages=await invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall:publicationAttachment});
       if (pages) Object.assign(entry,pages);
     }
     return {...report,...invitedBatchApplications({store,project,manager,report,owner,batchId}),

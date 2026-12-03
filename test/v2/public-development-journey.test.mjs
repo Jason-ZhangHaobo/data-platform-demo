@@ -15,7 +15,8 @@ import { createCloudV2Application } from '../../src/v2/cloud-server.mjs';
 import { MemorySnapshotBackend } from '../../src/v2/metadata-replica.mjs';
 import { MemoryDataStateBackend } from '../../src/v2/data-state-replica.mjs';
 import { LocalArtifactStore } from '../../src/v2/artifact-store.mjs';
-import { BusinessQueryStore } from '../../src/v2/data-services.mjs';
+import { BusinessQueryStore, DataServiceManager } from '../../src/v2/data-services.mjs';
+import { readPrivateReleaseBatch } from '../../src/v2/private-release-source.mjs';
 import { createFcIngress } from '../../src/v2/fc-ingress.mjs';
 import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult, verifyQueuedSparkResult } from '../../src/v2/remote-spark-queue.mjs';
 import { createRemoteSparkWorker } from '../../src/v2/remote-spark-worker.mjs';
@@ -2501,9 +2502,55 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal(phaseAttribution.directAutonomousEligible,false);
     assert.ok(savedApplications.every(app=>app.status==='REVOKED'));
     assert.deepEqual(f.queueCounts(),queueBeforeReadback);
+
+    // Test the post-switch state using real version creation, tests and
+    // publication in the disposable stores, outside the read-only request.
+    const sourceBatch=id=>readPrivateReleaseBatch(f.store,PROJECT,id).batch;
+    const manager=new DataServiceManager({store:f.store,businessStore:f.businessStore,project:PROJECT,
+      scope:'PRIVATE_CLOUD_TEST',releaseRunFor:sourceBatch,verifySource:run=>sourceBatch(run.id),now:f.now});
+    const [original,otherBatch]=proofs;
+    const replacementDapi=manager.createDapiVersion(original.dapi.serviceId,{sourceReleaseRunId:batchIds[1]});
+    assert.equal((await manager.test(original.dapi.serviceId)).test.status,'PASSED');
+    assert.equal(manager.publish(original.dapi.serviceId).version.id,replacementDapi.id);
+    const otherChildren=f.store.get('data_service_version',otherBatch.xapi.versionId,PROJECT).steps;
+    const replacementXapi=manager.createXapiVersion(original.xapi.serviceId,{steps:otherChildren});
+    assert.equal((await manager.test(original.xapi.serviceId)).test.status,'PASSED');
+    assert.equal(manager.publish(original.xapi.serviceId).version.id,replacementXapi.id);
+    assert.ok([original.dapi.versionId,original.xapi.versionId].every(id=>f.store.get('data_service_version',id,PROJECT).status==='RETIRED'));
+    assert.ok([replacementDapi.id,replacementXapi.id].every(id=>f.store.get('data_service_version',id,PROJECT).status==='PUBLISHED'));
+    const attached=await f.call(historyDownloadPath,undefined,undefined,{nativeDownload:true});
+    assert.equal(attached.status,200,attached.body.message);
+    assert.deepEqual(attached.body.consumption.batches.map(batch=>batch.calls.map(call=>call.versionId).sort()),
+      proofs.map(proof=>[proof.dapi.versionId,proof.xapi.versionId].sort()));
+    assert.ok(attached.body.consumption.batches.every(batch=>batch.calls.every(call=>call.applicationStatus==='REVOKED'&&call.paginationComplete)));
+    const historicalAttachment=join(f.directory,'retired-versions-attachment.json'), bytes=JSON.stringify(attached.body);
+    writeFileSync(historicalAttachment,bytes,{mode:0o600});
+    const offline=await cli('v3-check-monitoring-file',['--file',historicalAttachment]);
+    assert.ok(offline.consumption.batches.every(batch=>batch.services.every(service=>service.savedCall==='MATCHED')));
+    assert.deepEqual(requests,[]);
+    assert.equal(readFileSync(historicalAttachment,'utf8'),bytes);
+    // The usual batch view still reports current versions. Exact lookup and
+    // archival export are the two historical views.
+    const currentFirst=await f.call(batchEvidence(batchIds[0]));
+    assert.equal(currentFirst.status,200);
+    assert.ok(currentFirst.body.services.every(service=>![original.dapi.versionId,original.xapi.versionId].includes(service.versionId)));
+    assert.equal((await fetch(f.base+historyDownloadPath,{headers:{cookie:otherCookie}})).status,403);
+    const originalDapi=f.store.get('data_service_version',original.dapi.versionId,PROJECT);
+    try {
+      f.store.update('data_service_version',originalDapi.id,PROJECT,{timeoutMs:originalDapi.timeoutMs+1});
+      const damaged=await f.call(historyDownloadPath,undefined,undefined,{nativeDownload:true});
+      assert.equal(damaged.status,200,damaged.body.message);
+      assert.deepEqual(damaged.body.consumption.batches[0].calls,[]);
+      assert.deepEqual(damaged.body.consumption.batches[1],attached.body.consumption.batches[1]);
+    } finally { f.store.update('data_service_version',originalDapi.id,PROJECT,originalDapi); }
+    assert.deepEqual(f.store.list('service_call',PROJECT),savedCalls);
+    assert.deepEqual(f.store.list('service_app',PROJECT),savedApplications);
+    assert.equal(readFileSync(checkpoint,'utf8'),beforeCompletion);
+    assert.equal(readFileSync(completionFile,'utf8'),completionBytes);
+    assert.deepEqual(f.queueCounts(),queueBeforeReadback);
     t.diagnostic(JSON.stringify({case:receipt.caseId,scope:receipt.scope,modelSource:'DETERMINISTIC_TEST_FIXTURE',
       cloudEventTransport:'LOCAL_TEST_FIXTURE',publicationWindow:'CLOSED_AND_REOPENED_WITH_NEW_GRANT',
-      completionByReconcile:true,reusedCompletionRemoteCalls:0,
+      completionByReconcile:true,reusedCompletionRemoteCalls:0,retiredVersionsRetainedInAttachment:true,
       publicationBatchSpark:measure||measureReopenedBatches?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       developmentSpark:measure?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       rehearsalSpark:measure||process.env.SHUDUO_TEST_LOCAL_SPARK_WORKER_REHEARSAL==='true'?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
