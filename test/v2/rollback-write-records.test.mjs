@@ -72,6 +72,9 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
     calls++;
     assert.match(sql.trim(), /^SELECT /);
     assert.match(sql, /LIMIT 4097/);
+    assert.match(sql, /'run','agent_delivery_task','manual_delivery_task','release_run'/);
+    assert.match(sql, /'agent','service_agent_plan'/);
+    assert.match(sql, /'SUCCEEDED','FAILED','VALIDATION_FAILED','CANCELLED'/);
     assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|CREATE|GRANT)\b/i);
     assert.doesNotMatch(sql, /\bas (?:password|token|sql|payload)\b/i);
     assert.equal(timeout, 6000);
@@ -96,6 +99,15 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
   assert.equal(pending.pending.remoteResults, 1);
   assert.equal(pending.pending.modelResults, 1);
   assert.equal(pending.pending.activeBackgroundGrants, 1);
+  rows = [
+    { ...first, kind: "run", job_status: "SUCCEEDED", job_stage: "COMPLETED", unknown_kind: "BOOLEAN", result_unknown: 1 },
+    { ...first, kind: "release_run", job_status: "FAILED", job_stage: "WORKER_RESULT_UNCONFIRMED" },
+    { ...first, kind: "agent", job_status: "SUCCEEDED", job_stage: "MODEL_OUTCOME_UNKNOWN" },
+  ];
+  const late = await observed();
+  assert.equal(late.status, "PENDING_RECORDS");
+  assert.equal(late.pending.remoteResults, 2);
+  assert.equal(late.pending.modelResults, 1);
   rows = [
     { ...first, kind: "manual_delivery_task", job_status: "RUNNING", remote_kind: "OBJECT" },
     { ...first, kind: "agent_tick", tick_result_kind: null, tick_result_state: null, tick_finished_kind: null, tick_finished_at: null },

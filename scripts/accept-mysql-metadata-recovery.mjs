@@ -191,34 +191,54 @@ export async function verifyMysqlWriterInventory() {
     const idleWriters = await read();
     assert.equal(idleWriters.status, "NO_PENDING_RECORDS");
     assert.equal(idleWriters.metadataRevision, idleSnapshot.revision);
-    const writerFixture = [
+    const records = rows => rows.map(([kind, data]) =>
+      ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
+    const settledFixture = records([
+      ...Array.from({ length: 4097 }, () => ["service_call", { outcome: "SUCCEEDED" }]),
+      ...Array.from({ length: 4097 }, (_, index) => index % 2 === 0
+        ? ["run", { status: "SUCCEEDED", stage: "COMPLETED", remoteSubmission: { signedBody: "synthetic job data" } }]
+        : ["agent", { status: "SUCCEEDED", stage: "COMPLETED", message: "synthetic settled request" }]),
+    ]);
+    const historyPayload = { ...idleSnapshot.payload, documents: [...idleSnapshot.payload.documents, ...settledFixture] };
+    await inspector.compareAndSwap(PROJECT, idleSnapshot.revision, historyPayload);
+    const settledWriters = await read();
+    assert.equal(settledWriters.status, "NO_PENDING_RECORDS", [settledWriters.reason, queryCode].filter(Boolean).join(" "));
+    assert.equal(settledWriters.metadataRevision, idleSnapshot.revision + 1);
+    const writerFixture = records([
       ["release_run", { status: "SCHEDULED" }],
       ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
       ["manual_delivery_task", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic rehearsal data" } }],
-      ["agent", { stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
+      ["run", { status: "SUCCEEDED", stage: "COMPLETED", resultUnknown: true }],
+      ["release_run", { status: "FAILED", stage: "WORKER_RESULT_UNCONFIRMED" }],
+      ["agent", { status: "SUCCEEDED", stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
       ["agent_background", { status: "ACTIVE", expiresAt: Date.now() + 60000 }],
       ["agent_tick", { startedAt: Date.now() }],
       ["agent_tick", { finishedAt: Date.now(), result: { state: "ADVANCED" } }],
       ["service_call", { outcome: "PENDING" }],
-      ...Array.from({ length: 4097 }, () => ["service_call", { outcome: "SUCCEEDED" }]),
-    ].map(([kind, data]) => ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
-    await inspector.compareAndSwap(PROJECT, idleSnapshot.revision,
-      { ...idleSnapshot.payload, documents: [...idleSnapshot.payload.documents, ...writerFixture] });
+    ]);
+    await inspector.compareAndSwap(PROJECT, settledWriters.metadataRevision,
+      { ...historyPayload, documents: [...historyPayload.documents, ...writerFixture] });
     const pendingWriters = await read();
     assert.equal(pendingWriters.status, "PENDING_RECORDS", [pendingWriters.reason, queryCode].filter(Boolean).join(" "));
-    assert.equal(pendingWriters.metadataRevision, idleSnapshot.revision + 1);
+    assert.equal(pendingWriters.metadataRevision, settledWriters.metadataRevision + 1);
     assert.equal(pendingWriters.scheduledBatches, 1);
-    assert.equal(pendingWriters.pending.remoteResults, 2);
+    assert.equal(pendingWriters.pending.remoteResults, 4);
     assert.equal(pendingWriters.pending.modelResults, 1);
     assert.equal(pendingWriters.pending.activeBackgroundGrants, 1);
     assert.equal(pendingWriters.pending.dispatchTicks, 1);
     assert.equal(pendingWriters.pending.serviceCalls, 1);
     assert.doesNotMatch(JSON.stringify(pendingWriters), /synthetic|signedBody/);
     assert.equal((await inspector.load(PROJECT)).revision, pendingWriters.metadataRevision);
-    await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision, idleSnapshot.payload);
+    const malformed = records([["manual_delivery_task", { status: "SUCCEEDED", remoteSubmission: [] }]]);
+    await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision,
+      { ...historyPayload, documents: [...historyPayload.documents, ...malformed] });
+    const unknown = await read();
+    assert.equal(unknown.status, "UNCONFIRMED");
+    assert.equal(unknown.reason, "METADATA_RECORD_UNCONFIRMED");
+    await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision + 1, idleSnapshot.payload);
     const restored = await read();
     assert.equal(restored.status, "NO_PENDING_RECORDS");
-    assert.equal(restored.metadataRevision, pendingWriters.metadataRevision + 1);
+    assert.equal(restored.metadataRevision, pendingWriters.metadataRevision + 2);
     console.log("MySQL read-only writer inventory verified with retained history");
   } finally {
     reader?.destroy();
