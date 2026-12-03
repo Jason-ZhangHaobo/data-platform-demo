@@ -2,6 +2,7 @@ import { isDeepStrictEqual as same } from "node:util";
 import { syncServiceProtocol } from "./sync-sql-service-source.mjs";
 import { publishedSqlColumnLineage } from "./sql-column-lineage.mjs";
 import { securitiesReportTemplate } from "./report-template.mjs";
+import { groupReportRows } from "./report-dimensions.mjs";
 
 const outputPrefix = "dataset:sync-holdings:";
 const inputPrefix = "snapshot:sync-holdings:";
@@ -69,8 +70,8 @@ export function assertSyncReportWidgets(widgets, expected) {
     if (template.type === "KPI") {
       if (amount(widget.value) !== sum(expected)) throw invalid();
     } else {
-      const groups = Map.groupBy(expected, row => row.client_id.slice(0, 3) + "***" + row.client_id.slice(-3));
-      if (widget.series?.length !== groups.size || [...groups].some(([label, rows]) => {
+      const groups = groupReportRows("client_id", expected);
+      if (widget.series?.length !== groups.length || groups.some(([label, rows]) => {
         const entries = widget.series.filter(item => item.group === label);
         return entries.length !== 1 || amount(entries[0].value) !== sum(rows);
       })) throw invalid();
