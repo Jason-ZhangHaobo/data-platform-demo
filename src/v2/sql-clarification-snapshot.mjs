@@ -9,6 +9,7 @@ export function appendSqlClarification(parent,source,answer){
  const prior=parent.clarification,turn={taskId:parent.id,sourceDigest:source.binding.evidenceDigest,question:source.question,answer,
   usedTokens:parent.usedTokens,usageEstimated:parent.attempts.some(a=>a.usageEstimated===true),attemptCount:parent.attempts.length};
  const value={protocol:sqlClarificationProtocol,originalTaskId:prior?.originalTaskId??parent.id,originalRequest:prior?.originalRequest??parent.message,
-  contextId:parent.contextId,sourceSqlHash:clarificationHash(source.sql),turns:[...(prior?.turns??[]),turn],depth:(prior?.depth??0)+1};
+  contextId:parent.contextId,sourceSqlHash:clarificationHash(source.sql),turns:[...(prior?.turns??[]),turn],depth:(prior?.depth??0)+1,
+  ...(source.syncSnapshotHash?{syncSnapshotHash:source.syncSnapshotHash}:{})};
  return {...value,digest:clarificationHash(value)};
 }

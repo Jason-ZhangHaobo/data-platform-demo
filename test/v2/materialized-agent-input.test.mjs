@@ -1,7 +1,12 @@
 import {customerAnalysisPlanCapability} from '../../src/v2/customer-asset-analysis.mjs';
-import test from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,mkdirSync,writeFileSync,cpSync,rmSync,readFileSync} from 'node:fs';import {join,resolve} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
+import {referenceSql} from '../../src/v2/context.mjs';
+import {readSqlClarification,createSqlClarification,sqlClarificationBody,verifiedClarificationReceipt} from '../../src/v2/sql-clarification-client.mjs';
+import {syntheticSqlRequirement} from './fixtures/sql-requirement.mjs';
+import {syncSqlOutputColumns} from '../../src/v2/sync-sql-input.mjs';
+import {runSpark,runtimeConfig} from '../../src/v2/spark.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,mkdirSync,writeFileSync,cpSync,rmSync,readFileSync,symlinkSync} from 'node:fs';import {join,resolve} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
 import {createV2Server,PROJECT} from '../../src/v2/server.mjs';import {identityPositionMapping} from '../../src/v2/ingestion.mjs';import {materializedSyncSqlCandidates,materializedSyncSqlInput,archivedSyncSqlInput} from '../../src/v2/sync-sql-archive.mjs';import {parseSyncSqlSelection,syncSqlSelectionFromBinding} from '../../src/v2/sync-sql-selection.mjs';import {freezeSyncSqlInput,readSyncSqlInput,validateSyncSqlDeliveryContext} from '../../src/v2/sync-sql-input.mjs';import {readMaterializedSyncSqlArchives,readMaterializedSyncedPositions} from '../../src/v2/sync-sql-output-schema-client.mjs';import {V2Client} from '../../src/v2/client.mjs';import {runV2Cli} from '../../bin/shuduo.mjs';import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';import {frozenDeliveryMode} from '../../web/src/frozen-delivery-mode.ts';
-function setup(t,overrides={}){const root=mkdtempSync(join(tmpdir(),'shuduo-materialized-')),sources=join(root,'sources');mkdirSync(sources);cpSync(resolve('fixtures/sources/positions_change_seed.csv'),join(sources,'seed.csv'));cpSync(resolve('fixtures/sources/positions_change_close.csv'),join(sources,'close.csv'));writeFileSync(join(sources,'empty.csv'),'position_id,client_id,security_code,asset_class,industry,market_value,trade_date,op,seq\nPOS-001,,,,,,,DELETE,9007199254740994\n');let compute=0;const no=()=>{compute++;throw Error('NO_MODEL_OR_SPARK_IN_INPUT_VALIDATION');};const app=createV2Server({root,fixtureRoot:sources,env:{V2_LOCAL_DEVELOPMENT:'true',V2_RELEASE_SCHEDULER_MODE:'DISABLED'},generator:overrides.generator??no,runner:overrides.runner??no}),resources={store:app.store,project:PROJECT,ingestion:app.ingestion,landingStore:app.landingStore,assets:app.assets},epochId=randomUUID();
+function setup(t,overrides={}){const root=mkdtempSync(join(tmpdir(),'shuduo-materialized-')),sources=join(root,'sources');mkdirSync(sources);cpSync(resolve('fixtures/sources/positions_change_seed.csv'),join(sources,'seed.csv'));cpSync(resolve('fixtures/sources/positions_change_close.csv'),join(sources,'close.csv'));writeFileSync(join(sources,'empty.csv'),'position_id,client_id,security_code,asset_class,industry,market_value,trade_date,op,seq\nPOS-001,,,,,,,DELETE,9007199254740994\n');let compute=0;const no=()=>{compute++;throw Error('NO_MODEL_OR_SPARK_IN_INPUT_VALIDATION');};const app=createV2Server({root,fixtureRoot:sources,env:{V2_LOCAL_DEVELOPMENT:'true',V2_RELEASE_SCHEDULER_MODE:'DISABLED',...overrides.env},generator:overrides.generator??no,runner:overrides.runner??no}),resources={store:app.store,project:PROJECT,ingestion:app.ingestion,landingStore:app.landingStore,assets:app.assets},epochId=randomUUID();
  const sync=(file,{mode='INCREMENTAL_CHANGELOG',table='positions_changes',mapping=identityPositionMapping}={})=>{const s=app.ingestion.createSource({name:'虚构完整快照'+file,sourceType:'LOCAL_CSV',fileName:file});app.ingestion.testConnection(s.id);app.ingestion.collectMetadata(s.id);const task=app.ingestion.createTask({name:'虚构物化任务'+file,sourceId:s.id,targetTable:table,mode,mapping,keyFields:['position_id'],...(mode==='INCREMENTAL_CHANGELOG'?{changeConfig:{epochId,operationField:'op',sequenceField:'seq'}}:{})});return {task,run:app.ingestion.runTask(task.id)};};
  t.after(async()=>{if(app.server.listening){app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));}app.dispose();app.store.close();rmSync(root,{recursive:true,force:true});});const input=item=>materializedSyncSqlInput(resources,item.task.id,item.run.id);return {app,resources,root,sources,sync,input,compute:()=>compute};}
 test('a confirmed full target after DELETE preserves registered cash-only clients and can freeze an empty holding set',t=>{
@@ -39,6 +44,115 @@ test('native Agent freezes zero positions before a new producer batch, preserves
  f.sync('seed.csv');f.sync('close.csv');const empty=f.sync('empty.csv'),selected=f.input(empty);await new Promise(resolve=>f.app.server.listen(0,'127.0.0.1',resolve));const base='http://127.0.0.1:'+f.app.server.address().port+'/api/v2',client=new V2Client({baseUrl:base}),requestId=randomUUID(),body={contextId:'holdings-t1',message:'按完整空持仓快照计算客户资产，保留仅有现金客户',sql:'SELECT 1',syncInput:selected.selection};
  const task=await client.request('/agent/tasks',{method:'POST',body,idempotencyKey:requestId});assert.equal(task.syncInput.rowCount,0);writeFileSync(join(f.sources,'new.csv'),'position_id,client_id,security_code,asset_class,industry,market_value,trade_date,op,seq\nPOS-001,CLIENT-001,SEC-DEMO-001,股票,金融,5000.00,2026-09-10,UPSERT,9007199254740995\n');const later=f.sync('new.csv');assert.equal(f.input(later).source.rowCount,1);release();
  let completed;for(let n=0;n<100;n++){completed=await client.request('/agent/tasks/'+task.id);if(['SUCCEEDED','FAILED','VALIDATION_FAILED'].includes(completed.status))break;await new Promise(resolve=>setTimeout(resolve,10));}assert.equal(completed.status,'SUCCEEDED');assert.equal(completed.fullLifecycleE2E,false);const run=await client.request('/runs/'+completed.runId);assert.equal(run.syncInput.rowCount,0);assert.deepEqual(run.syncInput,completed.syncInput);assert.deepEqual(run.rows.map(x=>x.total_assets),['300.00','200.00']);assert.equal((await client.request('/agent/requests/'+requestId)).id,task.id);await assert.rejects(()=>client.request('/agent/tasks/'+task.id+'/prepare-delivery',{method:'POST',body:{}}));assert.equal(modelCalls,1);assert.equal(runs,1);
+});
+
+test('clarification reuses the originally frozen synchronized batch after holdings return',async t=>{
+  const actualSpark=process.env.SHUDUO_TEST_SYNC_CLARIFICATION_SPARK==='true';
+  const runtime=actualSpark?runtimeConfig():undefined;
+  if(runtime)assert.ok(runtime.available,'Local Spark runtime is required for measurement');
+  let modelCalls=0, sparkRuns=0;
+  const f=setup(t,{
+    ...(runtime?{env:{JAVA_HOME:runtime.javaHome,V2_PYTHON:runtime.python,V2_RETAIN_SPARK_ARTIFACTS:'false'}}:{}),
+    generator:async input=>{
+      modelCalls++;
+      assert.equal(input.context.expected,undefined);
+      assert.ok(input.context.tables.every(table=>table.rows===undefined));
+      const needsClarification=input.clarification===undefined;
+      return {sql:needsClarification?undefined:referenceSql,usage:{total_tokens:12},
+        ...syntheticSqlRequirement(input,{clarification:needsClarification})};
+    },
+    runner:async input=>{
+      sparkRuns++;
+      assert.equal(input.context.tables.find(table=>table.name==='positions').rows.length,0);
+      assert.deepEqual(input.context.expected.map(row=>row.total_assets),['300.00','200.00']);
+      if(runtime)return runSpark(input,{...runtime,artifactRoot:f.root,retainArtifacts:false});
+      return {status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,testDouble:true,
+        rows:input.context.expected,columns:syncSqlOutputColumns,validation:{passed:true}};
+    },
+  });
+  f.sync('seed.csv');
+  f.sync('close.csv');
+  const empty=f.sync('empty.csv'), original=f.input(empty);
+  await new Promise(resolve=>f.app.server.listen(0,'127.0.0.1',resolve));
+  const base='http://127.0.0.1:'+f.app.server.address().port+'/api/v2', client=new V2Client({baseUrl:base});
+  const wait=async(path,status)=>{
+    const deadline=Date.now()+60_000;
+    while(Date.now()<deadline){
+      const value=await client.request(path);
+      if(!['QUEUED','RUNNING'].includes(value.status)){
+        assert.equal(value.status,status,value.error);
+        return value;
+      }
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.fail('Original request did not settle');
+  };
+  const started=await client.request('/agent/tasks',{method:'POST',idempotencyKey:randomUUID(),
+    body:{contextId:'holdings-t1',message:'按冻结持仓计算，先澄清现金是否保留',sql:'SELECT 1',syncInput:original.selection}});
+  const parent=await wait('/agent/tasks/'+started.id,'FAILED');
+  assert.equal(parent.stage,'REQUIREMENT_CLARIFICATION_REQUIRED');
+  const source=await readSqlClarification(client,{taskId:parent.id,syncSnapshotHash:parent.syncInput.snapshotHash});
+  assert.equal(source.syncSnapshotHash,parent.syncInput.snapshotHash);
+  assert.equal(sparkRuns,0);
+  assert.equal(modelCalls,1);
+
+  writeFileSync(join(f.sources,'later.csv'),'position_id,client_id,security_code,asset_class,industry,market_value,trade_date,op,seq\nPOS-001,CLIENT-001,SEC-DEMO-001,股票,金融,5000.00,2026-09-10,UPSERT,9007199254740995\n');
+  const later=f.input(f.sync('later.csv'));
+  assert.equal(later.source.rowCount,1);
+  const requestId=randomUUID(),answer='保留登记账户现金，仅按原批次计算持仓。';
+  const argumentsForReply={taskId:parent.id,evidenceDigest:source.binding.evidenceDigest,answer,requestId,confirm:true};
+  await assert.rejects(()=>client.request('/agent/tasks',{method:'POST',idempotencyKey:randomUUID(),
+    body:{...sqlClarificationBody(source,answer),syncInput:later.selection}}),{status:422});
+  const losesReply={request:async(path,options)=>{
+    const value=await client.request(path,options);
+    if(options?.method==='POST')throw Error('SYNTHETIC_CLARIFICATION_ACK_LOST');
+    return value;
+  }};
+  await assert.rejects(createSqlClarification(losesReply,argumentsForReply),/SYNTHETIC_CLARIFICATION_ACK_LOST/);
+  const recovered=await client.request('/agent/requests/'+requestId);
+  const child=await wait('/agent/tasks/'+recovered.id,'SUCCEEDED');
+  assert.equal(await verifiedClarificationReceipt(child,sqlClarificationBody(source,answer)),true);
+  assert.equal(child.clarification.syncSnapshotHash,parent.syncInput.snapshotHash);
+  assert.equal(child.humanClarified,true);
+  assert.equal(child.directAutonomousEligible,false);
+  assert.deepEqual(child.syncInput,parent.syncInput);
+  assert.equal((await createSqlClarification(client,argumentsForReply)).id,child.id);
+  const run=await client.request('/runs/'+child.runId);
+  assert.deepEqual(run.syncInput,parent.syncInput);
+  assert.deepEqual(run.rows.map(row=>row.total_assets),['300.00','200.00']);
+  if(actualSpark)assert.equal(run.validation.regressions.filter(row=>row.passed).length,5);
+  assert.equal(f.app.store.list('sync_sql_input',PROJECT).length,1);
+  assert.deepEqual(f.app.store.get('agent',parent.id,PROJECT).attempts,parent.attempts);
+  assert.equal(f.app.store.list('release_approval',PROJECT).length,0);
+
+  const frozen=f.app.store.get('sync_sql_input',parent.syncInput.snapshotId,PROJECT);
+  try {
+    f.app.store.update('sync_sql_input',frozen.id,PROJECT,{contentHash:'0'.repeat(64)});
+    await assert.rejects(createSqlClarification(client,{...argumentsForReply,requestId:randomUUID()}),{code:'SYNC_SQL_INPUT_CHANGED'});
+  } finally { f.app.store.update('sync_sql_input',frozen.id,PROJECT,{contentHash:frozen.contentHash}); }
+  assert.equal(f.app.store.list('agent',PROJECT).length,2);
+  assert.equal(modelCalls,2);
+  assert.equal(sparkRuns,1);
+  let deliveryVerified=false;
+  if(runtime){
+    symlinkSync(resolve('src'),join(f.root,'src'));
+    const delivery=await client.request('/agent/tasks/'+child.id+'/prepare-delivery',
+      {method:'POST',idempotencyKey:randomUUID(),body:{}});
+    const finished=await wait('/agent/deliveries/'+delivery.id,'SUCCEEDED');
+    const workflow=await client.request('/agent/tasks/'+child.id+'/workflow');
+    assert.equal(workflow.package.digest,finished.packageDigest);
+    assert.equal(Object.keys(workflow.package.files).length,8);
+    assert.equal(workflow.package.manifest.source.syncInput.snapshotHash,parent.syncInput.snapshotHash);
+    assert.equal(workflow.verification.testSqlValidation.passed,true);
+    const manifest=workflow.package.manifest;
+    assert.equal(manifest.source.requirement.taskId,child.id);
+    assert.equal(JSON.parse(workflow.package.files['validation.json']).requirements.clarification.syncSnapshotHash,parent.syncInput.snapshotHash);
+    assert.equal(f.app.store.list('release_approval',PROJECT).length,0);
+    assert.equal(modelCalls,2);
+    deliveryVerified=true;
+  }
+  t.diagnostic(JSON.stringify({retainedHoldings:0,totalAssets:run.rows.map(row=>row.total_assets),spark:actualSpark?'ACTUAL_LOCAL_SPARK':'TEST_DOUBLE',
+    inheritedSnapshot:true,recoveredWithoutReplay:true,frozenInputDriftRejected:true,deliveryVerified}));
 });
 
 test('empty currency-bearing snapshots retain registered cash without claiming observed CNY values',t=>{
