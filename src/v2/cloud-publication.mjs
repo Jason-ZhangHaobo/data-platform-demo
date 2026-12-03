@@ -384,6 +384,11 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
         ...(initiation?{initiationId:initiation.id,initiationRequestDigest:hash(idempotencyKey)}:{}) });
       if(separateApproval) patch("release_approval",approval,{usedByReleaseId:release.id});
       for (let sequence = 1; sequence <= 2; sequence++) store.create("release_run", project, { ...attribution, mode: cloudPublicationMode, [sourceField]: subject.id, submittedBy: actorId, releaseId: release.id, packageId: item.id, packageDigest, sequence, businessScheduledFor, status: "SCHEDULED", schedulerTriggered: false, scheduledTriggerAt: new Date(now() + (sequence - 1) * 60000).toISOString(), published: false, publicDeployed: false });
+      if (activationWakeId) {
+        const wake = get("publication_wake",activationWakeId);
+        if (!["DELIVERY_UNKNOWN","QUEUED"].includes(wake.state)) throw fail(409,"签名事件的原发布状态不一致");
+        patch("publication_wake",wake,{state:"RELEASED",releaseId:release.id});
+      }
       return release;
     });
     await persist(); return reviewDigest ? exactReceipt(get("release",created.id)) : detail(subject.id, { ...selector, releaseId: created.id });

@@ -482,6 +482,8 @@ shuduo agent v3-run --checkpoint "$FIRST_CASE_CHECKPOINT" --completion-file "$CA
 
 独立发布窗口也可在四项审阅完成后选择「批准此版本并委托后台」。这次确认同时登记确切批准与签名后台委托，由原事件在同一窗口内发起两个测试批次。关页或响应丢失后，按同一请求读取原批准、后台事件或原发布。CLI 使用 `--approve-and-dispatch`，MCP 使用 `approveAndDispatch: true`，均提供原请求和确切审阅依据。若之前只保存了批准，继续凭原批准编号委托。
 
+签名委托创建发布时，发布、批准使用记录、两个待调度批次和事件结束状态一起提交。实例在提交前中断时，原签名事件可继续完成这次登记。提交后丢失确认时，新实例能直接读取同一发布，重新收到事件只确认原结果。
+
 CLI 对应 `shuduo agent publish --id TASK_ID --file REVIEW_JSON --request-id REQUEST_ID --approve-only`，第二步将 `--approve-only` 换成 `--approval-id APPROVAL_ID`。只读回查用 `shuduo agent publication-request --id TASK_ID --request-id REQUEST_ID`。MCP 对应 `agent_publication_create` 的两个参数及 `agent_publication_request`。已有分步批准的版本须带原批准编号发起。该流程的本机回归使用虚构签名回执，正式评测以同版线上记录为准。
 
 `v3-run` 可省略完成回执，离线查看原评测编号下的 20 个固定案例。有回执时核对原检查点与确切案例，回环匹配只记本机证据。受邀 HTTPS 完成还须绑定原开发窗口、独立验包、已登记的结构化需求、已结算的模型用量、原演练、确切审阅批准、双批监控和两个匹配的消费批次。完成记录列出从演练就绪到工程师批准的等待时间。缺少时间证据时先用 `v3-publish --reconcile` 核对原发布，保留同一批准与批次。

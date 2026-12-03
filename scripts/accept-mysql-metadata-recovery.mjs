@@ -29,7 +29,7 @@ const applications = "/data-services/applications";
 
 export async function postWithLostResponse(port, path, headers, body, key, expectedStatus) {
   let upstreamStatus, forwarded = 0;
-  const target = "/api/v2" + path;
+  const target = path === "/invoke" ? path : "/api/v2" + path;
   const proxy = createServer((incoming, downstream) => {
     if (incoming.method !== "POST" || incoming.url !== target || forwarded !== 0) {
       downstream.writeHead(400).end();
@@ -51,7 +51,7 @@ export async function postWithLostResponse(port, path, headers, body, key, expec
     proxy.listen(0, "127.0.0.1");
     await once(proxy, "listening");
     await assert.rejects(fetch("http://127.0.0.1:" + proxy.address().port + target, {
-      method: "POST", headers: { "X-Shuduo-Client": "cli", "Content-Type": "application/json", "Idempotency-Key": key, ...headers },
+      method: "POST", headers: { "X-Shuduo-Client": "cli", "Content-Type": "application/json", ...(key && {"Idempotency-Key": key}), ...headers },
       body: JSON.stringify(body), signal: AbortSignal.timeout(8000),
     }), { name: "TypeError" });
     assert.equal(forwarded, 1);
