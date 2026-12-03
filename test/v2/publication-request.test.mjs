@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {runV2Cli} from '../../bin/shuduo.mjs';
 import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
-import {publicationSelectorInput,publicationReadPath,publicationHistoryPath,publicationSelectorFromUrl,privatePublicationReadRoute} from '../../src/v2/publication-request.mjs';
+import {V2Client} from '../../src/v2/client.mjs';
+import {publicationSelectorInput,publicationReadPath,publicationHistoryPath,publicationHistoryDownloadPath,publicationSelectorFromUrl,privatePublicationReadRoute} from '../../src/v2/publication-request.mjs';
+import {publicationHistoryExport,publicationConsumptionProtocol} from '../../src/v2/publication-history-export.mjs';
+import {readPublicationHistoryAttachment} from '../../src/v2/publication-history-file.mjs';
 
 const taskId='00000000-0000-4000-8000-000000000001',runId='00000000-0000-4000-8000-000000000002',verificationId='00000000-0000-4000-8000-000000000003',releaseId='00000000-0000-4000-8000-000000000004';
 const manual={sourceKind:'MANUAL',sourceRunId:runId,packageDigest:'a'.repeat(64),verificationId};
@@ -19,6 +26,85 @@ test('CLI and MCP use the creator’s stored package history without any publica
     params:{name:'agent_publication_history',arguments:{taskId,...selection}}},{client}));
   assert.deepEqual(call.result.structuredContent,cli);assert.deepEqual(cli,receipt);
   assert.deepEqual(requests,Array(2).fill(publicationHistoryPath(taskId,selection)));
+});
+
+const selection={...manual,sourceKind:'AGENT',releaseId};
+const fixtureId=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
+const cliAttachment=['agent','publication-history','--id',taskId,'--source-kind','AGENT','--source-run-id',runId,
+  '--package-digest',selection.packageDigest,'--verification-id',verificationId,'--release-id',releaseId];
+function attachmentFixture({fund = false, waiting = false} = {}) {
+  const binding={packageId:fixtureId(5),packageDigest:selection.packageDigest,reviewDigest:'b'.repeat(64),sourceKind:'AGENT',
+    sourceAgentTaskId:taskId,sourceRunId:runId};
+  const release={...binding,id:releaseId,scope:'PRIVATE_CLOUD_TEST',sourceRevisionId:fixtureId(6),sourceCodeHash:'c'.repeat(64),
+    verificationId,runCount:2,status:waiting?'WAITING_SCHEDULER':'COMPLETED_CLOUD_TEST',health:waiting?'PENDING':'HEALTHY',
+    ...(fund?{fundBusinessDate:'2026-09-10'}:{})};
+  const triggeredAt='2026-09-11T01:00:00.000Z',finishedAt='2026-09-11T01:00:03.000Z';
+  const runs=[1,2].map(sequence=>({...binding,id:fixtureId(6+sequence),releaseId,sequence,status:waiting?'SCHEDULED':'SUCCEEDED',
+    schedulerTriggered:!waiting,...(waiting?{}:{triggeredAt,finishedAt,engine:'Apache Spark',mainSqlExecuted:true,testSqlValidation:{passed:true},validation:{passed:true}})}));
+  const events=waiting?[]:runs.map((run,i)=>({id:fixtureId(9+i),type:'BATCH_SUCCEEDED',status:'SUCCEEDED',observedAt:finishedAt,
+    releaseId,releaseRunId:run.id,packageDigest:release.packageDigest}));
+  const consumption=waiting?undefined:{protocol:publicationConsumptionProtocol,batches:runs.map((run,i)=>({batchId:run.id,
+    sequence:run.sequence,status:'READ',calls:[{type:'DAPI',versionId:fixtureId(11+i),applicationId:fixtureId(13+i),
+      applicationStatus:'REVOKED',callIdDigest:String(i+1).repeat(64),sourceDigest:'d'.repeat(64),rowsDigest:'e'.repeat(64),
+      rowCount:2,finishedAt,paginationComplete:true}]}))};
+  return JSON.parse(JSON.stringify(publicationHistoryExport({release,runs,events,alerts:[],monitoringVerified:!waiting},consumption)));
+}
+
+function attachmentClient(body, requests, override={}) {
+  return new V2Client({fetchImpl:async(url,options)=>{
+    requests.push({url,method:options.method,body:options.body});
+    return new Response(body,{status:200,headers:{'content-type':'application/json','cache-control':'no-store',
+      'content-disposition':`attachment; filename="shuduo-publication-${releaseId}.json"`,...override}});
+  }});
+}
+
+test('CLI saves exact attachment bytes and MCP reads the same verified attachment without writes',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'shuduo-publication-attachment-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const attachment=attachmentFixture({fund:true}), bytes=Buffer.from(JSON.stringify(attachment,null,2)+'\n');
+  const requests=[], client=attachmentClient(bytes,requests), file=join(root,'new-attachment.json');
+  let summary;
+  assert.equal(await runV2Cli([...cliAttachment,'--out-file',file],{},
+    {client,output:line=>{summary=JSON.parse(line);},error:line=>assert.fail(line)}),0);
+  assert.deepEqual(readFileSync(file),bytes);
+  assert.equal(lstatSync(file).mode&0o777,0o600);
+  assert.deepEqual(summary,{saved:true,releaseId,batches:2,monitoringVerified:true,sha256:createHash('sha256').update(bytes).digest('hex')});
+  const reply=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:3,method:'tools/call',
+    params:{name:'agent_publication_history',arguments:{taskId,...selection,attachment:true}}},{client}));
+  assert.deepEqual(reply.result.structuredContent,attachment);
+  assert.deepEqual(requests,Array(2).fill({url:client.baseUrl+publicationHistoryDownloadPath(taskId,selection),method:'GET',body:undefined}));
+  assert.equal(await runV2Cli([...cliAttachment,'--out-file',file],{},{client,output:()=>{},error:()=>{}}),1);
+  assert.equal(requests.length,2);
+  assert.deepEqual(readFileSync(file),bytes);
+});
+
+test('attachment reader preserves waiting monitoring and rejects mismatch, unexpected details and malformed headers',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'shuduo-publication-attachment-invalid-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const waiting=attachmentFixture({waiting:true});
+  assert.deepEqual((await readPublicationHistoryAttachment(attachmentClient(JSON.stringify(waiting),[]),taskId,selection)).attachment,waiting);
+  for (const change of [
+    value=>{value.release.id=fixtureId(99);},
+    value=>value.runs.reverse(),
+    value=>{value.runs[0].rows=[{secret:'synthetic business row'}];},
+    value=>{value.events[0].observedAt='BAD_TIMESTAMP';},
+    value=>{value.consumption.batches[0].calls[0].role='synthetic invalid field';},
+    value=>{value.consumption.batches[1].calls[0].callIdDigest=value.consumption.batches[0].calls[0].callIdDigest;},
+  ]) {
+    const value=attachmentFixture();
+    change(value);
+    const requests=[], client=attachmentClient(JSON.stringify(value),requests), file=join(root,'reject.json');
+    let error;
+    assert.equal(await runV2Cli([...cliAttachment,'--out-file',file],{},{client,output:()=>{},error:line=>{error=line;}}),1);
+    assert.equal(existsSync(file),false);
+    assert.equal(requests.length,1);
+    assert.doesNotMatch(error,/synthetic business row|BAD_TIMESTAMP|synthetic invalid field/);
+  }
+  const absent=[], client=attachmentClient(JSON.stringify(waiting),absent);
+  await assert.rejects(readPublicationHistoryAttachment(client,taskId,{...selection,releaseId:undefined}));
+  assert.equal(absent.length,0);
+  await assert.rejects(readPublicationHistoryAttachment(attachmentClient(JSON.stringify(waiting),[],
+    {'content-disposition':'inline'}),taskId,selection),{code:'JSON_ATTACHMENT_REJECTED'});
 });
 
 test('a conversation can read an exact saved package before learning its release ID',()=>{

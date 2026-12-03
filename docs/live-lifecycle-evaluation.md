@@ -336,6 +336,15 @@ shuduo agent v3-publish --checkpoint /private/first-case.json --reconcile
 
 已核验的基金穿透发布使用同一下载入口。DAPI 对照敞口明细分页，XAPI 对照组合和交易日分组分页。只有同一个应用、同一个固定接口版本和同一种分页大小的原业务日全量调用覆盖所有页，才标明分页完整。每页须与独立登记预期及原调用的分页摘要一致。按组合或资产类别筛选的调用不能补齐全量缺页。基金附件带原业务日和调用摘要，沿原基金任务复核；下方 v3 检查点命令用于持仓评测。
 
+CLI 可沿用任务所属人的已有会话，用 `--out-file` 请求与浏览器相同的附件。它核对发布、原运行、包摘要、演练和两批的对应关系，以 0600 保存原始字节并打印文件 SHA-256。目标文件已存在时保留原文件。`agent_publication_history` 的 MCP 参数 `attachment:true` 也需要原 `releaseId`，返回同一已核验的只读附件。省略附件参数仍读取普通发布历史。
+
+```bash
+node bin/shuduo.mjs agent publication-history --source-kind AGENT \
+  --id "$TASK_ID" --source-run-id "$RUN_ID" --package-digest "$PACKAGE_SHA256" \
+  --verification-id "$VERIFICATION_ID" --release-id "$RELEASE_ID" \
+  --out-file /protected/history.json
+```
+
 ```bash
 node bin/shuduo.mjs agent v3-check-monitoring-file --checkpoint /protected/original.json --file /protected/history.json
 ```

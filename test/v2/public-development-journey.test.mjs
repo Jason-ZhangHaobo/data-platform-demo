@@ -312,11 +312,12 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     const port=stableOrigin && base ? Number(new URL(base).port) : 0;
     await new Promise(r => app.server.listen(port, '127.0.0.1', r)); base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
   };
-  const call = async (path, body, key = 'original-pilot-task', {signal, nativeDownload = false} = {}) => {
+  const call = async (path, body, key = 'original-pilot-task', {signal, nativeDownload = false, rawResponse = false} = {}) => {
     const r = await fetch(base + path, { signal, method: body === undefined ? 'GET' : 'POST', headers: {
       ...(nativeDownload ? {} : { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', origin: env.V2_PUBLIC_ORIGIN, 'idempotency-key': key }),
       ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? {cookie, ...(nativeDownload ? {} : {'x-csrf-token': csrf})} : {}),
     }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    if (rawResponse) return r;
     return { status: r.status, body: await r.json(), cookies: r.headers.getSetCookie(), headers: r.headers };
   };
   const fixtureSparkResult = payload => ({
@@ -4504,6 +4505,27 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.notEqual(saved.body.consumption.batches[0].calls[0].sourceDigest,saved.body.consumption.batches[1].calls[0].sourceDigest);
   assert.doesNotMatch(JSON.stringify(saved.body),/"(?:token|query|portfolio_id|asset_class|rows|parameters|callId|invocationEvidence)"/);
   assert.equal((await fetch(f.base+downloadPath,{headers:ownerViewHeaders})).status,403);
+  const requested=[];
+  const downloadClient=new V2Client({baseUrl:f.base,fetchImpl:async(url,request)=>{
+    assert.equal(url,f.base+downloadPath);
+    requested.push(request.method);
+    assert.equal(request.body,undefined);
+    return f.call(downloadPath,undefined,undefined,{nativeDownload:true,rawResponse:true,signal:request.signal});
+  }});
+  const attachmentFile=join(f.directory,'fund-native-attachment.json'),exported={};
+  assert.equal(await runV2Cli(['agent','publication-history','--id',created.id,'--source-kind','AGENT',
+    '--source-run-id',created.runId,'--package-digest',pack.digest,'--verification-id',verificationId,
+    '--release-id',releaseId,'--out-file',attachmentFile],{},
+    {client:downloadClient,output:line=>Object.assign(exported,JSON.parse(line)),error:line=>assert.fail(line)}),0);
+  assert.equal(readFileSync(attachmentFile,'utf8'),JSON.stringify(saved.body));
+  assert.equal(exported.sha256,sha256(readFileSync(attachmentFile)));
+  assert.equal(statSync(attachmentFile).mode&0o777,0o600);
+  const toolReply=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:38,method:'tools/call',params:{
+    name:'agent_publication_history',arguments:{taskId:created.id,sourceKind:'AGENT',releaseId,sourceRunId:created.runId,
+      packageDigest:pack.digest,verificationId,attachment:true},
+  }},{client:downloadClient}));
+  assert.deepEqual(toolReply.result.structuredContent,saved.body);
+  assert.deepEqual(requested,['GET','GET']);
   assert.deepEqual(f.store.list('service_call',PROJECT),callsBefore);
   const secondDapiPage=f.store.get('service_call',reports[0].successfulCallIds[1],PROJECT);
   try {
