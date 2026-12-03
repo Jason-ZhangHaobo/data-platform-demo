@@ -51,6 +51,7 @@ export function publicationMonitorHref(target:MonitorTarget, agent = false) {
 }
 
 export function publicationHistoryExportHref(target:MonitorTarget) {
+  if (typeof document !== "undefined" && document.querySelector('meta[name="shuduo-private-preview"][content="true"]')) return;
   const {source} = target;
   if (!valid(target) || !source || !uuid(source.runId) || !uuid(source.verificationId) || !hash(source.packageDigest)) return;
   return "/api/v2" + publicationHistoryDownloadPath(target.taskId, {sourceKind:"AGENT", releaseId:target.releaseId,
