@@ -14,6 +14,9 @@ test("saved browser handoff requires two distinct monitor events and exact recei
   assert.equal(validCloudV3Monitoring({...publication,monitoring:[monitoring[0],{...monitoring[1],eventId:uuid(3)}]}),false);
   assert.equal(validCloudV3Monitoring({...publication,monitoring:[monitoring[0],{...monitoring[1],observedAt:"unknown"}]}),false);
   assert.equal(validCloudV3Monitoring({...publication,monitoring:[...monitoring].reverse()}),false);
+  assert.equal(validCloudV3Monitoring({...publication,monitoring:[
+    {...monitoring[0],observedAt:"2026-11-27T12:00:01.000Z"},monitoring[1],
+  ]}),false);
   assert.equal(validCloudV3Monitoring({...publication,approvalTiming:{readyAt:"2026-11-27T11:00:00Z",
     reviewedAt:"2026-11-27T11:30:00Z",approvedAt:"2026-11-27T12:15:00Z"}}),false);
 
@@ -177,7 +180,7 @@ test("cloud completion cannot be created from consumer matches alone, unsettled 
     packageDigest:withSchedule.actions.delivery.packageDigest};
   withSchedule.actions.delivery.preparationEvidence=preparationEvidence;
   withSchedule.actions.publication.scheduledBatches=batchIds.map((batchId,index)=>({
-    batchId,clockMode:"FC_TIMER",scheduledTriggerAt:time(4),triggeredAt:time(5),
+    batchId,clockMode:"FC_TIMER",scheduledTriggerAt:time(4),triggeredAt:time(5+index),
     finishedAt:time(6+index),workerResultDigest:hex(60+index),
   }));
   const initiation={trigger:"INVITED_SESSION_CONFIRMATION",originalRequestDigest:hex(73),acceptedAt:time(4),
@@ -294,6 +297,7 @@ test("cloud completion cannot be created from consumer matches alone, unsettled 
   for(const invalidate of [
     batches=>{batches[0].clockMode="MANUAL";},
     batches=>{batches[0].triggeredAt=time(3);},
+    batches=>{batches[1].triggeredAt=time(5);},
     batches=>{batches[0].finishedAt=time(8);},
     batches=>{batches[0].workerResultDigest=batches[1].workerResultDigest;},
   ]){

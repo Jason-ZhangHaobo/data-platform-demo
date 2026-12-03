@@ -100,7 +100,8 @@ function compareHistory(value, source, publication, savedConsumption, invalid) {
           (publication.approvalTiming && !(time(publication.approvalTiming.approvedAt) <= triggeredAt))) invalid();
       return event;
     });
-    if (observed[0].id === observed[1].id || (publication.monitoring &&
+    if (observed[0].id === observed[1].id || time(observed[0].observedAt) > time(ordered[1].triggeredAt) ||
+        (publication.monitoring &&
         (publication.monitoring.length !== 2 || observed.some((event, index) => {
           const previous = publication.monitoring[index];
           return previous?.batchId !== event.releaseRunId || previous.eventId !== event.id || previous.observedAt !== event.observedAt;

@@ -38,15 +38,16 @@ function attachmentFixture({fund = false, waiting = false} = {}) {
   const release={...binding,id:releaseId,scope:'PRIVATE_CLOUD_TEST',sourceRevisionId:fixtureId(6),sourceCodeHash:'c'.repeat(64),
     verificationId,runCount:2,status:waiting?'WAITING_SCHEDULER':'COMPLETED_CLOUD_TEST',health:waiting?'PENDING':'HEALTHY',
     ...(fund?{fundBusinessDate:'2026-09-10'}:{})};
-  const triggeredAt='2026-09-11T01:00:00.000Z',finishedAt='2026-09-11T01:00:03.000Z';
+  const at=second=>new Date(Date.UTC(2026,8,11,1,0,second)).toISOString();
   const runs=[1,2].map(sequence=>({...binding,id:fixtureId(6+sequence),releaseId,sequence,status:waiting?'SCHEDULED':'SUCCEEDED',
-    schedulerTriggered:!waiting,...(waiting?{}:{triggeredAt,finishedAt,engine:'Apache Spark',mainSqlExecuted:true,testSqlValidation:{passed:true},validation:{passed:true}})}));
-  const events=waiting?[]:runs.map((run,i)=>({id:fixtureId(9+i),type:'BATCH_SUCCEEDED',status:'SUCCEEDED',observedAt:finishedAt,
+    schedulerTriggered:!waiting,...(waiting?{}:{triggeredAt:at((sequence-1)*3),finishedAt:at(sequence*3),
+      engine:'Apache Spark',mainSqlExecuted:true,testSqlValidation:{passed:true},validation:{passed:true}})}));
+  const events=waiting?[]:runs.map((run,i)=>({id:fixtureId(9+i),type:'BATCH_SUCCEEDED',status:'SUCCEEDED',observedAt:run.finishedAt,
     releaseId,releaseRunId:run.id,packageDigest:release.packageDigest}));
   const consumption=waiting?undefined:{protocol:publicationConsumptionProtocol,batches:runs.map((run,i)=>({batchId:run.id,
     sequence:run.sequence,status:'READ',calls:[{type:'DAPI',versionId:fixtureId(11+i),applicationId:fixtureId(13+i),
       applicationStatus:'REVOKED',callIdDigest:String(i+1).repeat(64),sourceDigest:'d'.repeat(64),rowsDigest:'e'.repeat(64),
-      rowCount:2,finishedAt,paginationComplete:true}]}))};
+      rowCount:2,finishedAt:run.finishedAt,paginationComplete:true}]}))};
   return JSON.parse(JSON.stringify(publicationHistoryExport({release,runs,events,alerts:[],monitoringVerified:!waiting},consumption)));
 }
 
@@ -88,6 +89,7 @@ test('attachment reader preserves waiting monitoring and rejects mismatch, unexp
     value=>value.runs.reverse(),
     value=>{value.runs[0].rows=[{secret:'synthetic business row'}];},
     value=>{value.events[0].observedAt='BAD_TIMESTAMP';},
+    value=>{value.runs[1].triggeredAt=value.runs[0].triggeredAt;},
     value=>{value.consumption.batches[0].calls[0].role='synthetic invalid field';},
     value=>{value.consumption.batches[1].calls[0].callIdDigest=value.consumption.batches[0].calls[0].callIdDigest;},
   ]) {
