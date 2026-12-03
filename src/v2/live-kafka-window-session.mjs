@@ -67,12 +67,16 @@ export function loopbackKafkaBootstrap(value) {
   })) return value;
 }
 
+export function liveWindowStartMillis(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\d \d\d:\d\d:[0-5]0$/.test(value)) return NaN;
+  return Date.parse(value.replace(" ", "T") + "Z");
+}
+
 function checkWindowRows(windowRows) {
   const keys=new Set();
   for (const row of windowRows) {
     if (!row || Object.keys(row).length!==4 ||
-        typeof row.window_start_utc!=="string" || !/^\d{4}-\d\d-\d\d \d\d:\d\d:[0-5]0$/.test(row.window_start_utc) ||
-        !Number.isFinite(Date.parse(row.window_start_utc.replace(" ","T")+"Z")) ||
+        !Number.isFinite(liveWindowStartMillis(row.window_start_utc)) ||
         !["SEC-DEMO-001","SEC-DEMO-002"].includes(row.security_code) ||
         !Number.isSafeInteger(row.event_count) || row.event_count<1 ||
         !Number.isSafeInteger(row.total_volume) || row.total_volume<0)

@@ -150,6 +150,69 @@ test("contract snapshots actual asset schema and checks actual rows", () => {
   }
 });
 
+test("archived window contracts measure UTC freshness only with complete window timestamps", () => {
+  const store = new MetadataStore(":memory:");
+  try {
+    const asset = {
+      id: "stream-window:fixture", kind: "STREAM_WINDOW_SNAPSHOT", versionId: "fixture",
+      evidenceHash: "a".repeat(64), fields: [{ name: "window_start_utc", type: "STRING", nullable: false }],
+    };
+    let rows = [{ window_start_utc: "2026-09-10 14:59:50" }, { window_start_utc: "2026-09-10 15:00:00" }];
+    let now = Date.parse("2026-09-10T15:00:30.000Z");
+    let sourceAvailable = true;
+    function requireArchive() {
+      if (!sourceAvailable) throw Object.assign(Error("窗口归档未确认"), { code: "ASSET_NOT_FOUND" });
+    }
+    const manager = new DataContractManager({
+      store, project: PROJECT, now: () => now,
+      assets: {
+        detail: () => { requireArchive(); return asset; },
+        executionRows: () => ({asset, rows}),
+        impact: () => { requireArchive(); return { downstream: [], edges: [] }; },
+      },
+    });
+    const contract = manager.create({
+      name: "实时窗口契约", code: "stream_windows_contract", assetId: asset.id, owner: "虚构负责人",
+      description: "按冻结归档核对窗口时间与结构", qualitySlo: { maxFreshnessSeconds: 60 },
+    });
+    const fresh = manager.check(contract.id).check;
+    assert.equal(fresh.status, "PASSED");
+    assert.equal(fresh.freshnessBasis, "WINDOW_START_UTC");
+    assert.equal(fresh.freshnessSeconds, 30);
+    assert.equal(fresh.assetVersionId, asset.versionId);
+    assert.equal(fresh.evaluatedRows, 2);
+
+    now += 31_000;
+    const expired = manager.check(contract.id);
+    assert.equal(expired.check.status, "FAILED");
+    assert.equal(expired.check.freshnessSeconds, 61);
+    assert.equal(expired.contract.alerts[0].checkId, expired.check.id);
+
+    rows = [rows[0], { window_start_utc: "2026-09-10T15:00:55" }];
+    const incomplete = manager.check(contract.id);
+    assert.equal(incomplete.check.status, "PARTIAL");
+    assert.equal(incomplete.check.freshnessMeasured, false);
+    assert.equal(incomplete.contract.alerts[0].status, "OPEN");
+
+    rows = [{ window_start_utc: "2026-09-10 15:02:00" }];
+    const future = manager.check(contract.id).check;
+    assert.equal(future.status, "FAILED");
+    assert.equal(future.freshnessClockSkewDetected, true);
+
+    sourceAvailable = false;
+    assert.throws(() => manager.check(contract.id), { code: "ASSET_NOT_FOUND" });
+    const [retained] = manager.list();
+    assert.equal(retained.impact.sourceStatus, "UNAVAILABLE");
+    assert.equal(retained.checks.length, 4);
+    assert.ok(retained.checks.some(check => check.id === fresh.id && check.status === "PASSED"));
+    assert.equal(manager.agentContext()[0].latestCheck, undefined);
+    sourceAvailable = true;
+    assert.equal(manager.detail(contract.id).impact.sourceStatus, undefined);
+  } finally {
+    store.close();
+  }
+});
+
 test("backward compatibility permits an optional addition but blocks removal without review", () => {
   const app = setup();
   try {
