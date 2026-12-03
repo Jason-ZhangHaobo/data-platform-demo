@@ -39,7 +39,7 @@ function BatchReport({api,canCreate,target}:{api:Api;canCreate:boolean;target:We
   },[api,sourceKey,retry]);
   const ready=source?.batch;
   return <section className="wealth-batch-report" aria-label="按发布批次生成资产报表">{(!ready||!requestId)&&<header><h2>财富顾问资产分析报表</h2>
-    {ready&&<p>{ready.businessDate} · 第 {ready.sequence} 批 · MySQL 持仓归档</p>}</header>}
+    {ready&&<p>{ready.businessDate} · 第 {ready.sequence} 批 · {ready.sourceType==='LOCAL_CSV'?'CSV 完整持仓快照':'MySQL 持仓归档'}</p>}</header>}
     {source?.error?<section role="alert"><p>{source.error}</p><button type="button" className="button" onClick={()=>{setSource(undefined);setRetry(n=>n+1);}}>重新核对指定批次</button></section>:
      !ready?<p role="status">正在核对指定批次与原持仓快照…</p>:requestId?<OriginalReport key={requestId} api={api} target={target} requestId={requestId}/>:
      <PublishedReportCreator pinnedBatch api={api} canCreate={canCreate} defaultName="客户资产分析报表"
@@ -54,6 +54,6 @@ function BatchReport({api,canCreate,target}:{api:Api;canCreate:boolean;target:We
 
 export default function BatchWealthReport({api,canCreate,local}:Props){
   const target=wealthReportTarget(window.location.href);
-  if(!target||!local) return <section role="alert"><p>{!target?'原批次定位信息不完整，请从对应发布的监控页重新打开。':'已保存的 MySQL 持仓报表仅在本机工作台可用。'}</p></section>;
+  if(!target||!local) return <section role="alert"><p>{!target?'原批次定位信息不完整，请从对应发布的监控页重新打开。':'已保存的冻结持仓报表仅在本机工作台可用。'}</p></section>;
   return <BatchReport key={JSON.stringify(target.source)} target={target} api={api} canCreate={canCreate}/>;
 }

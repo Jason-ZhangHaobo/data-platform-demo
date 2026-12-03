@@ -43,14 +43,23 @@ export async function checkedCustomerAssetAnalysis(value, expected) {
     reportSnapshotId:report.reportSnapshotId,resultHash:report.resultHash})) {
     if (expected[field]!==undefined && expected[field]!==actual) invalid();
   }
-  const incremental=source?.syncMode!==undefined;
+  const csv=source?.sourceType==='LOCAL_CSV', incremental=source?.syncMode!==undefined;
+  const change=csv && source.syncMode==='INCREMENTAL_CHANGELOG';
+  const originKeys=csv?['syncMode','targetTable','targetRows','targetHash',...(change?['changeEpochId','changeStateHash']:[])]:
+    ['landingReceiptHash',...(incremental?['syncMode','retainedRows']:[])];
   if (!exact(source,['taskId','releaseId','batchId','sequence','packageDigest','revisionId','developmentRunId',
-      'sourceType','syncTaskId','syncRunId','sourceRevisionId','metadataVersionId','landingReceiptHash',
-      'landingSnapshotHash','snapshotHash','businessDate','advisorId',...(incremental?['syncMode','retainedRows']:[])]) || source.sourceType!=='SERVER_MYSQL' ||
-      (incremental && (source.syncMode!=='INCREMENTAL_UPSERT'||!Number.isSafeInteger(source.retainedRows)||source.retainedRows<0||source.retainedRows>500)) ||
+      'sourceType','syncTaskId','syncRunId','sourceRevisionId','metadataVersionId',
+      'landingSnapshotHash','snapshotHash','businessDate','advisorId',...originKeys]) ||
+      (!csv && source.sourceType!=='SERVER_MYSQL') ||
+      (csv ? !['FULL','INCREMENTAL_UPSERT','INCREMENTAL_CHANGELOG'].includes(source.syncMode) ||
+        typeof source.targetTable!=='string' || !/^[a-z][a-z0-9_]{0,62}$/.test(source.targetTable) || !hash(source.targetHash) ||
+        !Number.isSafeInteger(source.targetRows) || source.targetRows<0 || source.targetRows>500 ||
+        (change && (!uuid(source.changeEpochId) || !hash(source.changeStateHash))) :
+        !hash(source.landingReceiptHash) || (incremental && (source.syncMode!=='INCREMENTAL_UPSERT'||
+          !Number.isSafeInteger(source.retainedRows)||source.retainedRows<0||source.retainedRows>500))) ||
       ![source.taskId,source.releaseId,source.batchId,source.revisionId,source.developmentRunId,source.syncTaskId,
         source.syncRunId,source.sourceRevisionId,source.metadataVersionId].every(uuid) ||
-      ![source.packageDigest,source.landingReceiptHash,source.landingSnapshotHash,source.snapshotHash].every(hash) ||
+      ![source.packageDigest,source.landingSnapshotHash,source.snapshotHash].every(hash) ||
       ![1,2].includes(source.sequence) || typeof source.businessDate!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(source.businessDate) ||
       typeof source.advisorId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(source.advisorId)) invalid();
   if (expected.source) {
@@ -60,17 +69,20 @@ export async function checkedCustomerAssetAnalysis(value, expected) {
   }
   if (!Array.isArray(customers) || !customers.length || customers.length>500) invalid();
   const keys=new Set();
+  let securities=0;
   for (const customer of customers) {
     if (!exact(customer,['customerKey','clientLabel','totalAssets','holdingMarketValue','availableCash','securityCount',
         'nullMarketValueCount','assetClasses','industries']) || !hash(customer.customerKey) || keys.has(customer.customerKey) ||
         typeof customer.clientLabel!=='string' || !/^[A-Za-z0-9_-]{3}\*{3}[A-Za-z0-9_-]{3}$/.test(customer.clientLabel) ||
         ![customer.securityCount,customer.nullMarketValueCount].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=500)) invalid();
     keys.add(customer.customerKey);
+    securities+=customer.securityCount;
     const holding=cents(customer.holdingMarketValue);
     if (holding<0n || cents(customer.totalAssets)!==holding+cents(customer.availableCash)) invalid();
     checkDistribution(customer.assetClasses,holding,customer.securityCount);
     checkDistribution(customer.industries,holding,customer.securityCount);
   }
+  if(csv && securities>source.targetRows) invalid();
   const {digest,...body}=value;
   const bytes=new TextEncoder().encode(inputEvidenceCanonical(body));
   const observed=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));

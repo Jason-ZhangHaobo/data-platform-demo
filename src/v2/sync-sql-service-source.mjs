@@ -19,7 +19,7 @@ export function syncSqlPageShape(expectedRows, parameters) {
   return {page, pageSize, totalPages, rowCount:Math.min(pageSize, expectedRows - (page - 1) * pageSize)};
 }
 
-export async function readSyncSqlPaginationCoverage({entry, expectedRows, calls, application, recheckCall}) {
+export async function readSyncSqlPaginationCoverage({entry, expectedRows, calls, application, recheckCall, includeCallIds=false}) {
   if (entry.status !== "VERIFIED" || entry.sourceRunIds.length !== 1) return;
   const groups = new Map();
   for (const call of calls) {
@@ -48,15 +48,16 @@ export async function readSyncSqlPaginationCoverage({entry, expectedRows, calls,
           if (!proof.verified || proof.independentResultVerified !== true || proof.coverage !== undefined ||
               proof.callId !== saved.id || proof.versionId !== entry.versionId || proof.configHash !== entry.configHash ||
               proof.rowCount !== saved.rowCount) continue;
-          pages.push(page);
+          pages.push({page,callId:saved.id});
           break;
         } catch (error) {
           if (![400,403,404,409,422,504].includes(error.status)) throw error;
         }
       }
     }
+    pages.sort((left,right)=>left.page-right.page);
     const summary = { status:pages.length===totalPages?"COMPLETE":"INCOMPLETE", applicationId,pageSize,totalPages,
-      verifiedPages:pages.sort((left,right)=>left-right) };
+      verifiedPages:pages.map(({page})=>page), ...(includeCallIds?{verifiedCallIds:pages.map(({callId})=>callId)}:{}) };
     if (summary.status === "COMPLETE") return summary;
     if (!best || pages.length * best.totalPages > best.verifiedPages.length * totalPages) best = summary;
   }

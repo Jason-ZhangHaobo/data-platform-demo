@@ -40,7 +40,7 @@
 
 真实 MySQL 与 Spark 联测在两个调度批次、接口调用和报告完成后关闭原控制面，再由新 Node 进程打开同一套持久化文件。通过原发布请求和各自批次复核监控、固定 DAPI／XAPI 版本、已撤销应用、原调用回执和两份报告。重开前后的结果及摘要必须一致。随后用重启前发行的短期测试授权，实查同一发布批次的 DAPI、XAPI 和分页，再撤销该测试授权并确认请求被拒。恢复读取和查询阶段均不启动 Spark 或模型。
 
-分析读入口为 `GET /api/v2/reports/published/requests/:requestId/customer-analysis`。CLI 使用 `shuduo reports customer-analysis --request-id UUID`，可附 `--source-file published-source.json` 核对指定批次。MCP 的只读工具为 `report_customer_asset_analysis`。三者均按原创建者和原报表读取，返回金额与来源摘要。当前开放范围是本机项目内、已确认的 MySQL 原生 Agent 全量持仓发布；正式受邀云端的验收另计。
+分析读入口为 `GET /api/v2/reports/published/requests/:requestId/customer-analysis`。CLI 使用 `shuduo reports customer-analysis --request-id UUID`，可附 `--source-file published-source.json` 核对指定批次。MCP 的只读工具为 `report_customer_asset_analysis`。三者均按原创建者和原报表读取，返回金额与来源摘要。本机项目内支持已核验的 MySQL 持仓归档与 CSV 完整目标快照发布，正式受邀云端的验收另计。
 
 ### 真实模型复用原发布批次
 
@@ -53,6 +53,14 @@
 在同批次另提资金加权收益率，要求期初市值和期间现金流。真实模型返回完整澄清问题，保留原批次，未生成报表或启动计算。
 
 支持原生 JSON Schema 的模型端点可在受保护的本机配置设置 `V2_REPORT_MODEL_USE_JSON_SCHEMA=true`。该选项适用于绑定原发布的报表规划，可选指标由已核验批次限定。产品仍在服务端核对来源、指标和审阅手续。普通报表保持已有提供方格式。
+
+## 清仓后的完整目标快照报表
+
+从同一清仓包的原两批生成财富顾问五指标报表。CSV 全量、增量合并及显式变更均从原发布绑定的完整落地快照读取，报告保留同步模式、目标行数及目标摘要，显式变更另保留变更代号和控制摘要。快照或控制证据变化时停止回读。选择报告客户后可下载该客户的脱敏 CSV。
+
+本机复用两批已保存的 Spark 结果。两位虚构客户仍分别为 300 元、200 元，持仓市值和证券数均为零，两张分布均显示未持仓、占比不适用。较新快照的恢复持仓未进入报表。Chrome 在桌面与 390 像素读取报表、切换客户、保存 CSV 并拒绝错批次链接。实验中模拟报表运行已落地但步骤回执丢失，按原请求恢复同一份报表。
+
+两份溯源附件与每批五项字段来源均用原件离线核验。授权分页按同一接口版本、同一已撤销应用及页大小检查覆盖，历史重复调用保留。另以恢复持仓的 CSV 验证错配会被拒。本轮复用原开发、Spark 调度及已保存授权调用，没有新增模型、Spark 或公网操作。
 
 ## 统一 API、CLI 与 MCP
 

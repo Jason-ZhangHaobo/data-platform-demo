@@ -44,7 +44,7 @@ function AnalysisView({analysis,title,refresh,verify,fail}:{analysis:Analysis;ti
   const zero=customer.holdingMarketValue==='0.00';
   return <>
     <header className="wealth-analysis-head">
-      <div><h3>{title}</h3><p>{analysis.source.businessDate} · 第 {analysis.source.sequence} 批 · MySQL 持仓归档</p></div>
+      <div><h3>{title}</h3><p>{analysis.source.businessDate} · 第 {analysis.source.sequence} 批 · {customerAnalysisSourceLabel(analysis.source)}</p></div>
       <label>客户<select aria-label="选择报表客户" value={customerKey} onChange={e=>{attempt.current++;setSaving(false);setNotice('');setCustomerKey(e.currentTarget.value);}}>
         {analysis.customers.map((item,index)=><option key={item.customerKey} value={item.customerKey}>{item.clientLabel}{analysis.customers.some((other,at)=>at!==index&&other.clientLabel===item.clientLabel)?' · '+item.customerKey.slice(0,8):''}</option>)}
       </select></label>
@@ -67,6 +67,7 @@ function AnalysisView({analysis,title,refresh,verify,fail}:{analysis:Analysis;ti
       <div><dt>顾问</dt><dd>{analysis.source.advisorId}</dd></div>
       <div><dt>数据源</dt><dd>{customerAnalysisSourceLabel(analysis.source)}</dd></div>
       <div><dt>原同步运行</dt><dd><code>{analysis.source.syncRunId}</code></dd></div>
+      {analysis.source.sourceType==='LOCAL_CSV'&&<div><dt>原目标表</dt><dd><code>{analysis.source.targetTable}</code></dd></div>}
       <div><dt>持仓快照摘要</dt><dd><code>{analysis.source.landingSnapshotHash}</code></dd></div>
       <div><dt>发布批次</dt><dd><code>{analysis.source.batchId}</code></dd></div>
       <div><dt>报表运行</dt><dd><code>{analysis.report.runId}</code></dd></div>

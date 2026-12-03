@@ -15,7 +15,7 @@ import { readSyncSqlInput, syncSqlLandingContext } from "./sync-sql-input.mjs";
 import { archivedSyncSqlInput } from "./sync-sql-archive.mjs";
 import {verifySavedMaterializedInput} from './materialized-saved-input.mjs';
 import {archivedSyncInputKind,materializedSyncInputKind,syncSqlSelectionFromBinding} from './sync-sql-selection.mjs';
-import { certifiedSyncSqlSource, readSyncSqlCallEvidence, readSyncSqlPaginationCoverage, syncSqlPageShape } from "./sync-sql-service-source.mjs";
+import { certifiedSyncSqlSource, readSyncSqlCallEvidence, readSyncSqlPaginationCoverage } from "./sync-sql-service-source.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -103,27 +103,33 @@ export function verifySavedSyncSqlPackageInput({store,project,actor,originalPack
   return {...result,evidenceDigest:publishedReportHash(result)};
 }
 
-function verifyPages({ calls, read, expectedRows, batch }) {
+async function verifyPages({ calls, read, expectedRows, batch }) {
   requireEvidence(calls.length > 0 && calls.every(call => call.applicationStatus === "REVOKED"), "APPLICATION_NOT_REVOKED");
-  return ["DAPI", "XAPI"].map(type => {
-    const pages = calls.filter(call => call.serviceType === type)
-      .map(call => ({ proof: call, log: read("service_call", call.callId) }))
-      .sort((a, b) => a.log.parameters?.page - b.log.parameters?.page);
-    requireEvidence(pages.length > 0, "CALL_PAGE_COVERAGE");
-    const first = pages[0].log, version = read("data_service_version", first.serviceVersionId);
-    const app = read("service_app", first.applicationId), pageSize = first.parameters?.pageSize;
-    requireEvidence(pages.length === syncSqlPageShape(expectedRows, {page:1,pageSize})?.totalPages &&
-      app.status === "REVOKED" && app.versionGrants?.[version.serviceId] === version.id &&
-      pages.every(({ proof, log }, index) => log.serviceVersionId === version.id && log.applicationId === app.id &&
-        log.parameters?.page === index + 1 && log.parameters.pageSize === pageSize && log.parameters.clientId === undefined &&
-        chronological(batch.finishedAt, log.startedAt, log.finishedAt, app.revokedAt) &&
-        proof.rowCount === syncSqlPageShape(expectedRows, log.parameters)?.rowCount), "CALL_PAGE_COVERAGE");
-    const children = type === "XAPI" ? version.steps.map(step => read("data_service_version", step.dapiVersionId)) : [version];
-    requireEvidence(children.every(child => child.sourceReleaseRunId === batch.id) &&
-      (type !== "XAPI" || syncReportFields.every(field => children.some(child => child.fields.includes(field)))), "CALL_SOURCE_CHANGED");
-    return { type, versionId: version.id, applicationId: app.id, status: "REVOKED",
-      pages: pages.map(({ proof, log }) => ({ callId: proof.callId, page: log.parameters.page, rows: proof.rowCount, resultHash: proof.resultHash })) };
+  const proofs = new Map(calls.map(proof=>[proof.callId,proof]));
+  const appFor = id=>read("service_app",id);
+  const logs = calls.map(proof=>read("service_call",proof.callId)).filter(log=>{
+    const app=appFor(log.applicationId);
+    return app.status==='REVOKED' && chronological(batch.finishedAt,log.startedAt,log.finishedAt,app.revokedAt);
   });
+  return Promise.all(["DAPI", "XAPI"].map(async type => {
+    const versions = new Set(logs.filter(log=>proofs.get(log.id).serviceType===type).map(log=>log.serviceVersionId));
+    for (const versionId of versions) {
+      const version=read("data_service_version",versionId);
+      const children=type==='XAPI'?version.steps.map(step=>read("data_service_version",step.dapiVersionId)):[version];
+      if (!children.length || !children.every(child=>child.sourceReleaseRunId===batch.id) ||
+          type==='XAPI'&&!syncReportFields.every(field=>children.some(child=>child.fields.includes(field)))) continue;
+      const checked=await readSyncSqlPaginationCoverage({entry:{status:'VERIFIED',sourceRunIds:[batch.id],
+        serviceId:version.serviceId,versionId,configHash:version.configHash},expectedRows,calls:logs,application:appFor,
+        recheckCall:(_serviceId,callId)=>proofs.get(callId),includeCallIds:true});
+      if (checked?.status!=='COMPLETE') continue;
+      return {type,versionId,applicationId:checked.applicationId,status:'REVOKED',
+        pages:checked.verifiedCallIds.map((callId,index)=>{
+          const proof=proofs.get(callId);
+          return {callId,page:checked.verifiedPages[index],rows:proof.rowCount,resultHash:proof.resultHash};
+        })};
+    }
+    requireEvidence(false,"CALL_PAGE_COVERAGE");
+  }));
 }
 
 async function savedConsumptionHandoff({store,project,manager,read,batches,certify,releaseId,packageDigest,requestId,input,origin}) {
@@ -265,7 +271,7 @@ export async function verifySavedSyncSqlLifecycle({ store, businessStore, report
     const event = store.list("monitor_event", project).find(item => item.releaseRunId === batch.id && item.type === "BATCH_SUCCEEDED");
     records.push({ batchId: batch.id, sequence: batch.sequence, engineVersion: batch.engineVersion, monitorEventId: event.id,
       outputHash: publishedReportHash(batch.rows), columnFields: column.fields.map(field => field.target),
-      consumption: verifyPages({ calls, read, expectedRows: proof.expected.length, batch }),
+      consumption: await verifyPages({ calls, read, expectedRows: proof.expected.length, batch }),
       report: { requestId: record.requestId, runId: artifacts.run.id, snapshotHash: artifacts.snapshot.contentHash, lineageDigest: rebuilt.digest } });
   }
   requireEvidence(new Set(records.map(item => item.report.runId)).size === 2 &&

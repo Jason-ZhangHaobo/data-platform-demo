@@ -71,3 +71,27 @@ test('incremental report source evidence and CSV display the confirmed retained 
     {...original.source,retainedRows:1}])
     await assert.rejects(checkedCustomerAssetAnalysis(signed({...receipt,source}),expected));
 });
+
+test('the materialized cash-only report binds the original change state and exports no holding ratio',async()=>{
+  const {customerAnalysisCsv}=await import('../../web/src/customer-analysis-csv.ts');
+  const value=fixture(),expected={requestId:value.report.requestId};
+  delete value.source.landingReceiptHash;
+  Object.assign(value.source,{sourceType:'LOCAL_CSV',syncMode:'INCREMENTAL_CHANGELOG',targetTable:'positions_changes',targetRows:0,
+    targetHash:'1'.repeat(64),changeEpochId:randomUUID(),changeStateHash:'2'.repeat(64)});
+  const zero=[{label:'未持仓',marketValue:'0.00',ratio:'0.000000'}];
+  Object.assign(value.customers[0],{holdingMarketValue:'0.00',totalAssets:'2.00',securityCount:0,assetClasses:zero,industries:zero});
+  const checked=await checkedCustomerAssetAnalysis(signed(value),expected);
+  const csv=customerAnalysisCsv(checked,checked.customers[0].customerKey,checked.digest).content;
+  assert.match(csv,/CSV 完整持仓快照（0 行）/);
+  assert.equal((csv.match(/未持仓/g)??[]).length,2);
+  assert.equal((csv.match(/不适用/g)??[]).length,2);
+  for(const change of [
+    row=>{delete row.source.changeStateHash;},
+    row=>{row.source.landingReceiptHash='3'.repeat(64);},
+    row=>{row.source.syncMode='FULL';},
+    row=>Object.assign(row.customers[0],{securityCount:1,assetClasses:[{...zero[0],label:'股票'}],industries:[{...zero[0],label:'金融'}]}),
+  ]){
+    const invalid=structuredClone(value);change(invalid);
+    await assert.rejects(checkedCustomerAssetAnalysis(signed(invalid),expected));
+  }
+});

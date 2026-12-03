@@ -1,3 +1,4 @@
+import {customerAnalysisPlanCapability} from '../../src/v2/customer-asset-analysis.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import {mkdtempSync,mkdirSync,writeFileSync,cpSync,rmSync,readFileSync} from 'node:fs';import {join,resolve} from 'node:path';import {tmpdir} from 'node:os';import {randomUUID} from 'node:crypto';
 import {createV2Server,PROJECT} from '../../src/v2/server.mjs';import {identityPositionMapping} from '../../src/v2/ingestion.mjs';import {materializedSyncSqlCandidates,materializedSyncSqlInput,archivedSyncSqlInput} from '../../src/v2/sync-sql-archive.mjs';import {parseSyncSqlSelection,syncSqlSelectionFromBinding} from '../../src/v2/sync-sql-selection.mjs';import {freezeSyncSqlInput,readSyncSqlInput,validateSyncSqlDeliveryContext} from '../../src/v2/sync-sql-input.mjs';import {readMaterializedSyncSqlArchives,readMaterializedSyncedPositions} from '../../src/v2/sync-sql-output-schema-client.mjs';import {V2Client} from '../../src/v2/client.mjs';import {runV2Cli} from '../../bin/shuduo.mjs';import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';import {frozenDeliveryMode} from '../../web/src/frozen-delivery-mode.ts';
 function setup(t,overrides={}){const root=mkdtempSync(join(tmpdir(),'shuduo-materialized-')),sources=join(root,'sources');mkdirSync(sources);cpSync(resolve('fixtures/sources/positions_change_seed.csv'),join(sources,'seed.csv'));cpSync(resolve('fixtures/sources/positions_change_close.csv'),join(sources,'close.csv'));writeFileSync(join(sources,'empty.csv'),'position_id,client_id,security_code,asset_class,industry,market_value,trade_date,op,seq\nPOS-001,,,,,,,DELETE,9007199254740994\n');let compute=0;const no=()=>{compute++;throw Error('NO_MODEL_OR_SPARK_IN_INPUT_VALIDATION');};const app=createV2Server({root,fixtureRoot:sources,env:{V2_LOCAL_DEVELOPMENT:'true',V2_RELEASE_SCHEDULER_MODE:'DISABLED'},generator:overrides.generator??no,runner:overrides.runner??no}),resources={store:app.store,project:PROJECT,ingestion:app.ingestion,landingStore:app.landingStore,assets:app.assets},epochId=randomUUID();
@@ -43,4 +44,30 @@ test('native Agent freezes zero positions before a new producer batch, preserves
 test('empty currency-bearing snapshots retain registered cash without claiming observed CNY values',t=>{
  const f=setup(t);for(const name of ['seed','close','empty']){const source=readFileSync(join(f.sources,name+'.csv'),'utf8').trim().split('\n'),lines=source.map((line,i)=>line+(i===0?',currency':name==='seed'?',CNY':','));writeFileSync(join(f.sources,name+'-cny.csv'),lines.join('\n')+'\n');}
  const mapping={...identityPositionMapping,currency:'currency'};f.sync('seed-cny.csv',{mapping});f.sync('close-cny.csv',{mapping});const item=f.sync('empty-cny.csv',{mapping}),input=f.input(item);assert.equal(input.source.rowCount,0);assert.equal(input.verifiedCurrency,undefined);assert.deepEqual(input.context.expected.map(r=>r.total_assets),['300.00','200.00']);
+});
+
+test('wealth report planning reopens the original materialized snapshot and rejects changed control evidence',t=>{
+ const f=setup(t),actorId='local-engineer';
+ f.sync('seed.csv');f.sync('close.csv');
+ const empty=f.sync('empty.csv'),selected=f.input(empty);
+ const binding=freezeSyncSqlInput({...f.resources,actorId,selection:selected.selection,current:selected});
+ const revision=f.app.store.create('revision',PROJECT,{author:actorId,syncInput:binding});
+ const source={kind:'AGENT',taskId:randomUUID(),runId:randomUUID(),revisionId:revision.id,
+   packageDigest:'a'.repeat(64),releaseId:randomUUID(),batchId:randomUUID()};
+ const sourceEvidence={protocol:'shuduo-sync-sql-consumption-source/v1',sourceTaskId:source.taskId,sourceRunId:source.runId,
+   sourceRevisionId:source.revisionId,packageDigest:source.packageDigest,releaseId:source.releaseId,sourceReleaseRunId:source.batchId,
+   snapshotHash:binding.snapshotHash,syncRunId:binding.runId,metadataVersionId:binding.metadataVersionId,businessDate:selected.context.businessDate};
+ const resolved={source,sourceEvidence,rows:selected.context.expected};
+ writeFileSync(join(f.sources,'later.csv'),'position_id,client_id,security_code,asset_class,industry,market_value,trade_date,op,seq\nPOS-001,CLIENT-001,SEC-DEMO-001,股票,金融,5000.00,2026-09-10,UPSERT,9007199254740995\n');
+ assert.equal(f.input(f.sync('later.csv')).source.rowCount,1);
+ const inputs={...f.resources,resolved,actorId},proof=customerAnalysisPlanCapability(inputs);
+ assert.equal(proof.kind,'MATERIALIZED_HOLDINGS_CUSTOMER_ANALYSIS');
+ assert.equal(proof.targetRows,0);
+ assert.equal(proof.syncRunId,empty.run.id);
+ assert.equal(proof.changeStateHash,binding.changeStateHash);
+ assert.doesNotMatch(JSON.stringify(proof),/CLIENT-001|5000\.00|300\.00/);
+ assert.equal(customerAnalysisPlanCapability({...inputs,actorId:'other-engineer'}),undefined);
+ const run=f.app.store.get('offline_sync_run',empty.run.id,PROJECT);
+ f.app.store.update('offline_sync_run',run.id,PROJECT,{changeState:{...run.changeState,changeStateHash:'0'.repeat(64)}});
+ assert.equal(customerAnalysisPlanCapability(inputs),undefined);
 });

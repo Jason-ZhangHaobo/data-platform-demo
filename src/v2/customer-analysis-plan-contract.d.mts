@@ -1,4 +1,7 @@
 export const customerAnalysisKind: 'MYSQL_HOLDINGS_CUSTOMER_ANALYSIS';
+export const materializedCustomerAnalysisKind: 'MATERIALIZED_HOLDINGS_CUSTOMER_ANALYSIS';
+export type CustomerAnalysisKind=typeof customerAnalysisKind|typeof materializedCustomerAnalysisKind;
+export function isCustomerAnalysisKind(kind:unknown):kind is CustomerAnalysisKind;
 export const customerBalanceMetrics: readonly string[];
 export const customerDistributionMetrics: readonly string[];
 export const customerAnalysisMetrics: readonly string[];

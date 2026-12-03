@@ -1,4 +1,6 @@
 export const customerAnalysisKind = 'MYSQL_HOLDINGS_CUSTOMER_ANALYSIS';
+export const materializedCustomerAnalysisKind = 'MATERIALIZED_HOLDINGS_CUSTOMER_ANALYSIS';
+export const isCustomerAnalysisKind = kind=>kind===customerAnalysisKind||kind===materializedCustomerAnalysisKind;
 export const customerBalanceMetrics = Object.freeze(['total_assets','holding_value','client_security_count']);
 export const customerDistributionMetrics = Object.freeze(['asset_class_distribution','industry_distribution']);
 export const customerAnalysisMetrics = Object.freeze([...customerBalanceMetrics,...customerDistributionMetrics]);
@@ -9,7 +11,7 @@ export const hasCustomerBalanceWidgets=widgets=>Array.isArray(widgets)&&sameSet(
 
 export function matchesCustomerAnalysisProposal(proposal) {
   const analysis=proposal?.customerAnalysis;
-  return analysis?.kind===customerAnalysisKind && Object.keys(analysis).length===2 &&
+  return isCustomerAnalysisKind(analysis?.kind) && Object.keys(analysis).length===2 &&
     sameSet(analysis.metricIds,customerDistributionMetrics) && requestsCustomerAnalysis(proposal.metricIds) &&
     hasCustomerBalanceWidgets(proposal.widgets);
 }
