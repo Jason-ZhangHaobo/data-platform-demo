@@ -44,7 +44,8 @@ export function validStoredPublicationSchedule(batches, {batchIds, monitoring, a
       const triggered = time(batch.triggeredAt), finished = time(batch.finishedAt);
       return time(batch.scheduledTriggerAt) <= triggered && approved <= triggered &&
         triggered <= finished && finished <= time(monitoring[index].observedAt);
-    }) && new Set(batches.map(batch=>batch.workerResultDigest)).size === 2;
+    }) && time(monitoring[0].observedAt) <= time(batches[1].triggeredAt) &&
+    new Set(batches.map(batch=>batch.workerResultDigest)).size === 2;
 }
 export function exactPublicationReviewBasis(evidence,{businessDate,businessScheduledFor}) {
   return {evidence,businessDate,businessScheduledFor,plannedBatchCount:2,scope:"PRIVATE_CLOUD_TEST"};
@@ -84,13 +85,14 @@ function publicationFailureEvidence(store,project,release,runs,events) {
         observed.length!==1 || event.type!==(result.status==="FAILED"?"BATCH_FAILED":"BATCH_SUCCEEDED") ||
         event.status!==result.status || event.packageDigest!==release.packageDigest ||
         !(Date.parse(event.observedAt)>=Date.parse(result.finishedAt))) return;
-    return {...result,eventId:event.id};
+    return {result:{...result,eventId:event.id},observedAt:event.observedAt};
   });
-  const confirmed=release.status==="COMPLETED_CLOUD_TEST" && batches.every(Boolean);
+  const confirmed=release.status==="COMPLETED_CLOUD_TEST" && batches.every(Boolean) &&
+    time(batches[0].observedAt) <= time(runs[1].triggeredAt);
   return {
     failureEvidence:{status:confirmed?"CONFIRMED":"PENDING",
       batches:runs.map((run,index)=>({id:run.id,status:batches[index]?"CONFIRMED":"PENDING"}))},
-    ...(confirmed?{settledFailure:{batches}}:{}),
+    ...(confirmed?{settledFailure:{batches:batches.map(batch=>batch.result)}}:{}),
   };
 }
 
@@ -152,7 +154,8 @@ export function exactPublicationReceipt(store, project, release, now=Date.now())
           triggeredAt:run.triggeredAt,finishedAt:original.finishedAt,workerResultDigest:original.resultDigest},
       };
     });
-    if (release.status==="COMPLETED_CLOUD_TEST" && release.health==="HEALTHY" && openAlertCount===0 && checks.every(Boolean)) {
+    if (release.status==="COMPLETED_CLOUD_TEST" && release.health==="HEALTHY" && openAlertCount===0 && checks.every(Boolean) &&
+        time(checks[0].event.observedAt) <= time(runs[1].triggeredAt)) {
       monitoring.status="VERIFIED";
       monitoring.batches=checks.map(check=>check.event);
       const scheduledBatches=checks.map(check=>check.execution);

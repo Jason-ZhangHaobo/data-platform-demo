@@ -105,6 +105,7 @@ export function validCloudV3Monitoring(publication) {
     new Set(batchIds).size===2 && batchIds.every(id) &&
     Array.isArray(monitoring) && monitoring.length===2 && monitoring[0]?.eventId!==monitoring[1]?.eventId &&
     monitoring.every((row,index)=>row?.batchId===batchIds[index] && id(row.eventId) && date(row.observedAt)) &&
+    Date.parse(monitoring[0].observedAt)<=Date.parse(monitoring[1].observedAt) &&
     (approvalTiming===undefined || validCloudV3ApprovalTiming(approvalTiming) &&
       monitoring.every(row=>Date.parse(approvalTiming.approvedAt)<=Date.parse(row.observedAt))) &&
     (publication.scheduledBatches===undefined || validStoredPublicationSchedule(publication.scheduledBatches,publication));

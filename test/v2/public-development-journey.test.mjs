@@ -2129,6 +2129,10 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
       receipt=>{receipt.runs[1].sequence=1;},
       receipt=>{receipt.runs[0].status='SCHEDULED';receipt.runs[0].schedulerTriggered=false;receipt.monitoringVerified=false;},
       receipt=>{receipt.events.find(event=>event.type==='BATCH_SUCCEEDED').observedAt='2000-01-01T00:00:00Z';},
+      receipt=>{
+        const first=receipt.events.find(event=>event.type==='BATCH_SUCCEEDED'&&event.releaseRunId===batchIds[0]);
+        first.observedAt=new Date(Date.parse(receipt.runs[1].triggeredAt)+1).toISOString();
+      },
       receipt=>{receipt.events.push(receipt.events.find(event=>event.type==='BATCH_SUCCEEDED'));},
       receipt=>{receipt.alerts.push({id:randomUUID(),status:'OPEN',releaseId});},
     ]) {
@@ -2313,6 +2317,10 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   const recordedEvent=f.store.get('monitor_event',monitored.publication.monitoring[0].eventId,PROJECT);
   f.store.update('monitor_event',recordedEvent.id,PROJECT,{observedAt:'2000-01-01T00:00:00.000Z'});
   assert.equal((await f.call(sourcesPath)).status,409);
+  const secondRun=f.store.get('release_run',batchIds[1],PROJECT);
+  f.store.update('monitor_event',recordedEvent.id,PROJECT,{observedAt:new Date(Date.parse(secondRun.triggeredAt)+1).toISOString()});
+  assert.equal((await f.call(sourcesPath)).status,409);
+  assert.equal((await f.call(historyPath)).status,409);
   f.store.update('monitor_event',recordedEvent.id,PROJECT,{observedAt:recordedEvent.observedAt});
   assert.equal((await f.call('/data-services/dapis')).status,503);
   if(cashChange){
@@ -5266,6 +5274,11 @@ test('original file and publication Worker failures settle read-only while unfin
       assert.equal((await cli('v3-reconcile')).next,undefined);
       assert.equal(read().actions.publication.monitoringObservation.failureConfirmed,false);
       f.store.update('release_run',secondRun.id,PROJECT,{workerResultDigest:secondRun.workerResultDigest});
+      const failedEvent=f.store.list('monitor_event',PROJECT).find(event=>event.releaseRunId===batchIds[0]&&event.type==='BATCH_FAILED');
+      f.store.update('monitor_event',failedEvent.id,PROJECT,{observedAt:new Date(Date.parse(secondRun.triggeredAt)+1).toISOString()});
+      await pending('PUBLICATION_FAILURE_NOT_SETTLED',settledPath);
+      assert.equal((await readMonitor()).failureSettlement,'PENDING');
+      f.store.update('monitor_event',failedEvent.id,PROJECT,{observedAt:failedEvent.observedAt});
       const monitored=await readMonitor();
       assert.equal(monitored.failureSettlement,'CONFIRMED');
       assert.ok(monitored.batches.every(batch=>batch.workerResult==='CONFIRMED'&&!batch.serviceHref&&!batch.reportSource));
