@@ -5,7 +5,7 @@ import { independentConsumerResponse } from './external-consumption-binding.mjs'
 import { storedServiceCallAttribution } from './service-consumption-attribution.mjs';
 import { getContext } from './context.mjs';
 
-export async function invitedBatchPages({store,project,manager,entry,calls,owner}) {
+export async function invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall}) {
   if (entry.status!=='VERIFIED' || !entry.source || !entry.call || entry.call.coverage) return;
   const app=manager.application(entry.call.applicationId);
   if (app.scope!=='PRIVATE_CLOUD_TEST' || app.createdBy!==owner) return;
@@ -31,9 +31,14 @@ export async function invitedBatchPages({store,project,manager,entry,calls,owner
     call.applicationId===app.id && call.outcome==='SUCCEEDED' && call.statusCode===200 && call.rowCount>0 &&
     call.invocationEvidence?.channel==='BEARER_HTTP');
   const limit=100;
-  const {chosen}=await inspectBatchServiceCalls(entry,eligible.slice(0,limit),new Map([[app.id,app]]),expectedRows.length,manager,
+  const bounded=eligible.slice(0,limit);
+  // Saved calls are newest first. The external report binds the first successful
+  // page, before repeated queries used to verify rate limiting.
+  if (includeSavedPageCall) bounded.reverse();
+  const {chosen}=await inspectBatchServiceCalls(entry,bounded,new Map([[app.id,app]]),expectedRows.length,manager,
     {scope:'PRIVATE_CLOUD_TEST',checkPage});
-  return {...(chosen?{paginationCoverage:chosen.pagination}:{}),...(eligible.length>limit?{paginationHistoryTruncated:true}:{})};
+  return {...(chosen?{paginationCoverage:chosen.pagination,...(includeSavedPageCall?{savedPageCall:chosen.call}:{})}:{}),
+    ...(eligible.length>limit?{paginationHistoryTruncated:true}:{})};
 }
 
 // Rebuild the original issuance from its existing idempotency record. Public

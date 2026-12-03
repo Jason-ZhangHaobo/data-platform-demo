@@ -1,9 +1,66 @@
+import {consumerDigest,sourceDigest,validateConsumerSource} from "./consumer-source.mjs";
+
 const binding = ["packageId", "packageDigest", "reviewDigest", "sourceKind", "sourceAgentTaskId", "sourceRunId"];
 const pick = (row, keys) => Object.fromEntries(keys.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
+export const publicationConsumptionProtocol = "shuduo-publication-consumption-observation/v1";
+const uuid = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+export function validPublicationObservedCall(call) {
+  const keys = ["type","versionId","applicationId","applicationStatus","callIdDigest","sourceDigest","rowsDigest","rowCount","finishedAt","paginationComplete"];
+  return call && Object.keys(call).length === keys.length && keys.every(key => Object.hasOwn(call,key)) &&
+    ["DAPI","XAPI"].includes(call.type) && [call.versionId,call.applicationId].every(uuid) &&
+    ["ACTIVE","REVOKED","EXPIRED"].includes(call.applicationStatus) &&
+    [call.callIdDigest,call.sourceDigest,call.rowsDigest].every(digest) &&
+    Number.isInteger(call.rowCount) && call.rowCount > 0 && call.rowCount <= 100 &&
+    typeof call.finishedAt === "string" && Number.isFinite(Date.parse(call.finishedAt)) &&
+    typeof call.paginationComplete === "boolean";
+}
+
+function observedCall(entry, release, batch) {
+  const {call} = entry;
+  if (entry.status !== "VERIFIED" || call?.verified !== true || call.coverage !== undefined ||
+      entry.releaseId !== release.id || entry.sourceKind !== "AGENT" || entry.sourceRunIds?.length !== 1 ||
+      entry.sourceRunIds[0] !== batch.id || call.versionId !== entry.versionId ||
+      call.configHash !== entry.configHash || !uuid(call.callId)) return;
+  let source;
+  try { source = validateConsumerSource(entry.source); }
+  catch { return; }
+  if (source.scope !== release.scope || source.sourceKind !== release.sourceKind || source.taskId !== release.sourceAgentTaskId ||
+      source.releaseId !== release.id || source.packageDigest !== release.packageDigest || source.developmentRunId !== release.sourceRunId ||
+      source.revisionId !== release.sourceRevisionId || source.revisionHash !== release.sourceCodeHash ||
+      source.sourceReleaseRunId !== batch.id) return;
+  const pages = entry.paginationCoverage;
+  const saved = entry.savedPageCall ?? {...call,callIdDigest:consumerDigest(call.callId)};
+  const result = {type:entry.serviceType,versionId:entry.versionId,applicationId:saved.applicationId,applicationStatus:saved.applicationStatus,
+    callIdDigest:saved.callIdDigest,sourceDigest:sourceDigest(source),rowsDigest:saved.resultHash,rowCount:saved.rowCount,finishedAt:saved.finishedAt,
+    paginationComplete:entry.paginationHistoryTruncated !== true && pages?.status === "COMPLETE" && pages.applicationId === saved.applicationId};
+  if (validPublicationObservedCall(result) && Date.parse(batch.finishedAt) <= Date.parse(saved.finishedAt)) return result;
+}
+
+export async function publicationConsumptionObservation(history, loadBatch) {
+  const {release,runs} = history;
+  if (history.monitoringVerified !== true || release.scope !== "PRIVATE_CLOUD_TEST" || release.sourceKind !== "AGENT") return;
+  const batches = [];
+  for (const batch of runs) {
+    let report;
+    try { report = await loadBatch(batch.id); }
+    catch (error) {
+      if (![403,404,409,422,503].includes(error.status)) throw error;
+    }
+    const aligned = report?.protocol === "shuduo-private-task-consumption/v1" && report.scope === release.scope &&
+      report.taskId === release.sourceAgentTaskId && report.releaseId === release.id &&
+      report.packageDigest === release.packageDigest && report.sourceReleaseRunId === batch.id && Array.isArray(report.services) && report.services.length <= 20;
+    batches.push({batchId:batch.id,sequence:batch.sequence,
+      status:!aligned ? "UNAVAILABLE" : report.truncated ? "TRUNCATED" : "READ",
+      calls:aligned ? report.services.flatMap(entry => observedCall(entry,release,batch) ?? []) : []});
+  }
+  return {protocol:publicationConsumptionProtocol,batches};
+}
 
 // The saved-history reader has already verified the owner, approval, package,
 // batches and monitor records. Keep only the fields needed for offline comparison.
-export function publicationHistoryExport(history) {
+export function publicationHistoryExport(history, consumption) {
   const { release, runs, alerts, events, monitoringVerified } = history;
   return {
     readMode: "SAVED_HISTORY",
@@ -19,5 +76,6 @@ export function publicationHistoryExport(history) {
       message: alert.status === "OPEN" ? "原发布有未解除告警" : "原发布告警已恢复",
     })),
     events: events.map(event => pick(event, ["id", "type", "status", "observedAt", "releaseId", "releaseRunId", "packageDigest"])),
+    ...(consumption ? {consumption} : {}),
   };
 }

@@ -58,7 +58,7 @@ import { createCloudPublication, createStandaloneManualPublication, validatePubl
 import { exactPublicationReceipt, projectCloudReleaseBatchStage } from "./cloud-release-evidence.mjs";
 import{standaloneManualPublicationSource}from"./standalone-manual-publication-source.mjs";
 import { parseAgentReviewEvidencePath, publicationSelectorFromUrl } from "./publication-request.mjs";
-import { publicationHistoryExport } from "./publication-history-export.mjs";
+import { publicationConsumptionObservation, publicationHistoryExport } from "./publication-history-export.mjs";
 import { localTaskPublication } from "./local-task-publication.mjs";
 import { localTaskConsumption } from "./local-task-consumption.mjs";
 import { readChatBatchConsumption } from "./chat-batch-consumption.mjs";
@@ -6988,7 +6988,11 @@ export function createV2Server(options = {}) {
             throw fail(422, "请指定原发布、开发批次、交付包和演练");
           const history = cloudPublicationHistory.savedDetail(agent.id, selector);
           if (!historyDownload) return json(res, 200, history);
-          return json(res, 200, publicationHistoryExport(history), {
+          const consumption = savedServiceEvidenceEnabled && !agent.fundPreparation
+            ? await publicationConsumptionObservation(history, batchId => privateServiceRoutes.readTaskEvidence(req, new URLSearchParams({
+              agent_task_id:agent.id,release_id:selector.releaseId,package_digest:selector.packageDigest,release_batch_id:batchId,
+            }), undefined, {includeSavedPageCall:true})) : undefined;
+          return json(res, 200, publicationHistoryExport(history, consumption), {
             "Content-Disposition": `attachment; filename="shuduo-publication-${selector.releaseId}.json"`,
           });
         }
