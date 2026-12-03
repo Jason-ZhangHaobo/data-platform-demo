@@ -62,6 +62,7 @@ type ContractCheck = {
   minPassRate: number;
   freshnessMeasured: boolean;
   freshnessSeconds?: number;
+  freshnessBasis?: string;
   maxFreshnessSeconds: number;
   actualMetadata: boolean;
   actualRows: boolean;
@@ -304,7 +305,7 @@ export function ContractsPanel({
             <div><strong>{selected.impact.downstream.length}</strong><span>下游资产</span></div>
             <button className="button" onClick={check} disabled={!canWrite || !!busy}>{busy === "check" ? <LoaderCircle className="spin" size={14} /> : <FileCheck2 size={14} />}实际检查</button>
           </div>
-          {latestCheck && <div className={`contract-check-v2 ${latestCheck.status.toLowerCase()}`}><span>{latestCheck.status === "PASSED" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}{latestCheck.status}</span><p>元数据：实际 · 数据行：{latestCheck.actualRows ? `${latestCheck.evaluatedRows}行` : "当前不可用"} · 行通过率 {latestCheck.rowPassRate === undefined ? "未测" : `${(latestCheck.rowPassRate * 100).toFixed(1)}% / ${(latestCheck.minPassRate * 100).toFixed(1)}%`} · 新鲜度 {latestCheck.freshnessMeasured ? `${latestCheck.freshnessSeconds}s / ${latestCheck.maxFreshnessSeconds}s` : "未测"} · 缺字段 {latestCheck.missing.length} · 类型错误 {latestCheck.typeMismatch.length} · 空值违约 {latestCheck.nullViolations.length}</p></div>}
+          {latestCheck && <div className={`contract-check-v2 ${latestCheck.status.toLowerCase()}`}><span>{latestCheck.status === "PASSED" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}{latestCheck.status}</span><p>元数据：实际 · 数据行：{latestCheck.actualRows ? `${latestCheck.evaluatedRows}行` : "当前不可用"} · 行通过率 {latestCheck.rowPassRate === undefined ? "未测" : `${(latestCheck.rowPassRate * 100).toFixed(1)}% / ${(latestCheck.minPassRate * 100).toFixed(1)}%`} · {latestCheck.freshnessBasis === "WINDOW_START_UTC" ? "最新窗口时效" : "新鲜度"} {latestCheck.freshnessMeasured ? `${latestCheck.freshnessSeconds}s / ${latestCheck.maxFreshnessSeconds}s` : "未测"} · 缺字段 {latestCheck.missing.length} · 类型错误 {latestCheck.typeMismatch.length} · 空值违约 {latestCheck.nullViolations.length}</p></div>}
           <div className="contract-change-v2">
             <div className="contract-change-fields-v2">
               <label>变更方式<select value={proposal} disabled={!!busy} onChange={event => {

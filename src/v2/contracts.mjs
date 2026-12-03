@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { liveWindowStartMillis } from "./live-kafka-window-session.mjs";
 
 const fail = (status, message, code) =>
   Object.assign(new Error(message), { status, code });
@@ -357,8 +358,11 @@ export class DataContractManager {
       freshnessPassed,
       freshnessClockSkewDetected = false;
     if(asset.id !== contract.assetId)throw fail(409,"门禁来源与契约资产不一致","CONTRACT_GATE_ASSET_MISMATCH");
+    const windowArchive = !evidence && asset.kind === "STREAM_WINDOW_SNAPSHOT";
     try {
-      const rows = evidence ? evidence.rows : this.assets.executionRows(asset.id).rows;
+      const input = evidence ?? this.assets.executionRows(asset.id), { rows } = input;
+      if (windowArchive && (input.asset.versionId !== asset.versionId || input.asset.evidenceHash !== asset.evidenceHash))
+        throw fail(409, "检查期间实时窗口证据已变化", "STREAM_WINDOW_EVIDENCE_CHANGED");
       if(!Array.isArray(rows))throw fail(409,"门禁缺少实际数据行","CONTRACT_GATE_ROWS_UNAVAILABLE");
       actualRows = true;
       evaluatedRows = rows.length;
@@ -381,19 +385,20 @@ export class DataContractManager {
       rowPassRate = rows.length
         ? Number(((rows.length - invalidRows.length) / rows.length).toFixed(4))
         : 1;
-      const rowTimestamps = rows
+      const rowTimestamps = windowArchive ? rows.map(row => liveWindowStartMillis(row.window_start_utc)).filter(Number.isFinite) : rows
         .map((row) => row.syncedAt ?? row.updatedAt ?? row.event_time)
         .map((value) => evidence && (typeof value !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) ? NaN : Date.parse(value))
         .filter(Number.isFinite);
       const timestamps=evidence?.freshnessBasis==='PUBLICATION_FINISHED'?[typeof evidence.publicationFinishedAt==='string'&&/(?:Z|[+-]\d{2}:\d{2})$/i.test(evidence.publicationFinishedAt)?Date.parse(evidence.publicationFinishedAt):NaN].filter(Number.isFinite):rowTimestamps;
       const complete=evidence ? (evidence.freshnessBasis==='PUBLICATION_FINISHED'?timestamps.length===1:rows.length>0&&timestamps.length===rows.length) : timestamps.length>0;
-      if (complete) {
+      if (complete && (!windowArchive || timestamps.length === rows.length)) {
         freshnessMeasured = true;
+        const observedAt = this.now();
         freshnessSeconds = Math.max(
           0,
-          Math.floor((this.now() - (evidence?Math.min(...timestamps):Math.max(...timestamps))) / 1000),
+          Math.floor((observedAt - (evidence?Math.min(...timestamps):Math.max(...timestamps))) / 1000),
         );
-        freshnessClockSkewDetected=Boolean(evidence&&timestamps.some(t=>t>this.now()+30_000));
+        freshnessClockSkewDetected=Boolean((evidence || windowArchive)&&timestamps.some(t=>t>observedAt+30_000));
         freshnessPassed =
           !freshnessClockSkewDetected&&freshnessSeconds <= contract.qualitySlo.maxFreshnessSeconds;
       }
@@ -433,6 +438,7 @@ export class DataContractManager {
         actualMetadata: true,
         actualRows,
         requiredFieldCount:version.fields.filter(field=>field.nullable===false).length,
+        ...(windowArchive ? { assetVersionId: asset.versionId, freshnessBasis: "WINDOW_START_UTC", freshnessClockSkewDetected } : {}),
         ...(evidence?{trigger:evidence.syncPolicyHash?'SYNC_CONTRACT_GATE':'DATA_SERVICE_GATE',
           ...(evidence.syncPolicyHash ? {syncPolicyHash:evidence.syncPolicyHash} : {}),
           assetVersionId:asset.versionId,freshnessBasis:evidence.freshnessBasis,freshnessClockSkewDetected}:{}),
