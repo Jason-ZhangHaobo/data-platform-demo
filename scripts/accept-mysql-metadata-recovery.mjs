@@ -165,16 +165,16 @@ export async function startFixture(directory, objects, env, faults, entryPoint =
   }
 }
 
-function metadataFixtureEnvironment() {
+function metadataFixtureEnvironment(database = "shuduo_metadata_test") {
   const mysqlPassword = process.env.SHUDUO_TEST_METADATA_PASSWORD;
   assert.ok(mysqlPassword, "Missing disposable CI MySQL metadata credential");
   return { V2_MYSQL_HOST: "127.0.0.1", V2_MYSQL_PORT: process.env.SHUDUO_TEST_MYSQL_PORT,
-    V2_MYSQL_DATABASE: "shuduo_metadata_test", V2_MYSQL_USER: "shuduo_fixture_metadata",
+    V2_MYSQL_DATABASE: database, V2_MYSQL_USER: "shuduo_fixture_metadata",
     V2_MYSQL_PASSWORD: mysqlPassword, V2_MYSQL_CONNECT_ATTEMPTS: "1" };
 }
 
 export async function verifyMysqlWriterInventory() {
-  const env = metadataFixtureEnvironment();
+  const env = metadataFixtureEnvironment("shuduo_writer_inventory_test");
   const inspector = await MySqlMetadataBackend.open(env);
   let reader, queryCode;
   try {
