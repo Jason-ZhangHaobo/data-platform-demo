@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { contextIds } from "./context.mjs";
+import { serviceHash } from "./data-services.mjs";
 
 const hash = (value) =>
   createHash("sha256")
@@ -72,6 +74,23 @@ export function validatePythonLifecycleCases(cases = pythonLifecycleCases()) {
       ]),
     ),
   };
+}
+
+export function checkPythonDapiBatch({ batchId, version, applicationId, expectedRows, invocation, call }) {
+  const { pagination, service } = invocation ?? {};
+  const resultHash = serviceHash(expectedRows);
+  if (!expectedRows.length || version?.sourceReleaseRunId !== batchId || version.sourceEngine !== "CPython" ||
+      version.snapshotHash !== resultHash || !service || service.type !== "DAPI" || service.id !== version.serviceId ||
+      service.versionId !== version.id || invocation.localTestOnly !== true ||
+      !isDeepStrictEqual(invocation.data, expectedRows) || pagination?.page !== 1 ||
+      pagination.total !== expectedRows.length || pagination.totalPages !== 1 ||
+      !invocation.callId || call?.id !== invocation.callId || call.serviceId !== version.serviceId ||
+      call.serviceVersionId !== version.id || call.applicationId !== applicationId ||
+      call.outcome !== "SUCCEEDED" || call.statusCode !== 200 || call.rowCount !== expectedRows.length ||
+      call.resultHash !== resultHash || call.invocationEvidence?.channel !== "BEARER_HTTP")
+    throw new Error("Python DAPI 的原批次、授权调用或独立结果未通过核对");
+  return { batchId, serviceId: service.id, versionId: version.id, callId: call.id,
+    resultHash, rowCount: call.rowCount };
 }
 
 export function summarizePythonLifecycleEvaluation(cases, outcomes) {

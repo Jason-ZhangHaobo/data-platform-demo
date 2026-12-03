@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MetadataStore } from "../src/v2/store.mjs";
+import { LocalArtifactStore } from "../src/v2/artifact-store.mjs";
 import { BusinessQueryStore } from "../src/v2/data-services.mjs";
 import { createV2Server, PROJECT } from "../src/v2/server.mjs";
+import { verifyPythonEvaluationConsumption } from "./python-evaluation-consumption.mjs";
 import {
   pythonLifecycleCases,
   pythonLifecycleStages,
@@ -18,19 +20,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), ".."),
   cases = pythonLifecycleCases(),
   requestedLimit = Number(process.env.V2_E2E_CASE_LIMIT ?? cases.length),
   evaluationRunId = randomUUID(),
-  artifactDirectory = join(
-    root,
-    ".v2-artifacts",
-    "python-full-lifecycle",
-    evaluationRunId,
-  ),
+  isolatedOutput = process.env.V2_PYTHON_EVAL_OUTPUT_DIR,
+  evaluationRoot = join(root, ".v2-artifacts", "python-full-lifecycle"),
+  artifactDirectory = isolatedOutput ? resolve(isolatedOutput) : join(evaluationRoot, evaluationRunId),
   reportPath = join(artifactDirectory, "report.json"),
-  latestPath = join(
-    root,
-    ".v2-artifacts",
-    "python-full-lifecycle",
-    "latest.json",
-  ),
+  reportPaths = isolatedOutput ? [reportPath] : [reportPath, join(evaluationRoot, "latest.json")],
   outcomes = [],
   startedAt = new Date().toISOString(),
   seedCode = `def transform(data, params):
@@ -42,7 +36,7 @@ if (
   requestedLimit > cases.length
 )
   throw new Error("V2_E2E_CASE_LIMIT必须为1—5");
-mkdirSync(artifactDirectory, { recursive: true });
+mkdirSync(artifactDirectory, { recursive: !isolatedOutput, mode: 0o700 });
 
 const tempRoot = mkdtempSync(join(tmpdir(), "shuduo-python-e2e-")),
   store = new MetadataStore(join(tempRoot, "platform.sqlite")),
@@ -51,6 +45,7 @@ const tempRoot = mkdtempSync(join(tmpdir(), "shuduo-python-e2e-")),
     root,
     store,
     businessStore,
+    artifactStore: new LocalArtifactStore(join(artifactDirectory, "object-store")),
     env: { ...process.env, V2_LOCAL_DEVELOPMENT: "true" },
     releaseTimeUnitMs: 5,
   });
@@ -115,7 +110,7 @@ const persist = () => {
       updatedAt: new Date().toISOString(),
       outcomes,
     };
-  for (const path of [reportPath, latestPath])
+  for (const path of reportPaths)
     writeFileSync(path, JSON.stringify(report, null, 2) + "\n", {
       mode: 0o600,
     });
@@ -369,58 +364,18 @@ try {
         openAlertCount: openAlerts.length,
       };
 
-      const sourceRun = releaseRuns.at(-1),
-        dapi = await request("/data-services/dapis", {
-          body: {
-            name: `Python资产查询 ${index + 1}`,
-            slug: `python-assets-${index + 1}-${evaluationRunId.slice(0, 8)}`,
-            sourceReleaseRunId: sourceRun.id,
-            fields: [
-              "client_id",
-              "holding_market_value",
-              "available_cash",
-              "total_assets",
-              "security_count",
-            ],
-            timeoutMs: 1000,
-            rateLimitPerMinute: 10,
-          },
-          idempotencyKey: key(item.caseId, "dapi"),
-        });
-      await request(`/data-services/dapis/${dapi.id}/test`, {
-        body: { page: 1, page_size: 10 },
-        idempotencyKey: key(item.caseId, "dapi-test"),
-      });
-      const published = await request(
-          `/data-services/dapis/${dapi.id}/publish`,
-          { body: {}, idempotencyKey: key(item.caseId, "dapi-publish") },
-        ),
-        issued = await request("/data-services/applications", {
-          body: {
-            name: `Python评测调用方 ${index + 1}`,
-            serviceIds: [dapi.id],
-          },
-          idempotencyKey: key(item.caseId, "application"),
-        }),
-        invocation = await request(
-          `/open/dapis/${published.service.slug}?page=1&page_size=10`,
-          { headers: { Authorization: `Bearer ${issued.token}` } },
-        );
-      if (!invocation.data?.length || invocation.localTestOnly !== true)
-        throw new Error("Python DAPI授权调用没有返回实际快照结果");
-      stages.dapiConsumption = {
-        status: "PASSED",
-        evidenceIds: [dapi.id, invocation.callId],
-        sourceEngine: published.version.sourceEngine,
-        rowCount: invocation.data.length,
-        localTestOnly: true,
+      outcome.scheduledBatchCount = releaseRuns.length;
+      const consumption = stages.dapiConsumption = {
+        status: "NOT_RUN", evidenceIds: [], sourceEngine: "CPython", batches: [], localTestOnly: true,
       };
+      await verifyPythonEvaluationConsumption({ request, store, project: PROJECT, item,
+        releaseRuns: releaseRuns.sort((left, right) => left.sequence - right.sequence),
+        caseNumber: index + 1, evaluationRunId, key, stage: consumption });
       outcome.modelAttemptCount = completedAgent.attempts.length;
       outcome.reportedTokens = Number(completedAgent.usedTokens ?? 0);
       outcome.scheduledBatchCount = releaseRuns.length;
       outcome.packageId = packageItem.id;
       outcome.releaseId = release.id;
-      outcome.dapiId = dapi.id;
       outcome.localFullLifecycleE2E = pythonLifecycleStages.every(
         (stage) => stages[stage].status === "PASSED",
       );
@@ -431,8 +386,8 @@ try {
       );
       if (firstNotRun)
         stages[firstNotRun] = {
+          ...stages[firstNotRun],
           status: "FAILED",
-          evidenceIds: [],
           error: outcome.error,
         };
     }
