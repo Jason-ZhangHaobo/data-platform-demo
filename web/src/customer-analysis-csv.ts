@@ -18,10 +18,15 @@ export function customerAnalysisSourceLabel(source:CustomerAssetAnalysis['source
 
 export function customerAnalysisLabels(customers:CustomerAssetAnalysis['customers']) {
   const labels = new Map<string,string>();
-  const byMask = Map.groupBy(customers, customer => customer.clientLabel);
+  const byMask = new Map<string,string[]>();
+  for (const {clientLabel,customerKey} of customers) {
+    const group = byMask.get(clientLabel);
+    if (group) group.push(customerKey);
+    else byMask.set(clientLabel, [customerKey]);
+  }
   for (const [mask, group] of byMask) {
-    group.forEach((customer, index) => {
-      labels.set(customer.customerKey, group.length === 1 ? mask : `${mask}（${index + 1}）`);
+    group.forEach((key, index) => {
+      labels.set(key, group.length === 1 ? mask : `${mask}（${index + 1}）`);
     });
   }
   return labels;
