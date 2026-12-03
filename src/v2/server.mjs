@@ -3183,7 +3183,7 @@ export function createV2Server(options = {}) {
             if (url.searchParams.size) throw fail(422,"质量回执须按原资产编号核对");
             return json(res,200,frozenAssetQuality({store,project:PROJECT,quality,batch,source:proof.sourceEvidence,
               asset:syncReportAsset(batch,proof,publishedReportHash),
-              confirmation:method==="POST"?await readBody(req):undefined}));
+              confirmation:method==="POST"?await readBody(req):undefined,now:options.now}));
           }
           if (method !== "GET" || action && action !== "lineage") throw fail(405,"冻结发布资产支持读取原字段和血缘");
           const detail = syncAssetView({store,project:PROJECT,batch,proof,id,hash:publishedReportHash,

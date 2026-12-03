@@ -54,6 +54,66 @@ const decimalCents = (value, name) => {
   return negative ? -cents : cents;
 };
 
+function invalidQualityRows(version, rows, now) {
+  const missing=row=>!Object.hasOwn(row,version.field)||row[version.field]===undefined;
+  if (version.type === "NOT_NULL")
+    return rows
+      .map((row, index) => (missing(row)||row[version.field] === null || row[version.field] === "" ? index : -1))
+      .filter((index) => index >= 0);
+  if (version.type === "UNIQUE") {
+    const seen = new Set(),
+      invalid = [];
+    rows.forEach((row, index) => {
+      if(missing(row)){invalid.push(index);return;}
+      const value = canonical(row[version.field]);
+      if (seen.has(value)) invalid.push(index);
+      else seen.add(value);
+    });
+    return invalid;
+  }
+  if (version.type === "VALUE_RANGE") {
+    const min = decimalCents(version.config.min, "最小值"),
+      max = decimalCents(version.config.max, "最大值");
+    return rows
+      .map((row, index) => {
+        try {
+          const value = decimalCents(row[version.field], "字段值");
+          return value < min || value > max ? index : -1;
+        } catch {
+          return index;
+        }
+      })
+      .filter((index) => index >= 0);
+  }
+  if (version.type === "ALLOWED_VALUES") {
+    const allowed = new Set(version.config.values);
+    return rows
+      .map((row, index) => (!missing(row)&&row[version.field]!==null&&allowed.has(String(row[version.field])) ? -1 : index))
+      .filter((index) => index >= 0);
+  }
+  const cutoff = now() - version.config.maxAgeSeconds * 1000;
+  return rows
+    .map((row, index) => {
+      const value = Date.parse(String(row[version.field]));
+      return Number.isNaN(value) || value < cutoff ? index : -1;
+    })
+    .filter((index) => index >= 0);
+}
+
+export function qualityRowOutcome(rule, rows, { includeInvalidRowHashes = false, now = Date.now } = {}) {
+  if (!Array.isArray(rows) || rows.some(row=>!row || typeof row!=='object' || Array.isArray(row)))
+    throw fail(422,'质量检测需要实际对象行集合','QUALITY_ROWS_REQUIRED');
+  if (!rows.length) return {status:'NO_DATA',reasonCode:'QUALITY_NO_DATA',evaluatedCount:0,passedCount:0,failedCount:0,missingFieldCount:0,
+    passRate:null,...(includeInvalidRowHashes?{invalidRowHashes:[]}:{})};
+  const invalid=invalidQualityRows(rule,rows,now), passed=rows.length-invalid.length;
+  return {
+    status:invalid.length?'FAILED':'PASSED',evaluatedCount:rows.length,passedCount:passed,failedCount:invalid.length,
+    passRate:Number((passed/rows.length).toFixed(4)),
+    ...(includeInvalidRowHashes?{missingFieldCount:rows.filter(row=>!Object.hasOwn(row,rule.field)||row[rule.field]===undefined).length,
+      invalidRowHashes:invalid.slice(0,10).map(index=>stableHash(rows[index]))}:{}),
+  };
+}
+
 export class QualityManager {
   constructor({ store, assets, project, archiveSource, now = () => Date.now() }) {
     this.store = store;
@@ -242,22 +302,9 @@ export class QualityManager {
   }
 
   evaluateRows(rule, rows, { includeInvalidRowHashes = false } = {}) {
-    if(!Array.isArray(rows)||rows.some(row=>!row||typeof row!=='object'||Array.isArray(row)))throw fail(422,'质量检测需要实际对象行集合','QUALITY_ROWS_REQUIRED');
-    if(!rows.length)return {status:'NO_DATA',reasonCode:'QUALITY_NO_DATA',evaluatedCount:0,passedCount:0,failedCount:0,missingFieldCount:0,
-      passRate:null,...(includeInvalidRowHashes?{invalidRowHashes:[]}:{}),durationMs:0,actualExecution:true,fullLifecycleE2E:false};
-    const started = this.now(), invalid = this.#evaluate(rule, rows), passed = rows.length - invalid.length;
-    return {
-      status: invalid.length ? "FAILED" : "PASSED",
-      evaluatedCount: rows.length,
-      passedCount: passed,
-      failedCount: invalid.length,
-      passRate: rows.length ? Number((passed / rows.length).toFixed(4)) : 1,
-      ...(includeInvalidRowHashes ? { missingFieldCount:rows.filter(row=>!Object.hasOwn(row,rule.field)||row[rule.field]===undefined).length,
-        invalidRowHashes: invalid.slice(0, 10).map(index => stableHash(rows[index])) } : {}),
-      durationMs: this.now() - started,
-      actualExecution: true,
-      fullLifecycleE2E: false,
-    };
+    const started = this.now();
+    const outcome=qualityRowOutcome(rule, rows, { includeInvalidRowHashes, now:()=>this.now() });
+    return { ...outcome, durationMs:rows.length ? this.now()-started : 0, actualExecution:true, fullLifecycleE2E:false };
   }
 
   overview() {
@@ -367,52 +414,6 @@ export class QualityManager {
         ),
       };
     throw fail(400, "质量规则类型不支持", "INVALID_QUALITY_TYPE");
-  }
-
-  #evaluate(version, rows) {
-    const missing=row=>!Object.hasOwn(row,version.field)||row[version.field]===undefined;
-    if (version.type === "NOT_NULL")
-      return rows
-        .map((row, index) => (missing(row)||row[version.field] === null || row[version.field] === "" ? index : -1))
-        .filter((index) => index >= 0);
-    if (version.type === "UNIQUE") {
-      const seen = new Set(),
-        invalid = [];
-      rows.forEach((row, index) => {
-        if(missing(row)){invalid.push(index);return;}
-        const value = canonical(row[version.field]);
-        if (seen.has(value)) invalid.push(index);
-        else seen.add(value);
-      });
-      return invalid;
-    }
-    if (version.type === "VALUE_RANGE") {
-      const min = decimalCents(version.config.min, "最小值"),
-        max = decimalCents(version.config.max, "最大值");
-      return rows
-        .map((row, index) => {
-          try {
-            const value = decimalCents(row[version.field], "字段值");
-            return value < min || value > max ? index : -1;
-          } catch {
-            return index;
-          }
-        })
-        .filter((index) => index >= 0);
-    }
-    if (version.type === "ALLOWED_VALUES") {
-      const allowed = new Set(version.config.values);
-      return rows
-        .map((row, index) => (!missing(row)&&row[version.field]!==null&&allowed.has(String(row[version.field])) ? -1 : index))
-        .filter((index) => index >= 0);
-    }
-    const cutoff = this.now() - version.config.maxAgeSeconds * 1000;
-    return rows
-      .map((row, index) => {
-        const value = Date.parse(String(row[version.field]));
-        return Number.isNaN(value) || value < cutoff ? index : -1;
-      })
-      .filter((index) => index >= 0);
   }
 
   #basis(version,expected){
