@@ -1,4 +1,5 @@
-import {consumerDigest,sourceDigest,validateConsumerSource} from "./consumer-source.mjs";
+import {consumerCanonical,consumerDigest,sourceDigest,validateConsumerSource} from "./consumer-source.mjs";
+import {fundDapiContract} from "./fund-dapi-contract.mjs";
 
 const binding = ["packageId", "packageDigest", "reviewDigest", "sourceKind", "sourceAgentTaskId", "sourceRunId"];
 const pick = (row, keys) => Object.fromEntries(keys.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
@@ -17,12 +18,19 @@ export function validPublicationObservedCall(call) {
     typeof call.paginationComplete === "boolean";
 }
 
-function observedCall(entry, release, batch) {
-  const {call} = entry;
-  if (entry.status !== "VERIFIED" || call?.verified !== true || call.coverage !== undefined ||
-      entry.releaseId !== release.id || entry.sourceKind !== "AGENT" || entry.sourceRunIds?.length !== 1 ||
-      entry.sourceRunIds[0] !== batch.id || call.versionId !== entry.versionId ||
-      call.configHash !== entry.configHash || !uuid(call.callId)) return;
+function publicationCallSourceDigest(entry, release, batch) {
+  if (release.fundBusinessDate) {
+    const source = entry.source;
+    if (entry.call.independentResultVerified !== true || source?.engineClassification !== "ISOLATED_SPARK_RECEIPTS" ||
+        source.revisionId !== release.sourceRevisionId || source.developmentRunId !== release.sourceRunId ||
+        source.modelMode !== release.modelMode || !digest(source.resultDigest)) return;
+    return consumerDigest(consumerCanonical({
+      protocol:"shuduo-publication-fund-source/v1",contractId:fundDapiContract.id,scope:release.scope,taskId:release.sourceAgentTaskId,
+      releaseId:release.id,batchId:batch.id,packageDigest:release.packageDigest,businessDate:release.fundBusinessDate,
+      revisionId:release.sourceRevisionId,revisionHash:release.sourceCodeHash,developmentRunId:release.sourceRunId,
+      resultDigest:source.resultDigest,
+    }));
+  }
   let source;
   try { source = validateConsumerSource(entry.source); }
   catch { return; }
@@ -30,10 +38,21 @@ function observedCall(entry, release, batch) {
       source.releaseId !== release.id || source.packageDigest !== release.packageDigest || source.developmentRunId !== release.sourceRunId ||
       source.revisionId !== release.sourceRevisionId || source.revisionHash !== release.sourceCodeHash ||
       source.sourceReleaseRunId !== batch.id) return;
+  return sourceDigest(source);
+}
+
+function observedCall(entry, release, batch) {
+  const {call} = entry;
+  if (entry.status !== "VERIFIED" || call?.verified !== true || call.coverage !== undefined ||
+      entry.releaseId !== release.id || entry.sourceKind !== "AGENT" || entry.sourceRunIds?.length !== 1 ||
+      entry.sourceRunIds[0] !== batch.id || call.versionId !== entry.versionId ||
+      call.configHash !== entry.configHash || !uuid(call.callId)) return;
+  const verifiedSourceDigest = publicationCallSourceDigest(entry,release,batch);
+  if (!verifiedSourceDigest) return;
   const pages = entry.paginationCoverage;
   const saved = entry.savedPageCall ?? {...call,callIdDigest:consumerDigest(call.callId)};
   const result = {type:entry.serviceType,versionId:entry.versionId,applicationId:saved.applicationId,applicationStatus:saved.applicationStatus,
-    callIdDigest:saved.callIdDigest,sourceDigest:sourceDigest(source),rowsDigest:saved.resultHash,rowCount:saved.rowCount,finishedAt:saved.finishedAt,
+    callIdDigest:saved.callIdDigest,sourceDigest:verifiedSourceDigest,rowsDigest:saved.resultHash,rowCount:saved.rowCount,finishedAt:saved.finishedAt,
     paginationComplete:entry.paginationHistoryTruncated !== true && pages?.status === "COMPLETE" && pages.applicationId === saved.applicationId};
   if (validPublicationObservedCall(result) && Date.parse(batch.finishedAt) <= Date.parse(saved.finishedAt)) return result;
 }
@@ -41,6 +60,8 @@ function observedCall(entry, release, batch) {
 export async function publicationConsumptionObservation(history, loadBatch) {
   const {release,runs} = history;
   if (history.monitoringVerified !== true || release.scope !== "PRIVATE_CLOUD_TEST" || release.sourceKind !== "AGENT") return;
+  const fund = Boolean(release.fundBusinessDate);
+  const protocol = fund ? "shuduo-private-fund-agent-consumption/v1" : "shuduo-private-task-consumption/v1";
   const batches = [];
   for (const batch of runs) {
     let report;
@@ -48,7 +69,8 @@ export async function publicationConsumptionObservation(history, loadBatch) {
     catch (error) {
       if (![403,404,409,422,503].includes(error.status)) throw error;
     }
-    const aligned = report?.protocol === "shuduo-private-task-consumption/v1" && report.scope === release.scope &&
+    const aligned = report?.protocol === protocol && report.scope === release.scope &&
+      (!fund || report.outputContractId === fundDapiContract.id) &&
       report.taskId === release.sourceAgentTaskId && report.releaseId === release.id &&
       report.packageDigest === release.packageDigest && report.sourceReleaseRunId === batch.id && Array.isArray(report.services) && report.services.length <= 20;
     batches.push({batchId:batch.id,sequence:batch.sequence,
@@ -65,7 +87,7 @@ export function publicationHistoryExport(history, consumption) {
   return {
     readMode: "SAVED_HISTORY",
     monitoringVerified,
-    release: pick(release, [...binding, "id", "scope", "status", "health", "sourceRevisionId", "sourceCodeHash", "verificationId", "runCount"]),
+    release: pick(release, [...binding, "id", "scope", "status", "health", "sourceRevisionId", "sourceCodeHash", "verificationId", "runCount", "fundBusinessDate"]),
     runs: runs.map(run => ({
       ...pick(run, [...binding, "id", "releaseId", "sequence", "status", "schedulerTriggered", "durationMs", "triggeredAt", "finishedAt", "engine", "mainSqlExecuted"]),
       testSqlValidation: run.testSqlValidation && pick(run.testSqlValidation, ["passed"]),

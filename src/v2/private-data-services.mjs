@@ -259,7 +259,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     }
     if (task.fundPreparation) {
       if (!releaseId || releases.length!==1) throw fail(409,"基金消费须选择原发布和包","FUND_AGENT_CONSUMPTION_UNCONFIRMED");
-      return fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,
+      return fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,publicationAttachment,
         canReadService:item=>owned(a,item),privateSources:()=>store.list("release_run",project)
           .filter(run=>run.releaseId===releaseId).sort((a,b)=>a.sequence-b.sequence).map(run=>{
             const verified=source(run.id);sourceOwner(a,verified);
