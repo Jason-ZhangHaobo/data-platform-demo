@@ -89,6 +89,50 @@ test("an unknown Spark submission preserves both trigger sources on the same run
       spark:{runId:original.runId,submissionTriggers:["SIGNED_BACKGROUND_EVENT","OWNER_ADVANCE"]}},
   ]);
 });
+for(const maxEvents of [3,4])test(`replaying an interrupted Spark settlement preserves the ${maxEvents}-wake budget`,async t=>{
+  const f=fixture(t),task=await f.create();
+  await f.driver.enable(task.id,f.owner.id,{expectedVersion:task.version,maxEvents});
+  await f.driver.consume(f.events[0]);
+  await f.driver.consume(f.events[1]);
+  const runId=f.engine.get(task.id).runId;
+  await f.driver.consume(f.worker(task.id,"VALIDATION_FAILED"));
+  const settlement=f.events[2], rejectedResultSaved=Promise.withResolvers();
+  f.persist(async()=>{
+    const saved=f.engine.get(task.id);
+    if(saved.stage==="READY_FOR_MODEL" && saved.attempts[0]?.status==="VALIDATION_FAILED"){
+      rejectedResultSaved.resolve();
+      // Stop after saving the development checkpoint, before the dispatcher
+      // can record which boundary the original wake completed.
+      await new Promise(()=>{});
+    }
+  });
+  const lost=f.driver.consume(settlement);
+  await Promise.race([rejectedResultSaved.promise,lost.then(()=>assert.fail("Settlement should have been interrupted"))]);
+  const saved=f.engine.get(task.id);
+  assert.equal(saved.runId,runId);
+  assert.equal(saved.attempts.length,1);
+  f.later(120001);
+  f.restart();
+  f.persist(async()=>{});
+  const recovered=await f.driver.consume(settlement);
+  assert.equal(f.models,1);
+  assert.equal(f.submitted,1);
+  assert.equal(recovered.consumedEvents,3);
+  assert.deepEqual(f.engine.get(task.id),saved);
+  await f.driver.consume(settlement);
+  assert.equal(f.models,1);
+  assert.equal(f.events.length,maxEvents);
+  if(maxEvents===3){
+    assert.equal(recovered.status,"PAUSED");
+    assert.equal(recovered.code,"AGENT_BACKGROUND_EVENT_LIMIT");
+  }else{
+    assert.equal(recovered.status,"ACTIVE");
+    await f.driver.consume(f.events[3]);
+    assert.equal(f.models,2);
+    assert.equal(f.driver.status(task.id).consumedEvents,4);
+    assert.equal(f.engine.get(task.id).attempts.length,2);
+  }
+});
 test("reviewed original-task resume preserves reservations and counts; stale review and old wakes cannot run",async t=>{
   const f=fixture(t),task=await f.create();f.modelFault(new Error("SECRET_PROVIDER_DETAIL"));
   await f.driver.enable(task.id,f.owner.id,{expectedVersion:task.version});await f.driver.consume(f.events[0]);
