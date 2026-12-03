@@ -4,6 +4,7 @@ import {fundDapiContract} from "./fund-dapi-contract.mjs";
 const binding = ["packageId", "packageDigest", "reviewDigest", "sourceKind", "sourceAgentTaskId", "sourceRunId"];
 const pick = (row, keys) => Object.fromEntries(keys.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
 export const publicationConsumptionProtocol = "shuduo-publication-consumption-observation/v1";
+export const publicationAgentConsumptionProtocol = "shuduo-publication-agent-consumption-observation/v1";
 const uuid = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
@@ -50,11 +51,43 @@ function observedCall(entry, release, batch) {
   const verifiedSourceDigest = publicationCallSourceDigest(entry,release,batch);
   if (!verifiedSourceDigest) return;
   const pages = entry.paginationCoverage;
-  const saved = entry.savedPageCall ?? {...call,callIdDigest:consumerDigest(call.callId)};
+  const nativeCall = call.invocationChannel === "SIGNED_AGENT_CONSUMPTION"
+    ? entry.checkedCalls?.find(item=>item.invocationChannel==="BEARER_HTTP"&&item.rowCount>0) : call;
+  const saved = entry.savedPageCall ?? (nativeCall && {...nativeCall,callIdDigest:consumerDigest(nativeCall.callId)});
+  if (!saved) return;
   const result = {type:entry.serviceType,versionId:entry.versionId,applicationId:saved.applicationId,applicationStatus:saved.applicationStatus,
     callIdDigest:saved.callIdDigest,sourceDigest:verifiedSourceDigest,rowsDigest:saved.resultHash,rowCount:saved.rowCount,finishedAt:saved.finishedAt,
     paginationComplete:entry.paginationHistoryTruncated !== true && pages?.status === "COMPLETE" && pages.applicationId === saved.applicationId};
   if (validPublicationObservedCall(result) && Date.parse(batch.finishedAt) <= Date.parse(saved.finishedAt)) return result;
+}
+
+function observedFundAgentCalls(report,release,batch) {
+  const receipts=report.agentReceipts ?? [];
+  return receipts.flatMap(receipt=>{
+    const binding=receipt.sourceBinding;
+    if(receipt.state!=="COMPLETED"||receipt.agentInitiated!==true||receipt.externalSystemVerified!==false||!uuid(receipt.requestId)||
+      !uuid(receipt.applicationId)||binding?.taskId!==release.sourceAgentTaskId||binding?.releaseId!==release.id||
+      binding?.packageDigest!==release.packageDigest||binding?.sourceReleaseRunId!==batch.id||receipt.calls.length!==2) return [];
+    const entries=[];
+    const calls=receipt.calls.flatMap(call=>{
+      const versionId=call.type==="DAPI"?receipt.dapiVersionId:receipt.xapiVersionId;
+      const entry=report.services.find(value=>value.status==="VERIFIED"&&value.serviceType===call.type&&value.serviceId===call.serviceId&&
+        value.versionId===versionId&&call.versionId===versionId&&value.sourceRunIds?.length===1&&value.sourceRunIds[0]===batch.id);
+      const stored=entry?.checkedCalls?.find(value=>value.invocationChannel==="SIGNED_AGENT_CONSUMPTION"&&
+        value.applicationId===receipt.applicationId&&consumerDigest(value.callId)===call.callIdDigest&&
+        value.resultHash===call.rowsDigest&&value.rowCount===call.rowCount&&value.paginationUnit===call.paginationUnit);
+      const source=stored&&publicationCallSourceDigest(entry,release,batch);
+      if(!source || Date.parse(stored.finishedAt)<Date.parse(batch.finishedAt)) return [];
+      entries.push(entry);
+      return [{type:call.type,versionId,applicationStatus:stored.applicationStatus,callIdDigest:call.callIdDigest,
+        sourceDigest:source,rowsDigest:call.rowsDigest,rowCount:call.rowCount,paginationUnit:call.paginationUnit,
+        paginationDigest:call.paginationDigest,finishedAt:stored.finishedAt}];
+    });
+    if(calls.length!==2||calls[0].type!=="DAPI"||calls[1].type!=="XAPI"||!entries[1].fundExposureComposition||
+      !entries[1].sourceVersions.some(child=>child.versionId===calls[0].versionId)||
+      calls[0].applicationStatus!==calls[1].applicationStatus) return [];
+    return [{requestDigest:consumerDigest(receipt.requestId),applicationId:receipt.applicationId,calls}];
+  });
 }
 
 export async function publicationConsumptionObservation(history, loadBatch) {
@@ -62,7 +95,7 @@ export async function publicationConsumptionObservation(history, loadBatch) {
   if (history.monitoringVerified !== true || release.scope !== "PRIVATE_CLOUD_TEST" || release.sourceKind !== "AGENT") return;
   const fund = Boolean(release.fundBusinessDate);
   const protocol = fund ? "shuduo-private-fund-agent-consumption/v1" : "shuduo-private-task-consumption/v1";
-  const batches = [];
+  const batches = [], agentBatches = [];
   for (const batch of runs) {
     let report;
     try { report = await loadBatch(batch.id); }
@@ -73,16 +106,21 @@ export async function publicationConsumptionObservation(history, loadBatch) {
       (!fund || report.outputContractId === fundDapiContract.id) &&
       report.taskId === release.sourceAgentTaskId && report.releaseId === release.id &&
       report.packageDigest === release.packageDigest && report.sourceReleaseRunId === batch.id && Array.isArray(report.services) && report.services.length <= 20;
-    batches.push({batchId:batch.id,sequence:batch.sequence,
-      status:!aligned ? "UNAVAILABLE" : report.truncated ? "TRUNCATED" : "READ",
+    const status=!aligned ? "UNAVAILABLE" : report.truncated ? "TRUNCATED" : "READ";
+    batches.push({batchId:batch.id,sequence:batch.sequence,status,
       calls:aligned ? report.services.flatMap(entry => observedCall(entry,release,batch) ?? []) : []});
+    if(fund) agentBatches.push({batchId:batch.id,sequence:batch.sequence,
+      status:aligned&&report.agentConsumptionRequestsTruncated?"TRUNCATED":status,
+      delegations:aligned ? observedFundAgentCalls(report,release,batch) : []});
   }
-  return {protocol:publicationConsumptionProtocol,batches};
+  return {consumption:{protocol:publicationConsumptionProtocol,batches},
+    ...(agentBatches.some(batch=>batch.delegations.length>0)
+      ? {agentConsumption:{protocol:publicationAgentConsumptionProtocol,batches:agentBatches}} : {})};
 }
 
 // The saved-history reader has already verified the owner, approval, package,
 // batches and monitor records. Keep only the fields needed for offline comparison.
-export function publicationHistoryExport(history, consumption) {
+export function publicationHistoryExport(history, consumption, agentConsumption) {
   const { release, runs, alerts, events, monitoringVerified } = history;
   return {
     readMode: "SAVED_HISTORY",
@@ -99,5 +137,6 @@ export function publicationHistoryExport(history, consumption) {
     })),
     events: events.map(event => pick(event, ["id", "type", "status", "observedAt", "releaseId", "releaseRunId", "packageDigest"])),
     ...(consumption ? {consumption} : {}),
+    ...(agentConsumption ? {agentConsumption} : {}),
   };
 }

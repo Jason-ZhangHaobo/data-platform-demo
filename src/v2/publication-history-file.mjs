@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { cloudV3CheckpointCase } from "./cloud-v3-case-selection.mjs";
 import { readCheckpoint, stop, uuid } from "./live-lifecycle-checkpoint.mjs";
-import { publicationConsumptionProtocol, publicationHistoryExport, validPublicationObservedCall } from "./publication-history-export.mjs";
+import { publicationAgentConsumptionProtocol, publicationConsumptionProtocol, publicationHistoryExport, validPublicationObservedCall } from "./publication-history-export.mjs";
 import { publicationHistoryDownloadPath } from "./publication-request.mjs";
 
 const id = value => typeof value === "string" && uuid.test(value);
@@ -40,6 +40,43 @@ function compareConsumption(consumption, runs, saved, invalid) {
   });
 }
 
+function compareFundAgentConsumption(value,runs,external,invalid) {
+  const exact=(obj,keys)=>obj&&typeof obj==="object"&&Object.keys(obj).length===keys.length&&keys.every(key=>Object.hasOwn(obj,key));
+  if(!exact(value,["protocol","batches"])||value.protocol!==publicationAgentConsumptionProtocol||
+    !Array.isArray(value.batches)||value.batches.length!==2||!external) invalid();
+  const seen=new Set(external.batches.flatMap(batch=>batch.calls.map(call=>call.callIdDigest)));
+  const requests=new Set();
+  return value.batches.map((batch,index)=>{
+    const run=runs[index];
+    if(!exact(batch,["batchId","sequence","status","delegations"])||batch.batchId!==run.id||batch.sequence!==run.sequence||
+      !["READ","UNAVAILABLE","TRUNCATED"].includes(batch.status)||!Array.isArray(batch.delegations)||batch.delegations.length>20||
+      (batch.status==="UNAVAILABLE"&&batch.delegations.length)) invalid();
+    let matchedExternal=0;
+    for (const delegation of batch.delegations) {
+      if(!exact(delegation,["requestDigest","applicationId","calls"])||!digest(delegation.requestDigest)||
+        requests.has(delegation.requestDigest)||!id(delegation.applicationId)||!Array.isArray(delegation.calls)||delegation.calls.length!==2)invalid();
+      requests.add(delegation.requestDigest);
+      const [dapi,xapi]=delegation.calls;
+      for (const [i,call] of delegation.calls.entries()) {
+        if(!exact(call,["type","versionId","applicationStatus","callIdDigest","sourceDigest","rowsDigest","rowCount","paginationUnit","paginationDigest","finishedAt"])||
+          call.type!==(i===0?"DAPI":"XAPI")||call.paginationUnit!==(i===0?"FUND_EXPOSURE_ROWS":"PORTFOLIO_DATE_GROUPS")||
+          !id(call.versionId)||![call.callIdDigest,call.sourceDigest,call.rowsDigest,call.paginationDigest].every(digest)||
+          !["ACTIVE","REVOKED","EXPIRED"].includes(call.applicationStatus)||!Number.isInteger(call.rowCount)||
+          call.rowCount<1||call.rowCount>100||!instant(call.finishedAt)||!(time(run.finishedAt)<=time(call.finishedAt))||seen.has(call.callIdDigest))invalid();
+        seen.add(call.callIdDigest);
+      }
+      if(dapi.versionId===xapi.versionId||dapi.sourceDigest!==xapi.sourceDigest||dapi.applicationStatus!==xapi.applicationStatus||
+        !(time(dapi.finishedAt)<=time(xapi.finishedAt)))invalid();
+      if(batch.status==="READ"&&external.batches[index].status==="READ"&&dapi.applicationStatus==="REVOKED"&&
+        delegation.calls.every(call=>external.batches[index].calls.some(observed=>observed.type===call.type&&
+          observed.applicationId===delegation.applicationId&&observed.versionId===call.versionId&&
+          observed.sourceDigest===call.sourceDigest&&observed.applicationStatus==="REVOKED"&&observed.paginationComplete))) matchedExternal++;
+    }
+    return {sequence:run.sequence,status:batch.status,completedDelegations:batch.delegations.length,
+      sameApplicationAndVersionsWithCompleteExternalPagination:matchedExternal};
+  });
+}
+
 export function comparePublicationHistoryFile(checkpointPath, historyPath) {
   const { item } = cloudV3CheckpointCase(readCheckpoint(checkpointPath, { privateFile: true }).state);
   const publication = item.actions?.publication;
@@ -67,7 +104,7 @@ export function comparePublicationHistoryFile(checkpointPath, historyPath) {
 }
 
 function compareHistory(value, source, publication, savedConsumption, invalid) {
-  const { release, runs, alerts, events, monitoringVerified, consumption } = value ?? {};
+  const { release, runs, alerts, events, monitoringVerified, consumption, agentConsumption } = value ?? {};
   if (value?.readMode !== "SAVED_HISTORY" || !releaseStatuses.has(release?.status) ||
       Object.entries(source).some(([key, value]) => release[key] !== value) ||
       (monitoringVerified !== undefined && typeof monitoringVerified !== "boolean") ||
@@ -109,12 +146,15 @@ function compareHistory(value, source, publication, savedConsumption, invalid) {
   } else if (publication.monitoring) invalid();
   if (consumption !== undefined && monitoringVerified !== true) invalid();
   const consumptionBatches = consumption === undefined ? undefined : compareConsumption(consumption,ordered,savedConsumption,invalid);
+  if(agentConsumption!==undefined&&(!date(release.fundBusinessDate)||monitoringVerified!==true))invalid();
+  const agentBatches=agentConsumption===undefined?undefined:compareFundAgentConsumption(agentConsumption,ordered,consumption,invalid);
 
   return {
     releaseStatus: release.status,
     monitoring: monitoringVerified === true ? "MATCHED" : openAlerts || ordered.some(run => run.status === "FAILED") ? "NEEDS_ATTENTION" : "UNCONFIRMED",
     batches: ordered.map(({sequence,status,schedulerTriggered}) => ({sequence,status,schedulerTriggered})),
     ...(consumptionBatches ? {consumption:{scope:"OFFLINE_PLATFORM_OBSERVATION",batches:consumptionBatches}} : {}),
+    ...(agentBatches ? {agentConsumption:{scope:"OFFLINE_PLATFORM_OBSERVATION",batches:agentBatches}} : {}),
     openAlerts,
   };
 }
@@ -136,7 +176,7 @@ export async function readPublicationHistoryAttachment(client, taskId, selector)
   let attachment;
   try { attachment = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)); }
   catch { malformedAttachment(); }
-  const {release,runs,alerts,events,consumption} = attachment ?? {};
+  const {release,runs,alerts,events,consumption,agentConsumption} = attachment ?? {};
   if (![release?.packageId,release?.sourceRevisionId].every(id) ||
       ![release.reviewDigest,release.sourceCodeHash].every(digest) ||
       !["PENDING","OBSERVING","HEALTHY","CRITICAL","RECOVERED_WITH_FAILURE","STOPPED"].includes(release.health) ||
@@ -153,8 +193,9 @@ export async function readPublicationHistoryAttachment(client, taskId, selector)
   const source = { id:selector.releaseId,sourceAgentTaskId:taskId,sourceKind:"AGENT",scope:"PRIVATE_CLOUD_TEST",
     sourceRunId:selector.sourceRunId,packageDigest:selector.packageDigest,verificationId:selector.verificationId,runCount:2 };
   const batchIds = runs.map(run=>run.id);
-  compareHistory(attachment,source,{batchIds},undefined,malformedAttachment);
-  if (!isDeepStrictEqual(attachment,JSON.parse(JSON.stringify(publicationHistoryExport(attachment,consumption)))))
+  const {agentConsumption:verifiedAgentConsumption}=compareHistory(attachment,source,{batchIds},undefined,malformedAttachment);
+  if (!isDeepStrictEqual(attachment,JSON.parse(JSON.stringify(publicationHistoryExport(attachment,consumption,agentConsumption)))))
     malformedAttachment();
-  return {bytes,attachment,sha256:createHash("sha256").update(bytes).digest("hex")};
+  return {bytes,attachment,sha256:createHash("sha256").update(bytes).digest("hex"),
+    ...(verifiedAgentConsumption?{agentConsumption:verifiedAgentConsumption}:{})};
 }
