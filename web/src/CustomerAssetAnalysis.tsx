@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {customerAnalysisCsv,customerAnalysisSourceLabel,displayHoldingRatio} from './customer-analysis-csv';
+import {customerAnalysisCsv,customerAnalysisLabels,customerAnalysisSourceLabel,displayHoldingRatio} from './customer-analysis-csv';
 import {requestTextDownload} from './EvidenceDownload';
 import {readCustomerAssetAnalysis, type CustomerAssetAnalysis as Analysis} from '../../src/v2/customer-asset-analysis-client.mjs';
 import type {PublishedReportBinding} from '../../src/v2/published-report-request.mjs';
@@ -29,6 +29,7 @@ function AnalysisView({analysis,title,refresh,verify,fail}:{analysis:Analysis;ti
   const [customerKey,setCustomerKey]=useState(analysis.customers[0]?.customerKey??'');
   const customer=analysis.customers.find(item=>item.customerKey===customerKey);
   if(!customer)return <p role="status">当前顾问范围内没有可展示的客户。</p>;
+  const labels = customerAnalysisLabels(analysis.customers);
   async function download(){
     const ticket=++attempt.current;
     setSaving(true);setNotice('');
@@ -46,7 +47,7 @@ function AnalysisView({analysis,title,refresh,verify,fail}:{analysis:Analysis;ti
     <header className="wealth-analysis-head">
       <div><h3>{title}</h3><p>{analysis.source.businessDate} · 第 {analysis.source.sequence} 批 · {customerAnalysisSourceLabel(analysis.source)}</p></div>
       <label>客户<select aria-label="选择报表客户" value={customerKey} onChange={e=>{attempt.current++;setSaving(false);setNotice('');setCustomerKey(e.currentTarget.value);}}>
-        {analysis.customers.map((item,index)=><option key={item.customerKey} value={item.customerKey}>{item.clientLabel}{analysis.customers.some((other,at)=>at!==index&&other.clientLabel===item.clientLabel)?' · '+item.customerKey.slice(0,8):''}</option>)}
+        {analysis.customers.map(item=><option key={item.customerKey} value={item.customerKey}>{labels.get(item.customerKey)}</option>)}
       </select></label>
       <button type="button" className="button" disabled={saving} onClick={()=>void download()}>{saving?'正在核对原报表…':'导出所选客户 CSV'}</button>
     </header>

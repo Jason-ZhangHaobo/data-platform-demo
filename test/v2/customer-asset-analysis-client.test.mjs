@@ -72,6 +72,34 @@ test('incremental report source evidence and CSV display the confirmed retained 
     await assert.rejects(checkedCustomerAssetAnalysis(signed({...receipt,source}),expected));
 });
 
+test('colliding masked customers export separate numbers and only their own five indicators', async()=>{
+  const { customerAnalysisCsv, customerAnalysisLabels } = await import('../../web/src/customer-analysis-csv.ts');
+  const receipt = fixture(), first = receipt.customers[0];
+  const second = {
+    ...first, customerKey:'f'.repeat(8)+'e'.repeat(56), totalAssets:'7.25', holdingMarketValue:'6.25',
+    availableCash:'1.00', securityCount:1,
+    assetClasses:[{label:'债券',marketValue:'6.25',ratio:'1.000000'}],
+    industries:[{label:'公共事业',marketValue:'6.25',ratio:'1.000000'}],
+  };
+  const verified = await checkedCustomerAssetAnalysis(signed({...receipt,customers:[first,second]}),{
+    requestId:receipt.report.requestId,
+  });
+  const one = customerAnalysisCsv(verified,first.customerKey,verified.digest);
+  const two = customerAnalysisCsv(verified,second.customerKey,verified.digest);
+  assert.match(one.content,/CLI\*\*\*001（1）,2026-09-10,客户总资产,,5\.00/);
+  assert.match(two.content,/CLI\*\*\*001（2）,2026-09-10,客户总资产,,7\.25/);
+  assert.notEqual(one.name,two.name);
+  assert.doesNotMatch(one.content,/7\.25|公共事业|ffffffff/);
+  assert.doesNotMatch(two.content,/5\.00|金融|ffffffff/);
+  const labels = customerAnalysisLabels(verified.customers);
+  assert.deepEqual([...labels],[[first.customerKey,'CLI***001（1）'],[second.customerKey,'CLI***001（2）']]);
+  assert.deepEqual(verified.customers.map(item=>item.clientLabel),['CLI***001','CLI***001']);
+  assert.throws(()=>customerAnalysisCsv(verified,second.customerKey,receipt.digest),/依据已变化/);
+  const single = customerAnalysisCsv(receipt,first.customerKey,receipt.digest);
+  assert.match(single.content,/CLI\*\*\*001,2026-09-10,客户总资产,,5\.00/);
+  assert.ok(single.name.endsWith('-ffffffff.csv'));
+});
+
 test('the materialized cash-only report binds the original change state and exports no holding ratio',async()=>{
   const {customerAnalysisCsv}=await import('../../web/src/customer-analysis-csv.ts');
   const value=fixture(),expected={requestId:value.report.requestId};
