@@ -99,7 +99,7 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
   rows = [
     { ...first, kind: "manual_delivery_task", job_status: "RUNNING", remote_kind: "OBJECT" },
     { ...first, kind: "agent_tick", tick_result_kind: null, tick_result_state: null, tick_finished_kind: null, tick_finished_at: null },
-    { ...first, kind: "agent_tick", tick_result_kind: "OBJECT", tick_result_state: "ADVANCED", tick_finished_kind: "INTEGER", tick_finished_at: "900" },
+    { ...first, kind: "agent_tick", tick_result_kind: "OBJECT", tick_result_state: "ADVANCED", tick_finished_kind: "UNSIGNED INTEGER", tick_finished_at: "1796316000000" },
     { ...first, kind: "service_call", call_outcome: "PENDING" },
   ];
   const admitted = await observed();

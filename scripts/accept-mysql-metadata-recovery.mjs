@@ -196,6 +196,7 @@ export async function verifyMysqlWriterInventory() {
       ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
       ["manual_delivery_task", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic rehearsal data" } }],
       ["agent", { stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
+      ["agent_background", { status: "ACTIVE", expiresAt: Date.now() + 60000 }],
       ["agent_tick", { startedAt: Date.now() }],
       ["agent_tick", { finishedAt: Date.now(), result: { state: "ADVANCED" } }],
       ["service_call", { outcome: "PENDING" }],
@@ -209,6 +210,7 @@ export async function verifyMysqlWriterInventory() {
     assert.equal(pendingWriters.scheduledBatches, 1);
     assert.equal(pendingWriters.pending.remoteResults, 2);
     assert.equal(pendingWriters.pending.modelResults, 1);
+    assert.equal(pendingWriters.pending.activeBackgroundGrants, 1);
     assert.equal(pendingWriters.pending.dispatchTicks, 1);
     assert.equal(pendingWriters.pending.serviceCalls, 1);
     assert.doesNotMatch(JSON.stringify(pendingWriters), /synthetic|signedBody/);

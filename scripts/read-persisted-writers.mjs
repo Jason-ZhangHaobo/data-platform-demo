@@ -7,6 +7,8 @@ const rowLimit = 4096;
 const protocol = "shuduo-persisted-writer-evidence/v1";
 const scope = "PERSISTED_METADATA_ONLY";
 const unconfirmed = reason => ({ protocol, scope, status: "UNCONFIRMED", reason });
+const numericTimestampTypes = ["INTEGER", "UNSIGNED INTEGER", "DOUBLE"];
+const sqlTimestampTypes = numericTimestampTypes.map(type => "'" + type + "'").join(",");
 
 // The project row provides one committed snapshot. JSON_TABLE leaves business
 // data, authentication records, requests and signed payloads in the database.
@@ -26,9 +28,9 @@ const query = `
     JSON_TYPE(JSON_EXTRACT(d.record_json, '$.result')) AS tick_result_kind,
     LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.result.state')), 80) AS tick_result_state,
     JSON_TYPE(JSON_EXTRACT(d.record_json, '$.finishedAt')) AS tick_finished_kind,
-    CASE WHEN d.kind = 'agent_tick' AND JSON_TYPE(JSON_EXTRACT(d.record_json, '$.finishedAt')) IN ('INTEGER','DOUBLE')
+    CASE WHEN d.kind = 'agent_tick' AND JSON_TYPE(JSON_EXTRACT(d.record_json, '$.finishedAt')) IN (${sqlTimestampTypes})
       THEN JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.finishedAt')) END AS tick_finished_at,
-    CASE WHEN JSON_TYPE(JSON_EXTRACT(d.record_json, '$.expiresAt')) IN ('INTEGER','DOUBLE')
+    CASE WHEN JSON_TYPE(JSON_EXTRACT(d.record_json, '$.expiresAt')) IN (${sqlTimestampTypes})
       THEN JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.expiresAt')) END AS expires_at,
     JSON_TYPE(JSON_EXTRACT(d.record_json, '$.remoteSubmission')) AS remote_kind,
     JSON_TYPE(JSON_EXTRACT(d.record_json, '$.resultUnknown')) AS unknown_kind,
@@ -68,7 +70,7 @@ export async function readPersistedWriters(connection) {
         ![null, "NULL", "OBJECT"].includes(row.remote_kind) ||
         ![null, "NULL", "BOOLEAN"].includes(row.unknown_kind)) return unconfirmed("METADATA_RECORD_UNCONFIRMED");
     if (row.kind === "agent_tick" && (![null, "OBJECT"].includes(row.tick_result_kind) ||
-        ![null, "INTEGER", "DOUBLE"].includes(row.tick_finished_kind))) return unconfirmed("METADATA_RECORD_UNCONFIRMED");
+        (row.tick_finished_kind !== null && !numericTimestampTypes.includes(row.tick_finished_kind)))) return unconfirmed("METADATA_RECORD_UNCONFIRMED");
     records.get(row.kind).push({
       status: row.job_status, stage: row.job_stage, state: row.signed_state,
       expiresAt: row.expires_at === null ? undefined : Number(row.expires_at),
