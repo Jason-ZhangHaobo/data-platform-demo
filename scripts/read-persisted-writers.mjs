@@ -2,17 +2,29 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import { PROJECT } from "../src/v2/request-scope.mjs";
-import { persistedWriteRecords, rollbackRecordKinds as kinds, settledServiceCallOutcomes } from "../src/v2/rollback-write-records.mjs";
+import {
+  modelRecordKinds, persistedWriteRecords, remoteRecordKinds, rollbackRecordKinds as kinds,
+  settledRemoteJobStatuses, settledServiceCallOutcomes,
+} from "../src/v2/rollback-write-records.mjs";
 const rowLimit = 4096;
 const protocol = "shuduo-persisted-writer-evidence/v1";
 const scope = "PERSISTED_METADATA_ONLY";
 const unconfirmed = reason => ({ protocol, scope, status: "UNCONFIRMED", reason });
 const numericTimestampTypes = ["INTEGER", "UNSIGNED INTEGER", "DOUBLE"];
-const sqlTimestampTypes = numericTimestampTypes.map(type => "'" + type + "'").join(",");
+const sqlList = values => values.map(value => "'" + value + "'").join(",");
+const sqlTimestampTypes = sqlList(numericTimestampTypes);
+const recordField = field => `JSON_EXTRACT(d.record_json, '$.${field}')`;
+const recordValue = field => `CAST(JSON_UNQUOTE(${recordField(field)}) AS BINARY)`;
+const fieldType = field => `JSON_TYPE(${recordField(field)})`;
+const jobStatus = recordValue("status"), jobStage = recordValue("stage");
+const settledStage = `(${recordField("stage")} IS NULL OR ${fieldType("stage")} = 'NULL'
+  OR ${jobStage} = 'COMPLETED' OR ${jobStage} = ${jobStatus})`;
+const settledStatuses = sqlList(settledRemoteJobStatuses);
 
 // The project row provides one committed snapshot. JSON_TABLE leaves business
 // data, authentication records, requests and signed payloads in the database.
-// Completed, well-formed query records do not consume the bounded pending scan.
+// Keep ambiguous records in the bounded scan. Settled calls and known terminal
+// jobs with no unresolved result do not crowd out current writer evidence.
 const query = `
   SELECT /*+ MAX_EXECUTION_TIME(5000) */
     s.revision, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS observed_at_ms,
@@ -40,11 +52,20 @@ const query = `
     kind VARCHAR(100) PATH '$.kind' ERROR ON EMPTY ERROR ON ERROR,
     project VARCHAR(100) PATH '$.project' ERROR ON EMPTY ERROR ON ERROR,
     record_json LONGTEXT PATH '$.data' ERROR ON EMPTY ERROR ON ERROR
-  )) AS d ON d.kind IN (${kinds.map(kind => "'" + kind + "'").join(",")})
-    AND CASE WHEN CAST(d.kind AS BINARY) = 'service_call' AND CAST(d.project AS BINARY) = CAST(s.project_id AS BINARY)
+  )) AS d ON d.kind IN (${sqlList(kinds)})
+    AND CASE WHEN CAST(d.project AS BINARY) = CAST(s.project_id AS BINARY)
       AND JSON_TYPE(d.record_json) = 'OBJECT'
-      THEN NOT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.outcome')) AS BINARY)
-        IN (${settledServiceCallOutcomes.map(outcome => "'" + outcome + "'").join(",")}), FALSE)
+      AND (${recordField("remoteSubmission")} IS NULL OR ${fieldType("remoteSubmission")} IN ('NULL','OBJECT'))
+      AND (${recordField("resultUnknown")} IS NULL OR ${fieldType("resultUnknown")} = 'NULL'
+        OR (${fieldType("resultUnknown")} = 'BOOLEAN' AND ${recordValue("resultUnknown")} = 'false'))
+      THEN NOT COALESCE(
+        (CAST(d.kind AS BINARY) = 'service_call' AND ${recordValue("outcome")} IN (${sqlList(settledServiceCallOutcomes)}))
+        OR (CAST(d.kind AS BINARY) IN (${sqlList(remoteRecordKinds)})
+          AND ${jobStatus} IN (${settledStatuses}) AND ${settledStage})
+        OR (CAST(d.kind AS BINARY) IN (${sqlList(modelRecordKinds)})
+          AND ${jobStatus} IN (${settledStatuses},'APPLIED') AND ${settledStage}),
+        FALSE
+      )
       ELSE TRUE END
   WHERE s.project_id = ?
   LIMIT ${rowLimit + 1}

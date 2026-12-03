@@ -1,5 +1,6 @@
 const protocol = "shuduo-rollback-write-records/v1";
-const completedJobs = new Set(["SUCCEEDED", "FAILED", "VALIDATION_FAILED", "CANCELLED"]);
+export const settledRemoteJobStatuses = Object.freeze(["SUCCEEDED", "FAILED", "VALIDATION_FAILED", "CANCELLED"]);
+const completedJobs = new Set(settledRemoteJobStatuses);
 const incompleteJobs = new Set(["QUEUED", "RUNNING", "CANCELLING", "INTERRUPTED", "SCHEDULED"]);
 const pendingModelStages = new Set(["MODEL_IN_FLIGHT", "MODEL_OUTCOME_UNKNOWN"]);
 const inactiveGrants = new Set(["CANCELLED", "EXPIRED", "PAUSED", "NEEDS_CONFIRMATION", "COMPLETED"]);
@@ -11,8 +12,8 @@ const completedSignedWakes = {
   rehearsal_wake: "BATCH_RESERVED",
   agent_consumption_wake: "COMPLETED",
 };
-const modelRecordKinds = ["agent", "service_agent_plan"];
-const remoteRecordKinds = ["run", "agent_delivery_task", "manual_delivery_task", "release_run"];
+export const modelRecordKinds = Object.freeze(["agent", "service_agent_plan"]);
+export const remoteRecordKinds = Object.freeze(["run", "agent_delivery_task", "manual_delivery_task", "release_run"]);
 export const rollbackRecordKinds = Object.freeze([
   "agent_background", "agent_wake", "agent_tick", "cloud_release_tick", "service_call", ...Object.keys(completedSignedWakes),
   ...modelRecordKinds, ...remoteRecordKinds,
