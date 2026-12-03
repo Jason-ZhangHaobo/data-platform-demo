@@ -159,9 +159,17 @@ test("archived window contracts measure UTC freshness only with complete window 
     };
     let rows = [{ window_start_utc: "2026-09-10 14:59:50" }, { window_start_utc: "2026-09-10 15:00:00" }];
     let now = Date.parse("2026-09-10T15:00:30.000Z");
+    let sourceAvailable = true;
+    function requireArchive() {
+      if (!sourceAvailable) throw Object.assign(Error("窗口归档未确认"), { code: "ASSET_NOT_FOUND" });
+    }
     const manager = new DataContractManager({
       store, project: PROJECT, now: () => now,
-      assets: { detail: () => asset, executionRows: () => ({asset, rows}), impact: () => ({ downstream: [], edges: [] }) },
+      assets: {
+        detail: () => { requireArchive(); return asset; },
+        executionRows: () => ({asset, rows}),
+        impact: () => { requireArchive(); return { downstream: [], edges: [] }; },
+      },
     });
     const contract = manager.create({
       name: "实时窗口契约", code: "stream_windows_contract", assetId: asset.id, owner: "虚构负责人",
@@ -190,6 +198,16 @@ test("archived window contracts measure UTC freshness only with complete window 
     const future = manager.check(contract.id).check;
     assert.equal(future.status, "FAILED");
     assert.equal(future.freshnessClockSkewDetected, true);
+
+    sourceAvailable = false;
+    assert.throws(() => manager.check(contract.id), { code: "ASSET_NOT_FOUND" });
+    const [retained] = manager.list();
+    assert.equal(retained.impact.sourceStatus, "UNAVAILABLE");
+    assert.equal(retained.checks.length, 4);
+    assert.ok(retained.checks.some(check => check.id === fresh.id && check.status === "PASSED"));
+    assert.equal(manager.agentContext()[0].latestCheck, undefined);
+    sourceAvailable = true;
+    assert.equal(manager.detail(contract.id).impact.sourceStatus, undefined);
   } finally {
     store.close();
   }

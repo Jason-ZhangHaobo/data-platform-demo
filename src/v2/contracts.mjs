@@ -169,6 +169,13 @@ export class DataContractManager {
       alerts = this.store
         .list("data_contract_alert", this.project)
         .filter((item) => item.contractId === contract.id);
+    let impact;
+    try {
+      impact = this.#impact(contract.assetId);
+    } catch (error) {
+      if (error.code !== "ASSET_NOT_FOUND" || !contract.assetId.startsWith("stream-window:")) throw error;
+      impact = { sourceStatus: "UNAVAILABLE", downstream: [], edgeCount: 0, derivation: "VERSION_BINDINGS" };
+    }
     return {
       ...contract,
       currentVersion: versions.find(
@@ -178,7 +185,7 @@ export class DataContractManager {
       assessments,
       checks,
       alerts,
-      impact: this.#impact(contract.assetId),
+      impact,
     };
   }
 
@@ -487,14 +494,14 @@ export class DataContractManager {
         type,
         nullable,
       })),
-      latestCheck: contract.checks[0]
+      latestCheck: contract.impact.sourceStatus !== "UNAVAILABLE" && contract.checks[0]
         ? {
             status: contract.checks[0].status,
             missing: contract.checks[0].missing,
             typeMismatch: contract.checks[0].typeMismatch,
           }
         : undefined,
-      downstreamCount: contract.impact.downstream.length,
+      downstreamCount: contract.impact.sourceStatus === "UNAVAILABLE" ? undefined : contract.impact.downstream.length,
     }));
   }
 

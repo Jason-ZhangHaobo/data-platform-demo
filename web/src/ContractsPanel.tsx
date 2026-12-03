@@ -82,6 +82,7 @@ type Contract = {
   checks: ContractCheck[];
   alerts: { id: string; status: string; affectedFields: string[] }[];
   impact: {
+    sourceStatus?: "UNAVAILABLE";
     downstream: { id: string; name: string; kind: string; status: string }[];
     edgeCount: number;
     derivation: string;
@@ -302,9 +303,10 @@ export function ContractsPanel({
             <label>当前契约<select value={selected.id} onChange={(event) => { setSelectedId(event.target.value); setAssessment(undefined); }}>{relevant.map((contract) => <option key={contract.id} value={contract.id}>{contract.name} · V{contract.currentVersion.versionNumber}</option>)}</select></label>
             <div><span className="status-pill succeeded">{selected.compatibility}</span><code>{selected.currentVersion.schemaHash.slice(0, 12)}</code></div>
             <div><strong>{selected.currentVersion.fields.length}</strong><span>字段</span></div>
-            <div><strong>{selected.impact.downstream.length}</strong><span>下游资产</span></div>
+            <div><strong>{selected.impact.sourceStatus === "UNAVAILABLE" ? "待核对" : selected.impact.downstream.length}</strong><span>下游资产</span></div>
             <button className="button" onClick={check} disabled={!canWrite || !!busy}>{busy === "check" ? <LoaderCircle className="spin" size={14} /> : <FileCheck2 size={14} />}实际检查</button>
           </div>
+          {selected.impact.sourceStatus === "UNAVAILABLE" && <p role="status">当前窗口归档待核对，以下为上次检查回执。</p>}
           {latestCheck && <div className={`contract-check-v2 ${latestCheck.status.toLowerCase()}`}><span>{latestCheck.status === "PASSED" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}{latestCheck.status}</span><p>元数据：实际 · 数据行：{latestCheck.actualRows ? `${latestCheck.evaluatedRows}行` : "当前不可用"} · 行通过率 {latestCheck.rowPassRate === undefined ? "未测" : `${(latestCheck.rowPassRate * 100).toFixed(1)}% / ${(latestCheck.minPassRate * 100).toFixed(1)}%`} · {latestCheck.freshnessBasis === "WINDOW_START_UTC" ? "最新窗口时效" : "新鲜度"} {latestCheck.freshnessMeasured ? `${latestCheck.freshnessSeconds}s / ${latestCheck.maxFreshnessSeconds}s` : "未测"} · 缺字段 {latestCheck.missing.length} · 类型错误 {latestCheck.typeMismatch.length} · 空值违约 {latestCheck.nullViolations.length}</p></div>}
           <div className="contract-change-v2">
             <div className="contract-change-fields-v2">
