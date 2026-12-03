@@ -1052,17 +1052,18 @@ export class DataServiceManager {
     return this.#invokeAuthorized(service,this.#authorize(authorization,service.id),this.#version(service.publishedVersionId),input,{assertAccess,ingress});
   }
 
-  async invokeDelegated({serviceId,versionId,applicationId},input,{assertAccess,assertResult,delegation}) {
+  async invokeDelegated({serviceId,versionId,applicationId},input,{assertAccess,assertResult,delegation,onSuccessfulCall}) {
     const service=this.#service(serviceId),version=this.#version(versionId),app=this.store.get('service_app',applicationId,this.project);
     if(this.scope!=='PRIVATE_CLOUD_TEST'||service.status!=='PUBLISHED'||service.publishedVersionId!==versionId||version.serviceId!==serviceId||
        !app||app.scope!==this.scope||app.status!=='ACTIVE'||!(Date.parse(app.expiresAt)>this.now())||!app.serviceIds.includes(serviceId)||
        Object.hasOwn(app,'customerAccess')||!app.issuanceEvidence||typeof assertAccess!=='function'||typeof assertResult!=='function'||
+       (onSuccessfulCall!==undefined&&typeof onSuccessfulCall!=='function')||
        !delegation||Object.keys(delegation).length!==3||!['wakeId','stepId','requestId'].every(key=>typeof delegation[key]==='string'&&/^[a-f0-9-]{36}$/.test(delegation[key])))
       throw fail(403,'原授权应用或发布版本已变化','AGENT_CONSUMPTION_GRANT_INVALID');
-    return this.#invokeAuthorized(service,app,version,input,{assertAccess,assertResult,delegation});
+    return this.#invokeAuthorized(service,app,version,input,{assertAccess,assertResult,delegation,onSuccessfulCall});
   }
 
-  async #invokeAuthorized(service,app,version,input,{assertAccess,ingress,assertResult,delegation}) {
+  async #invokeAuthorized(service,app,version,input,{assertAccess,ingress,assertResult,delegation,onSuccessfulCall}) {
     const access = Object.hasOwn(app, "customerAccess") ? normalizeCustomerAccess(app.customerAccess) : undefined;
     let query = queryFor(version.outputContractId, input);
     const
@@ -1114,7 +1115,7 @@ export class DataServiceManager {
       assertCurrentGrant();
       const response = access ? customerResponse(version, result, access) : result;
       if (assertResult) assertResult(response);
-      const call = this.#callLog(service, version, app, query, started, {
+      const successfulOutcome = {
           outcome: "SUCCEEDED",
           statusCode: 200,
           rowCount: response.data.length,
@@ -1127,7 +1128,12 @@ export class DataServiceManager {
             queryDigest:consumerWireQueryDigest(input),parametersDigest:consumerParametersDigest(query),paginationDigest:serviceHash(response.pagination),
             ...(app.issuanceEvidence?{issuanceDigest:serviceHash(app.issuanceEvidence)}:{})}}:{}),
           ...(isSync(version) ? { sourceEvidenceHash: serviceHash(version.sourceEvidence), paginationHash: serviceHash(response.pagination) } : {}),
-        }, admitted);
+      };
+      const call = onSuccessfulCall ? this.store.transaction(() => {
+        const saved = this.#callLog(service, version, app, query, started, successfulOutcome, admitted);
+        onSuccessfulCall();
+        return saved;
+      }) : this.#callLog(service, version, app, query, started, successfulOutcome, admitted);
       return {
         ...response,
         ...(access ? { customerAccess: { maskedFields: access.maskedFields } } : {}),

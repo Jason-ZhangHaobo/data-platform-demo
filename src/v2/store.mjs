@@ -68,9 +68,20 @@ export class MetadataStore {
     const row = this.db.prepare("SELECT result_id, signature FROM idempotency WHERE key=?").get(key);
     return signature === undefined || row?.signature === signature ? row?.result_id : undefined;
   }
-  deduplicate(key, signature, create) {
+  // Keep the entire metadata mutation synchronous so observers see one commit.
+  transaction(write) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const result = write();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  deduplicate(key, signature, create) {
+    return this.transaction(() => {
       const prior = this.db
         .prepare("SELECT * FROM idempotency WHERE key=?")
         .get(key);
@@ -79,19 +90,14 @@ export class MetadataStore {
           throw Object.assign(new Error("相同幂等键不能用于不同请求"), {
             status: 409,
           });
-        this.db.exec("COMMIT");
         return { id: prior.result_id, replayed: true };
       }
       const item = create();
       this.db
         .prepare("INSERT INTO idempotency VALUES(?,?,?)")
         .run(key, signature, item.id);
-      this.db.exec("COMMIT");
       return { id: item.id, replayed: false };
-    } catch (e) {
-      if (this.db.isTransaction) this.db.exec("ROLLBACK");
-      throw e;
-    }
+    });
   }
   interruptPending(project, { preserveDurableReleaseRuns = false } = {}) {
     for (const kind of [

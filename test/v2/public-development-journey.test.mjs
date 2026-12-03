@@ -887,7 +887,14 @@ async function consumeOriginalBatch(f,cli,{taskId,releaseId,packageDigest,batchI
     assert.deepEqual(partial.body.calls.map(call=>call.type),['DAPI']);
     assert.equal(partial.body.agentInitiated,false);
     await f.restart();
-    assert.equal((await f.privateCall(wake)).body.state,'COMPLETED');
+    f.loseConsumption();
+    assert.equal((await f.privateCall(wake)).status,500);
+    await f.restart();
+    const afterLostCompletion=await f.call(receiptPath);
+    assert.equal(afterLostCompletion.status,200);
+    assert.equal(afterLostCompletion.body.state,'COMPLETED');
+    assert.deepEqual(afterLostCompletion.body.calls.map(call=>call.type),['DAPI','XAPI']);
+    assert.equal(afterLostCompletion.body.calls[0].callIdDigest,partial.body.calls[0].callIdDigest);
     assert.equal((await f.privateCall(wake)).body.state,'REPLAYED');
     const completed=await f.call(receiptPath);
     assert.equal(completed.status,200,completed.body.message);
