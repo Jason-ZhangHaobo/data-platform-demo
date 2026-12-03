@@ -15,6 +15,7 @@ import {syntheticSqlRequirement} from './fixtures/sql-requirement.mjs';
 import {verifiedSqlRequirementReport} from '../../src/v2/sql-requirements.mjs';
 import {readSqlClarificationSource} from '../../src/v2/sql-clarification.mjs';
 import {liveEvidenceProvenance} from '../../src/v2/live-lifecycle-provenance.mjs';
+import { createRequestLane } from "../../src/v2/request-lane.mjs";
 
 function setup(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), "shuduo-durable-agent-")), path = join(dir, "metadata.sqlite");
@@ -40,6 +41,7 @@ function setup(t, overrides = {}) {
   const build = () => createDurableSqlAgent({ store, project: PROJECT, runner, generator,
     persist: async () => { if (persistFault) await persistFault(store); }, getContext, contextIds,
     ...(overrides.resolveValidationFamily?{resolveValidationFamily:overrides.resolveValidationFamily}:{}),
+    waitForModel: overrides.waitForModel,
     contractId: validationContractId, tokenBudget: overrides.tokenBudget ?? 300, requestTokenLimit: 100, modelLeaseMs: overrides.modelLeaseMs ?? 1000,
     now: () => clock, assertRunBudget: () => { counts.budget++; } });
   let engine = build();
@@ -408,6 +410,54 @@ test("model watchdog returns an explicit unknown result without automatically re
     getContext, contextIds, contractId: validationContractId });
   const syncTask = await sync.create({ message: "同步错误测试", currentSql: referenceSql, contextId: "holdings-t1", actorId: "owner", idempotencyKey: "sync-failure" });
   assert.equal((await sync.advance(syncTask.id, { expectedVersion: syncTask.version })).stage, "MODEL_OUTCOME_UNKNOWN");
+});
+
+test("a model response received before its lease expires settles after waiting for the metadata lane", async t => {
+  const lane = createRequestLane(), provider = Promise.withResolvers(), started = Promise.withResolvers();
+  const responseReceived = Promise.withResolvers(), inspect = Promise.withResolvers();
+  const f = setup(t, {
+    generator: async () => { started.resolve(); return provider.promise; },
+    waitForModel: start => lane.waitForProvider(async () => {
+      const result = await start();
+      responseReceived.resolve();
+      return result;
+    }),
+  });
+  const task = await f.create();
+  const generating = lane.run(() => f.advance(task.id));
+  await started.promise;
+  const competing = lane.run(async () => {
+    await inspect.promise;
+    await assert.rejects(f.advance(task.id, { confirmModelRetry: true }), { code: "AGENT_STEP_BUSY" });
+    assert.equal(f.store.list("revision", PROJECT).length, 0);
+    assert.equal(f.counts.model, 1);
+  });
+  provider.resolve(f.generated);
+  await responseReceived.promise;
+  const receivedAt = Date.parse(f.engine.get(task.id).attempts[0].startedAt);
+  f.later(1100);
+  inspect.resolve();
+  await competing;
+  const settled = await generating;
+  assert.equal(settled.stage, "READY_FOR_RUN");
+  assert.equal(settled.usedTokens, 20);
+  assert.equal(Date.parse(settled.attempts[0].modelFinishedAt), receivedAt);
+  assert.equal(f.store.list("revision", PROJECT).length, 1);
+  f.restart();
+  assert.equal(f.engine.get(task.id).revisionId, settled.revisionId);
+  assert.deepEqual(f.counts, { model: 1, jobs: 0, budget: 0 });
+});
+
+test("a model result first received after its deadline cannot create a revision", async t => {
+  const f = setup(t, {
+    generator: async () => { f.later(1100); return f.generated; },
+  });
+  const task = await f.create();
+  const settled = await f.advance(task.id);
+  assert.equal(settled.stage, "MODEL_OUTCOME_UNKNOWN");
+  assert.equal(settled.usedTokens, 100);
+  assert.equal(f.store.list("revision", PROJECT).length, 0);
+  assert.deepEqual(f.counts, { model: 1, jobs: 0, budget: 0 });
 });
 
 test("budget exhaustion and context drift cannot start extra model or Spark work", async t => {
