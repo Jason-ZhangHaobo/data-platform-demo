@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import React from "react";
 import {renderToStaticMarkup} from "react-dom/server";
 import ts from "typescript";
-import {readOpsPublication} from "../../web/src/ops-publication.ts";
+import {publicationMonitorHref, readOpsPublication} from "../../web/src/ops-publication.ts";
 
 const componentUrl=new URL("../../web/src/OpsPublicationPanel.tsx",import.meta.url);
 let compiled=ts.transpileModule(readFileSync(componentUrl,"utf8"),{compilerOptions:{
@@ -14,7 +14,7 @@ for(const name of ["react","react/jsx-runtime","lucide-react"])
   compiled=compiled.replaceAll(`from "${name}"`,`from ${JSON.stringify(import.meta.resolve(name))}`);
 for(const name of ["ops-publication","publication-read"])
   compiled=compiled.replaceAll(`from "./${name}"`,`from ${JSON.stringify(new URL(`./${name}.ts`,componentUrl).href)}`);
-const {OpsPublicationBatches}=await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
+const {OpsPublicationBatches,OpsPublicationPanel}=await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
 
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
 const target={taskId:id(1),releaseId:id(2),revisionId:id(3),firstBatchId:id(4),secondBatchId:id(5),
@@ -61,4 +61,23 @@ test("an unconfirmed schedule and a failed Worker retain their read-only labels"
   assert.match(rows[1],/暂无可用操作/);
   assert.doesNotMatch(html,/release_batch=|reportBatchId=/);
   assert.doesNotMatch(rows[1],/<button|未触发/);
+});
+
+test("the saved-publication entry prompts the guest to sign in and preserves an incomplete task link",()=>{
+  const page=(href,access="sign-in")=>{
+    globalThis.window={location:{href:"https://preview.invalid"+href}};
+    try {
+      return renderToStaticMarkup(React.createElement(OpsPublicationPanel,{
+        agent:true, access, api:()=>assert.fail("render must not read private records"),onLogin:()=>{},
+      }));
+    } finally {delete globalThis.window;}
+  };
+  const href=publicationMonitorHref(target,true);
+  assert.match(page(href),/登录查看原两批回执/);
+  assert.doesNotMatch(page(href),/重新读取批次|下载原两批回执|确切发布批次/);
+  assert.match(page(href,"checking"),/正在核对当前会话权限/);
+  assert.match(page(href,"ready"),/正在核对原发布与两个批次/);
+  const incomplete="/v2/?module=agent-center&task="+target.taskId;
+  assert.ok(page(incomplete+"#agent-publication-history").includes('href="'+incomplete.replace("&","&amp;")+'#agent-delivery"'));
+  assert.doesNotMatch(page(incomplete+"&releaseId="+target.releaseId+"#agent-publication-history"),/返回原任务的核验与交付/);
 });

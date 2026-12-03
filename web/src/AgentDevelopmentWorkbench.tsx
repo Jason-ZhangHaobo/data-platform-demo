@@ -25,6 +25,7 @@ import {readInvitedSqlContext} from '../../src/v2/invited-sql-context-client.mjs
 import {readChatSqlDevelopment} from "./chat-sql-development";
 import {agentBackgroundAction,agentBackgroundLabel,agentTaskFinished,mayEditScopedTask} from "./agent-task-scope";
 import {AgentRepairAction} from "./AgentRepairAction";
+import type {PublicationReadAccess} from "./ops-publication";
 import {failedRunRepairAction} from './agent-repair-action';
 import {comparisonRepairReceiptMatches} from '../../src/v2/repair-comparison-client.mjs';
 import {readAssistedContinuation,assistedContinuationReceiptMatches} from '../../src/v2/assisted-continuation-client.mjs';
@@ -98,6 +99,7 @@ const resultFieldLabels: Record<string,string> = { client_id:"客户", holding_m
 
 type WorkbenchProps = {
   initialContextId?:string;
+  publicationReadAccess: PublicationReadAccess;
   invitedChatLink?:{current:string|undefined};
   onReturnToInvitedChat?:()=>void;
   api: Api; contexts: Context[]; canWrite: boolean; canPublish?: boolean; publicationTarget?: PublicationTarget; ready: boolean; readinessReason?:string; loading: boolean; privatePreview: boolean; runtimeMode?: "LOCAL_DEVELOPMENT" | "PUBLIC_INVITATION"; backgroundAvailable?:boolean; fundPilotAvailable?:boolean; readOnly?:boolean; taskOnly?:boolean; targetTaskId?:string; onLogin: () => void; onDirtyChange: (dirty: boolean) => void; onOpenServices?: (source:ServiceSourceBinding) => void;
@@ -107,7 +109,7 @@ type WorkbenchProps = {
 export function AgentDevelopmentWorkbench(props: WorkbenchProps) {
   const url = new URL(location.href);
   if (url.hash === "#agent-publication-history")
-    return <Suspense fallback={<p role="status">正在读取原发布记录…</p>}><OpsPublicationPanel key={url.href} api={props.api} agent /></Suspense>;
+    return <Suspense fallback={<p role="status">正在打开原发布记录…</p>}><OpsPublicationPanel key={url.href} api={props.api} access={props.publicationReadAccess} onLogin={props.onLogin} agent /></Suspense>;
   const taskId = url.searchParams.get("task") ?? "";
   const target = agentCallHistoryTarget(url.href, taskId);
   if (target !== undefined)
