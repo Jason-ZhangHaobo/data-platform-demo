@@ -23,13 +23,15 @@ import { verifyMysqlLifecycleRestart } from "./accept-mysql-lifecycle-restart.mj
 import { verifyMysqlMetadataRecovery } from "./accept-mysql-metadata-recovery.mjs";
 import { verifyMysqlAgentPublication } from "./accept-mysql-agent-publication.mjs";
 import { verifyMysqlSyncContract } from "./accept-mysql-contract-gate.mjs";
-import { verifyMysqlIncrementalPublication } from "./accept-mysql-incremental-publication.mjs";
+import { verifyMysqlSnapshotPublication } from "./accept-mysql-incremental-publication.mjs";
+import { syntheticSqlRequirement } from "../test/v2/fixtures/sql-requirement.mjs";
 
 // An explicitly invoked test against a disposable loopback MySQL 8 instance.
 // The CI job provisions these two fixture users. The service only gets the reader.
 const database = "shuduo_ingestion_test";
 const table = "fixture_holdings";
 const target = "raw_positions";
+const mirrorDevelopmentMessage = "计算原镜像清仓批次的资产并保留现金";
 const fields = ["position_id", "client_id", "security_code", "asset_class", "industry", "market_value", "trade_date"];
 const initial = [
   ["POS-001", "CLIENT-001", "SEC-DEMO-001", "股票", "金融", "1000.00", "2026-09-10"],
@@ -76,11 +78,12 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   await symlink(join(process.cwd(), "src"), join(root, "src"), "dir");
   let generations = 0;
   const {intentPlanner, reportPlanner, counts:planningCalls} = fixtureWealthReportPlanners({clarification:true});
-  const app = createV2Server({ root, intentPlanner, reportPlanner, generator: async ({context}) => {
+  const app = createV2Server({ root, intentPlanner, reportPlanner, generator: async ({context,message}) => {
     assert.ok(++generations <= 3, "Unexpected repeated generation");
     assert.equal(context.expected, undefined);
     assert.ok(context.tables.every(t => t.rows === undefined));
-    return {sql:referenceSql, explanation:"仓库虚构场景的固定 SQL 生成器", usage:{total_tokens:1}};
+    return {sql:referenceSql, explanation:"仓库虚构场景的固定 SQL 生成器", usage:{total_tokens:1},
+      ...(message===mirrorDevelopmentMessage?syntheticSqlRequirement({context,message}):{})};
   }, env: {
     V2_LOCAL_DEVELOPMENT: "true", V2_RELEASE_SCHEDULER_MODE: "LOCAL_TIMER",
     JAVA_HOME:process.env.JAVA_HOME ?? join(process.cwd(), ".runtime", "java", "Contents", "Home"),
@@ -577,8 +580,9 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   const frozenMirror=await api('/development/synced-positions/materialized/'+developmentMirror.id+'/'+developmentCleared.id,200);
   assert.equal(frozenMirror.selection.landingReceiptHash,developmentCleared.landingReceiptHash);
   assert.equal(frozenMirror.rowCount,0);
-  const initiatedMirror=await api('/agent/tasks',202,{contextId:'holdings-t1',message:'计算原镜像清仓批次的资产并保留现金',
-    sql:'SELECT 1',syncInput:frozenMirror.selection},'mysql-mirror-cleared-agent');
+  const mirrorDevelopmentKey='mysql-mirror-cleared-agent';
+  const initiatedMirror=await api('/agent/tasks',202,{contextId:'holdings-t1',message:mirrorDevelopmentMessage,
+    sql:'SELECT 1',syncInput:frozenMirror.selection},mirrorDevelopmentKey);
   const completedMirror=await waitForTask('/agent/tasks/'+initiatedMirror.id,initiatedMirror);
   const runMirror=await api('/runs/'+completedMirror.runId,200);
   assert.equal(runMirror.engineVersion,'3.5.9');
@@ -596,6 +600,7 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   assert.equal(mirrorInput.input.proof.targetRows,0);
   const mirrorWorkflow=await api('/agent/tasks/'+completedMirror.id+'/workflow',200);
   assert.equal(mirrorWorkflow.verification.testSqlValidation.passed,true);
+  assert.equal(mirrorWorkflow.package.manifest.source.requirement.taskId,completedMirror.id);
   const mirrorSidecar=await readInputEvidence(readOnlyClient,mirrorBinding);
   const mirrorReaders=inputEvidenceReaders(mirrorSidecar,{bundle:mirrorWorkflow.package,project:mirrorSidecar.projectId,actor:mirrorSidecar.actorId});
   const mirrorOffline=verifySavedSyncSqlPackageInput({...mirrorReaders,originalPackage:mirrorWorkflow.package,packageDigest:mirrorBinding.packageDigest,
@@ -612,12 +617,20 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
     taskId:taskResult.id, releaseId, packageDigest:bundle.digest, batchIds, rows:expectedAssetRows,
   }});
   t.diagnostic(JSON.stringify(restarted));
-  const incrementalPublication = await verifyMysqlIncrementalPublication({
+  const incrementalPublication = await verifyMysqlSnapshotPublication({
     root, taskId:completed.id, delivery:exactDelivery, expectedTotal:"2125.25",
     expectedRows:[expectedAssetRows[0],{client_id:"CLIENT-002",holding_market_value:"625.25",available_cash:"200.00",
       total_assets:"825.25",security_count:1}],
   });
   t.diagnostic(JSON.stringify(incrementalPublication));
+  const mirrorPublication = await verifyMysqlSnapshotPublication({
+    root, taskId:completedMirror.id, delivery:mirrorDelivery, expectedTotal:"500.00",
+    expectedRows:[300,200].map((cash,index)=>({client_id:`CLIENT-00${index+1}`,holding_market_value:"0.00",
+      available_cash:`${cash}.00`,total_assets:`${cash}.00`,security_count:0})),
+    mirrorSource:{targetTable:developmentMirror.targetTable,runId:developmentCleared.id,
+      landingReceiptHash:developmentCleared.landingReceiptHash,developmentRequestId:mirrorDevelopmentKey},
+  });
+  t.diagnostic(JSON.stringify(mirrorPublication));
   if (process.env.SHUDUO_TEST_METADATA_PASSWORD || process.env.GITHUB_ACTIONS === "true") {
     const metadataRecovery = await verifyMysqlMetadataRecovery({ batch: batches[0], expectedRows: expectedAssetRows });
     t.diagnostic(JSON.stringify(metadataRecovery));
