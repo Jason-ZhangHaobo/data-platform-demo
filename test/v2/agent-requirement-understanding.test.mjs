@@ -26,7 +26,8 @@ test('requirement UI shows model interpretation, source fields, constraints and 
 });
 test('clarification opens one question; invalid/old/unrelated records never become understanding success',()=>{
  const task=fixture(true),html=renderToStaticMarkup(React.createElement(AgentRequirementUnderstanding,{task,dirty:false}));
- assert.match(html,/open=""/);assert.match(html,/先确认一个问题/);assert.match(html,/没有执行 SQL/);
+ assert.match(html,/open=""/);assert.match(html,/先确认一个问题/);assert.match(html,/等待答复/);
+ assert.match(html,/尚未执行 SQL/);assert.doesNotMatch(html,/重新委托/);
  for(const changed of [{...fixture(),id:'other'},{...fixture(),requirements:{basis:{}}}]){
   const bad=renderToStaticMarkup(React.createElement(AgentRequirementUnderstanding,{task:changed,dirty:false}));assert.match(bad,/未确认/);assert.doesNotMatch(bad,/可审阅提案/);
  }

@@ -16,7 +16,7 @@ export function AgentRequirementUnderstanding({task,dirty,frozen=false}:{task:{i
  const clarification=r.status==='CLARIFICATION_REQUIRED',invalid=r.status==='INVALID';
  return <details className={`agent-requirement-card${frozen?' agent-requirement-frozen':''}`} open={clarification||invalid}>
   <summary><ClipboardList size={16}/><strong>{clarification?'先确认一个问题':invalid?'需求理解未确认':frozen?'此交付包冻结的需求理解':'模型如何理解这次需求'}</strong>
-   <span>{clarification?'已停止计算':invalid?'未提交计算':frozen?'随包冻结':'可审阅提案'}</span><ChevronDown size={14}/></summary>
+   <span>{clarification?'等待答复':invalid?'未提交计算':frozen?'随包冻结':'可审阅提案'}</span><ChevronDown size={14}/></summary>
   <div className="agent-requirement-body">
    {r.humanClarified&&<p className="agent-requirement-note">此版本经过人工澄清，仍由Agent生成与核验代码；不计直接自主完成。</p>}
    {r.clarification&&<details className="agent-clarification-history"><summary>原需求与{r.clarification.depth}轮问答 · 历史占用 {r.clarification.turns.reduce((n,t)=>n+t.usedTokens,0)} Token</summary>
@@ -26,7 +26,7 @@ export function AgentRequirementUnderstanding({task,dirty,frozen=false}:{task:{i
     </li>)}</ol><small>历史占用不转入本次计费，也不代替实际账单；原任务和批准不变。</small>
    </details>}
    {invalid?<p role="alert">{r.reason}</p>:<><p>{r.interpretation!.summary}</p>
-    {clarification?<><p className="agent-requirement-question">{r.interpretation!.question}</p><small>请补充完整需求后重新委托；本条记录及模型用量保留，没有执行 SQL。</small></>:
+    {clarification?<><p className="agent-requirement-question">{r.interpretation!.question}</p><small>原问题和模型用量已保留，本轮尚未执行 SQL。</small></>:
     <><dl className="agent-requirement-basis"><div><dt>计算粒度</dt><dd>{r.basis.parameters.manager_id?"组合 / 交易日 / 资产类别":distributionGrainLabel(r.basis.grain)}</dd></div><div><dt>业务口径</dt><dd>{r.basis.contextName}</dd></div>
      <div><dt>参数范围</dt><dd>{r.basis.parameters.manager_id??r.basis.parameters.advisor_id} · {r.basis.parameters.trade_date}</dd></div></dl>
      <div className="agent-requirement-metrics">{r.interpretation!.metrics!.map(m=><div key={m.field}><strong>{r.basis.metrics.find(v=>v.field===m.field)?.label}</strong>
