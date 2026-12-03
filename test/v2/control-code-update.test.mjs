@@ -12,7 +12,8 @@ const input={authorization:'P0A_PRIVATE_CODE_ONLY',operationId:'a'.repeat(32),ap
 function fixture(options={}){
  const config=codeUpdateConfig({...input,...options.config},now);let checkpoint,updates=[],calls=[],receipts=[],recoveries=0;
  let state={function:{functionName:'fixture-control',codeChecksum:'123',codeSize:4000,runtime:'custom.debian12',cpu:0.25,memorySize:512,instanceConcurrency:1,timeout:120,environmentVariables:{V2_PROVISIONING_ONLY:'true',V2_PRIVATE_SMOKE_ENABLED:'true',SYNTHETIC_SECRET:'must-not-retain'}},triggers:[{triggerName:'wake',triggerType:'oss'},{triggerName:'result',triggerType:'oss'}],concurrency:{reservedConcurrency:1},scaling:{minInstances:0}};
- const status=()=>({protocol:'shuduo-v2-private-smoke-v1',ingress:{mode:'FC_CONTROL_PATH',publicHttpEnabled:false},metadata:{healthy:true},persistence:{healthy:true,dataState:{healthy:true}},publicReady:false});
+ const status=()=>({protocol:'shuduo-v2-private-smoke-v1',ingress:{mode:'FC_CONTROL_PATH',publicHttpEnabled:false},metadata:{healthy:true},persistence:{healthy:true,dataState:{healthy:true}},publicReady:false,
+  ...(options.rollbackWrites!==undefined?{rollbackWrites:options.rollbackWrites}:{})});
  const adapter={
   identity:async()=>({AccountId:config.account,Arn:`acs:ram::${config.account}:assumed-role/${config.role}/fixture`}),
   readState:async()=>structuredClone(state),
@@ -76,6 +77,34 @@ test('an old code-update checkpoint cannot be relabeled as the invited opening g
 });
 test('missing rollback bytes, failed privacy or budget gates stop before code changes',async()=>{
  for(const options of [{backupMissing:true},{notPrivate:true},{overBudget:true}]){const f=fixture(options),r=await runControlCodeUpdate(f.config,f.adapter,f.storage);assert.equal(r.passed,false);assert.equal(f.updates.length,0);assert.equal(f.calls.length,0);}
+});
+test('the existing private status probe stops updates on pending or contradictory writer evidence',async()=>{
+ const idle={protocol:'shuduo-rollback-write-records/v1',scope:'CONTROL_PLANE_RECORDS',status:'NO_PENDING_RECORDS',
+  unrecognizedStates:0,scheduledBatches:2,revisions:{metadata:3,dataState:5},
+  pending:{activeOperations:0,activeBackgroundGrants:0,agentWakes:0,signedWakes:0,releaseTicks:0,
+   modelResults:0,remoteResults:0,persistencePending:false}};
+ const cases=[
+  [{...idle,status:'PENDING_RECORDS',pending:{...idle.pending,modelResults:1}},'CONTROL_WRITERS_PENDING'],
+  [{...idle,status:'UNCONFIRMED'},'CONTROL_WRITERS_UNCONFIRMED'],
+  [{...idle,pending:{...idle.pending,remoteResults:1}},'CONTROL_WRITERS_UNCONFIRMED'],
+  [{...idle,pending:{persistencePending:false}},'CONTROL_WRITERS_UNCONFIRMED'],
+ ];
+ for(const [rollbackWrites,reason] of cases){
+  const f=fixture({rollbackWrites}), report=await runControlCodeUpdate(f.config,f.adapter,f.storage);
+  assert.equal(report.failure,reason);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.updates.length,0);
+  assert.equal(f.checkpoint().updateRequested,undefined);
+  assert.ok(!JSON.stringify(report).includes('remoteResults'));
+ }
+ const valid=fixture({rollbackWrites:idle}),current=await runControlCodeUpdate(valid.config,valid.adapter,valid.storage);
+ assert.equal(current.passed,true);
+ assert.equal(current.preUpdateWriterObservation,'NO_PENDING_RECORDS');
+ assert.equal(valid.calls.length,6);
+ const legacy=fixture(),old=await runControlCodeUpdate(legacy.config,legacy.adapter,legacy.storage);
+ assert.equal(old.passed,true);
+ assert.equal(old.preUpdateWriterObservation,'NOT_REPORTED');
+ assert.equal(legacy.calls.length,6);
 });
 test('lost update receipt is reconciled without a second update',async()=>{
  const f=fixture({unknownUpdate:true}),r=await runControlCodeUpdate(f.config,f.adapter,f.storage);assert.equal(r.passed,true);assert.equal(f.updates.length,1);assert.equal(f.checkpoint().updateResponseUnknown,true);
@@ -156,11 +185,12 @@ test('fixed probes match actual loopback application responses without model or 
  const root=mkdtempSync(join(tmpdir(),'shuduo-code-update-test-')),store=new MetadataStore(':memory:');
  // Cloud persistence and FC writes remain doubles. Only the HTTP application
  // protocol and authorization handlers are real in this local contract test.
- store.replicationStatus=()=>({driver:'synthetic-replication',healthy:true});
+ store.replicationStatus=()=>({driver:'synthetic-replication',healthy:true,dirty:false,remoteRevision:2});
  let modelCalls=0,engineCalls=0;
  const app=createV2Server({root,store,ingress:createFcIngress(),
   env:{V2_LOCAL_DEVELOPMENT:'false',V2_PROVISIONING_ONLY:'true',V2_PRIVATE_SMOKE_ENABLED:'true',V2_PRIVATE_DATA_SERVICES_ENABLED:'true'},
-  stateCoordinator:{refresh:async()=>{},flush:async()=>{},replicationStatus:()=>({mode:'synthetic-replication',healthy:true,metadata:{healthy:true},dataState:{healthy:true}})},
+  stateCoordinator:{refresh:async()=>{},flush:async()=>{},replicationStatus:()=>({mode:'synthetic-replication',healthy:true,
+    metadata:{healthy:true},dataState:{healthy:true,dirty:false,remoteRevision:3}})},
   runnerDescriptor:{isolation:'REMOTE_FUNCTION',publicWriteEnabled:false},
   runner:async()=>{engineCalls++;throw Error('engine must not run');},
   generator:async()=>{modelCalls++;throw Error('model must not run');},
@@ -168,12 +198,21 @@ test('fixed probes match actual loopback application responses without model or 
  t.after(async()=>{app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));store.close();rmSync(root,{recursive:true,force:true});});
  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
  const f=fixture();
- f.adapter.invoke=async body=>{
+ const readPrivate=async body=>{
   const response=await fetch(`http://127.0.0.1:${app.server.address().port}/invoke`,{method:'POST',headers:{'content-type':'application/octet-stream','x-fc-control-path':'/invoke'},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
   assert.equal(response.status,200);return response.json();
  };
+ f.adapter.invoke=readPrivate;
  const r=await runControlCodeUpdate(f.config,f.adapter,f.storage);
  assert.equal(r.passed,true,JSON.stringify(r));assert.equal(r.newInvocations,6);
- assert.equal(modelCalls,0);assert.equal(engineCalls,0);
+ assert.equal(r.preUpdateWriterObservation,'NO_PENDING_RECORDS');
  for(const type of ['agent','run','release'])assert.equal(store.list(type,PROJECT).length,0);
+ const originalRun=store.create('run',PROJECT,{status:'RUNNING',remoteSubmission:{}});
+ const blocked=fixture();blocked.adapter.invoke=readPrivate;
+ const refused=await runControlCodeUpdate(blocked.config,blocked.adapter,blocked.storage);
+ assert.equal(refused.failure,'CONTROL_WRITERS_PENDING');
+ assert.equal(refused.newInvocations,1);
+ assert.equal(blocked.updates.length,0);
+ assert.equal(store.get('run',originalRun.id,PROJECT).version,originalRun.version);
+ assert.equal(modelCalls,0);assert.equal(engineCalls,0);
 });

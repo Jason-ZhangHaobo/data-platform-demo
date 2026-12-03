@@ -53,6 +53,20 @@ function assertProbe(id,value){
   else check([401,403].includes(value?.status),'UNAUTHENTICATED_READ_NOT_REJECTED');
  }
 }
+function preUpdateWriterObservation(value){
+ const writes=value.rollbackWrites;
+ if(writes===undefined)return 'NOT_REPORTED';
+ if(writes?.protocol!=='shuduo-rollback-write-records/v1'||writes.scope!=='CONTROL_PLANE_RECORDS')return 'UNCONFIRMED';
+ if(writes.status==='PENDING_RECORDS')return 'PENDING_RECORDS';
+ const pending=writes.pending;
+ const counters=['activeOperations','activeBackgroundGrants','agentWakes','signedWakes','releaseTicks','modelResults','remoteResults'];
+ const knownRevision=revision=>Number.isSafeInteger(revision)&&revision>=0;
+ if(writes.status!=='NO_PENDING_RECORDS'||writes.unrecognizedStates!==0||
+    !knownRevision(writes.revisions?.metadata)||!knownRevision(writes.revisions?.dataState)||
+    !pending||Array.isArray(pending)||pending.persistencePending!==false||counters.some(key=>pending[key]!==0)||
+    Object.entries(pending).some(([key,count])=>key!=='persistencePending'&&count!==0))return 'UNCONFIRMED';
+ return 'NO_PENDING_RECORDS';
+}
 export async function runControlCodeUpdate(config,adapter,{load,save,now=Date.now,rollbackOnly=false,beginCleanup=()=>{}}={}){
  codeUpdateLimits(config?.authorization);
  check(Number.isSafeInteger(config.issuedAt)&&config.issuedAt<=now()&&Number.isSafeInteger(config.expiresAt),'CODE_UPDATE_LIMITS_INVALID');
@@ -68,9 +82,16 @@ export async function runControlCodeUpdate(config,adapter,{load,save,now=Date.no
  const withinWindow=()=>check(now()<config.expiresAt-60000,'UPDATE_WINDOW_EXPIRED');
  const write=async()=>save(structuredClone(cp));
  const inspect=async()=>{const s=await adapter.readState();check(codeUpdateBoundaryHash(s)===cp.boundaryHash,'PROTECTED_STATE_DRIFT');return s;};
- const invoke=async(probe)=>{
+ const invoke=async(probe,{beforeUpdate=false}={})=>{
   withinWindow();check(cp.invocations<config.maxInvocations,'UPDATE_INVOKE_LIMIT');cp.invocations++;await write();
-  const value=await adapter.invoke(probe.body);assertProbe(probe.id,value);return{id:probe.id,passed:true};
+  const value=await adapter.invoke(probe.body);assertProbe(probe.id,value);
+  if(beforeUpdate){
+   const observation=preUpdateWriterObservation(value);
+   report.preUpdateWriterObservation=observation;
+   check(observation!=='PENDING_RECORDS','CONTROL_WRITERS_PENDING');
+   check(observation!=='UNCONFIRMED','CONTROL_WRITERS_UNCONFIRMED');
+  }
+  return{id:probe.id,passed:true};
  };
  const codeBody=pkg=>({code:{ossBucketName:config.bucket,ossObjectName:pkg.key,checksum:pkg.crc64}});
  const rollback=async()=>{
@@ -124,7 +145,7 @@ export async function runControlCodeUpdate(config,adapter,{load,save,now=Date.no
    check(backup?.sha256===config.previous.sha256&&backup.bytes===config.previous.bytes&&backup.codeChecksum===config.previous.crc64&&backup.safelyRetained===true,'ROLLBACK_BYTES_NOT_VERIFIED');
    cp.previousReceipt=verifiedReceipt(await adapter.ensurePackage('previous',config.previous),config.previous);await write();
    cp.candidateReceipt=verifiedReceipt(await adapter.ensurePackage('candidate',config.candidate),config.candidate);cp.phase='PACKAGES_VERIFIED';await write();
-   await invoke(codeUpdateProbes[0]);
+   await invoke(codeUpdateProbes[0],{beforeUpdate:true});
    const fresh=await inspect();check(codeMatches(fresh.function,config.previous),'BASELINE_CHANGED_BEFORE_UPDATE');
    withinWindow();check(cp.updateAttempts<config.maxUpdateAttempts,'CODE_UPDATE_ATTEMPT_LIMIT');
    cp.updateRequested=true;cp.updateAttempts++;cp.phase='UPDATE_REQUESTED';await write();
