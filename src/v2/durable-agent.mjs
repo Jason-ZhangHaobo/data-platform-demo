@@ -161,7 +161,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         diagnostic: { ...diagnostic, recordedAt: stamp() } }),
       error: "模型调用结果未确认；已保留预算预留，不会自动重复调用。确认后可在剩余额度内重试。",
       durable: { ...task.durable, leaseToken: undefined, leaseExpiresAt: undefined } });
-    active.get(task.id)?.abort();
+    active.get(task.id)?.controller.abort();
     await persist(); return saved;
   };
   const markNotSent = async (task, diagnostic) => {
@@ -169,7 +169,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
       attempts:replaceAttempt(task,{status:"MODEL_NOT_SENT",usageEstimated:true,diagnostic:{...diagnostic,recordedAt:stamp()}}),
       error:"模型请求在发送前停止；请先处理配置或预算问题，再选择继续原任务。本次未发起模型请求，此前尝试与保守预算预留保持不变。",
       durable:{...task.durable,leaseToken:undefined,leaseExpiresAt:undefined}});
-    active.get(task.id)?.abort();
+    active.get(task.id)?.controller.abort();
     await persist();return saved;
   };
 
@@ -257,20 +257,23 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
       durable: { ...task.durable, leaseToken: token, leaseExpiresAt: new Date(now() + modelLeaseMs).toISOString() } });
     await persist(); // Never call a model before its attempt and budget are durable.
     if (!ownedLease(task.id, token)) return publicDurableAgent(get(task.id));
-    if (now() >= Date.parse(task.durable.leaseExpiresAt)) return publicDurableAgent(await markUnknown(get(task.id)));
-    const controller = new AbortController(); active.set(task.id, controller);
+    const leaseDeadline = Date.parse(task.durable.leaseExpiresAt);
+    if (now() >= leaseDeadline) return publicDurableAgent(await markUnknown(get(task.id)));
+    const controller = new AbortController();
+    const flight = { controller, token, receivedAt: undefined };
+    active.set(task.id, flight);
     let onAbort;
     const interrupted = new Promise((_, reject) => {
       onAbort = () => reject(new Error("Model step interrupted"));
       controller.signal.addEventListener("abort", onAbort, { once: true });
     });
-    const watchdog = setTimeout(() => controller.abort(), Math.max(1, Math.min(modelLeaseMs, Date.parse(task.durable.leaseExpiresAt) - now())));
+    const watchdog = setTimeout(() => controller.abort(), Math.max(1, Math.min(modelLeaseMs, leaseDeadline - now())));
     watchdog.unref?.();
     let generated;
     const modelStarted = now();
     try {
       const startModel = async () => {
-        if (controller.signal.aborted || now() >= Date.parse(task.durable.leaseExpiresAt) || !ownedLease(task.id, token)) throw new Error("Model step no longer owned");
+        if (controller.signal.aborted || now() >= leaseDeadline || !ownedLease(task.id, token)) throw new Error("Model step no longer owned");
         if(task.clarification){try{assertSqlClarificationTask(get(task.id),{store,project});}catch{throw Object.assign(Error('原澄清依据已变化；没有发送模型请求'),{clarificationSourceChanged:true});}}
         if (task.fundPreparation) {
           try { assertFundPreparation(get(task.id),store,project); }
@@ -278,7 +281,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
         }
         const previousRun = store.get("run", task.runId ?? "", project);
         const feedbackRun = previousRun?.agentTaskId===task.id && previousRun.revisionId===task.revisionId ? previousRun : explicitSource?.run;
-        return generator({ message: task.message, context: getContext(task.contextId),
+        const result = await generator({ message: task.message, context: getContext(task.contextId),
           ...(task.clarification?{clarification:task.clarification}:{}),
           ...(task.fundPreparation?{fundBasisDigest:task.fundPreparation.basisDigest}:{}),
           ...(task.fundSqlProtocol?{fundSqlProtocol:task.fundSqlProtocol,
@@ -289,6 +292,14 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
           ...(!task.runId&&comparison?{repairComparison:comparison.summary}:{}),
           remainingBudget: reserved, signal: controller.signal,
           modelBudgetReservation: { taskId: task.id, attempt: task.attempts.length, leaseToken: token } });
+        const receivedAt = now();
+        if (receivedAt < leaseDeadline && !controller.signal.aborted) {
+          // Receipt may have to wait for the stateful request lane. Keep it
+          // associated with this lease without extending the durable deadline.
+          flight.receivedAt = receivedAt;
+          clearTimeout(watchdog);
+        }
+        return result;
       };
       // Reacquire the request lane even when cancellation or the watchdog wins.
       // Budget and source checks run synchronously before the lane can yield.
@@ -313,16 +324,16 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     } finally {
       clearTimeout(watchdog);
       controller.signal.removeEventListener("abort", onAbort);
-      if (active.get(task.id) === controller) active.delete(task.id);
+      if (active.get(task.id) === flight) active.delete(task.id);
     }
     if (!ownedLease(task.id, token)) return publicDurableAgent(get(task.id));
     task = get(task.id);
-    if (now() >= Date.parse(task.durable.leaseExpiresAt)) return publicDurableAgent(await markUnknown(task));
+    if (flight.receivedAt === undefined) return publicDurableAgent(await markUnknown(task));
     const reported = Number(generated?.usage?.total_tokens);
     const spent = Number.isSafeInteger(reported) && reported > 0 ? reported : reserved;
     const attempts = replaceAttempt(task, { model: generated?.model ?? "unconfirmed",
       usage: generated?.usage && Number.isSafeInteger(reported) && reported > 0 ? generated.usage : { total_tokens: reserved },
-      usageEstimated: !(Number.isSafeInteger(reported) && reported > 0), status: "GENERATED", modelFinishedAt: stamp() });
+      usageEstimated: !(Number.isSafeInteger(reported) && reported > 0), status: "GENERATED", modelFinishedAt: new Date(flight.receivedAt).toISOString() });
     const completedPatch = { usedTokens: task.usedTokens - reserved + spent, attempts,
       durable: { ...task.durable, leaseToken: undefined, leaseExpiresAt: undefined } };
     const modelFailure = (code, message) => finish(change(task, { ...completedPatch,
@@ -487,6 +498,9 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     if (task.durable.contextDigest !== contextDigest(task.contextId))
       throw fail(409, "AGENT_CONTEXT_CHANGED", "任务上下文或验证契约已变化，请审阅后创建新任务");
     if (task.stage === "MODEL_IN_FLIGHT") {
+      const flight = active.get(task.id);
+      if (flight && flight.token === task.durable.leaseToken && flight.receivedAt !== undefined)
+        throw fail(409, "AGENT_STEP_BUSY", "已收到模型回执，正在保存原结果，请稍候");
       if (now() < Date.parse(task.durable.leaseExpiresAt))
         throw fail(409, "AGENT_STEP_BUSY", "模型步骤仍有有效租约，不能重复发起");
       task = await markUnknown(task);
@@ -532,7 +546,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
     if (terminal.has(task.status)) return publicDurableAgent(task);
     assertExecutionScope(task);
     task = change(task, { stage: "CANCELLING", durable: { ...task.durable, leaseToken: undefined, leaseExpiresAt: undefined } });
-    await persist(); active.get(id)?.abort();
+    await persist(); active.get(id)?.controller.abort();
     const run = task.runId && store.get("run", task.runId, project);
     if (run && !terminal.has(run.status) && run.status !== "VALIDATION_FAILED") {
       if (run.remoteSubmission?.prepared) await runner.cancel(run.remoteSubmission.prepared);
