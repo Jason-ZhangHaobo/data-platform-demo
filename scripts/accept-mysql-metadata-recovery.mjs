@@ -194,7 +194,12 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     const writerFixture = [
       ["release_run", { status: "SCHEDULED" }],
       ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
+      ["manual_delivery_task", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic rehearsal data" } }],
       ["agent", { stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
+      ["agent_tick", { startedAt: Date.now() }],
+      ["agent_tick", { finishedAt: Date.now(), result: { state: "ADVANCED" } }],
+      ["service_call", { outcome: "PENDING" }],
+      ...Array.from({ length: 4097 }, () => ["service_call", { outcome: "SUCCEEDED" }]),
     ].map(([kind, data]) => ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
     await inspector.compareAndSwap(PROJECT, idleSnapshot.revision,
       { ...idleSnapshot.payload, documents: [...idleSnapshot.payload.documents, ...writerFixture] });
@@ -202,8 +207,10 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     assert.equal(pendingWriters.metadataRevision, idleSnapshot.revision + 1);
     assert.equal(pendingWriters.status, "PENDING_RECORDS");
     assert.equal(pendingWriters.scheduledBatches, 1);
-    assert.equal(pendingWriters.pending.remoteResults, 1);
+    assert.equal(pendingWriters.pending.remoteResults, 2);
     assert.equal(pendingWriters.pending.modelResults, 1);
+    assert.equal(pendingWriters.pending.dispatchTicks, 1);
+    assert.equal(pendingWriters.pending.serviceCalls, 1);
     assert.doesNotMatch(JSON.stringify(pendingWriters), /synthetic|signedBody/);
     assert.equal((await inspector.load(PROJECT)).revision, pendingWriters.metadataRevision);
     await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision, idleSnapshot.payload);
