@@ -190,7 +190,7 @@ export function createDurableSqlAgent({ store, project, runner, generator, persi
       throw fundPreparationChanged();
     if (fundPreparation) assertFundPreparation({fundPreparation,contextId,message,submittedBy:actorId,executionMode:durableSqlAgentMode},store,project);
     if(clarificationRef!==undefined&&[sourceRunId,sourceError,derivation,repairComparison,assistedContinuation,manualContinuation].some(v=>v!==undefined))throw fail(422,'CLARIFICATION_INPUT_CONFLICT','澄清答复不能混用修正、人工或口径派生来源');
-    const clarification=clarificationRef===undefined?undefined:resolveSqlClarification({store,project,actorId,binding:clarificationRef,contextId,currentSql,answer:message});
+    const clarification=clarificationRef===undefined?undefined:resolveSqlClarification({store,project,actorId,binding:clarificationRef,contextId,currentSql,answer:message}).clarification;
     if(manualContinuation!==undefined&&[sourceRunId,sourceError,derivation,repairComparison,assistedContinuation].some(v=>v!==undefined))throw fail(422,'MANUAL_CONTINUATION_CONFLICT','手工成功版本续改不能混用其他来源');
     if(assistedContinuation!==undefined&&[sourceRunId,sourceError,derivation,repairComparison].some(v=>v!==undefined))throw fail(422,'ASSISTED_CONTINUATION_CONFLICT','成功版本续改不能混用失败来源、对照或口径派生');
     if (derivation !== undefined && (sourceRunId !== undefined || sourceError !== undefined || repairComparison !== undefined))

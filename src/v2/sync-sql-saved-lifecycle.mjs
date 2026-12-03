@@ -15,6 +15,7 @@ import { archivedSyncSqlInput, materializedSyncSqlInput } from "./sync-sql-archi
 import {verifySavedMaterializedInput} from './materialized-saved-input.mjs';
 import {archivedSyncInputKind,materializedSyncInputKind,syncSqlSelectionFromBinding} from './sync-sql-selection.mjs';
 import { certifiedSyncSqlSource, readSyncSqlCallEvidence, readSyncSqlPaginationCoverage } from "./sync-sql-service-source.mjs";
+import { assertSqlClarificationTask } from "./sql-clarification.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -218,9 +219,10 @@ export async function verifySavedSyncSqlLifecycle({ store, businessStore, report
   const approval = read("release_approval", release.approvalId), review = read("delivery_review", approval.reviewId);
   const rehearsal = read("delivery_verification", approval.rehearsalId);
   const key = `${project}:agent:${requestId}`, ledger = store.db.prepare("SELECT signature,result_id FROM idempotency WHERE key=?").get(key);
-  const selection = syncSqlSelectionFromBinding(input);
+  if (task.clarification) assertSqlClarificationTask(task,{store,project,allowSyncInput:true});
+  const requestSource = task.clarification ? {clarification:task.clarification.digest} : {syncInput:syncSqlSelectionFromBinding(input)};
   requireEvidence(ledger?.result_id === task.id && ledger.signature === sha256(JSON.stringify({
-    message: task.message, language: task.language, currentCode: task.initialSql, contextId: task.contextId, syncInput: selection,
+    message: task.message, language: task.language, currentCode: task.initialSql, contextId: task.contextId, ...requestSource,
   })) && task.mode === input.developmentMode && task.language === "SPARK_SQL" &&
     task.fullLifecycleE2E === false && source.requirement?.taskId === task.id, "REQUEST_CHANGED");
   const origin = verifyPackageInput({read,store,project,ingestion,csv,readSnapshot},input,plan.fixtures.context);

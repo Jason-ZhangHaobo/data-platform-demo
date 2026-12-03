@@ -490,6 +490,8 @@ export function createV2Server(options = {}) {
     options.pythonRunner ?? ((input) => runRestrictedPython(input, pythonRuntime));
   const localClassicSpark = local && !durableDevelopment && runnerDescriptor.isolation === "LOCAL_PROCESS";
   const syncSqlLocal = localClassicSpark && !options.ingress && env.V2_DURABLE_SQL_AGENT_ENABLED !== "true";
+  const canUseSyncScope = session => !session || session.permissions.some(permission=>["*","DEVELOPMENT","INGESTION"].includes(permission));
+  const canClarifySyncInput = req => syncSqlLocal && isLoopbackRequest(req) && canUseSyncScope(auth.sessionFromHeaders(req.headers));
   const requireSyncSqlLocal = req => {
     if (!syncSqlLocal || !isLoopbackRequest(req)) throw fail(403, "同步批次开发仅在本机 Spark 工作台开放");
   };
@@ -959,7 +961,8 @@ export function createV2Server(options = {}) {
   };
   const assertRequirementSource=item=>{
     const source=item.manifest?.source,run=store.get('run',source?.runId??'',PROJECT),revision=store.get('revision',source?.revisionId??'',PROJECT);
-    const selected=packageRequirementSource(run,revision);if(selected.agent?.clarification)assertSqlClarificationTask(selected.agent,{store,project:PROJECT});
+    const selected=packageRequirementSource(run,revision);
+    if(selected.agent?.clarification)assertSqlClarificationTask(selected.agent,{store,project:PROJECT,allowSyncInput:syncSqlLocal});
     if (source?.syncInput || run?.syncInput || revision?.syncInput) {
       const inputs = syncDeliveryInputs(run, revision);
       if (!inputs.syncContext || !isDeepStrictEqual(source.syncInput, syncSqlDeliverySource({ run, revision, agent: inputs.agent })) ||
@@ -4547,7 +4550,8 @@ export function createV2Server(options = {}) {
       const clarificationSourceRoute=path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9-]+)\/clarification-source$/);
       if(clarificationSourceRoute&&method==='GET'){
         const parent=get('agent',clarificationSourceRoute[1]);requireDurableAgentOwner(parent,req);
-        return json(res,200,readSqlClarificationSource({store,project:PROJECT,taskId:parent.id,actorId:auth.sessionFromHeaders(req.headers)?.user.id??(local?'local-engineer':undefined)}));
+        return json(res,200,readSqlClarificationSource({store,project:PROJECT,taskId:parent.id,
+          actorId:auth.sessionFromHeaders(req.headers)?.user.id??(local?'local-engineer':undefined),allowSyncInput:canClarifySyncInput(req)}));
       }
       const backgroundRoute=path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9-]+)\/background(?:\/(cancel|resume))?$/);
       if(backgroundRoute){
@@ -7926,7 +7930,7 @@ export function createV2Server(options = {}) {
             throw fail(422, "同步批次只支持客户资产 T+1 的本机 SQL 开发");
           syncSelection = parseSyncSqlSelection(body.syncInput);
           const syncSession=auth.sessionFromHeaders(req.headers);
-          if(syncSelection.kind&&syncSession&&!syncSession.permissions.some(permission=>['*','DEVELOPMENT','INGESTION'].includes(permission)))
+          if(syncSelection.kind&&!canUseSyncScope(syncSession))
             throw fail(403,'当前角色不能使用原同步行数据开发');
         }
         if (fundRequest && (language !== "SPARK_SQL" || (!cloudFundRequest && (!localClassicSpark || durableAgent || options.ingress ||
@@ -7990,8 +7994,12 @@ export function createV2Server(options = {}) {
         const resolveFundExecution = () => (cloudFundRequest?cloudFundPreparations:fundPreparations).bindExecution(body.fundPreparation, actorId,
           { contextId: context.id, message, requestKey: req.headers["idempotency-key"] });
         const fundPreparation = fundRequest ? resolveFundExecution() : undefined;
-        const mode = (fundPreparation || syncSelection) && options.generator ? "SYNTHETIC_MODEL" : "LIVE_MODEL";
-        const clarification=body.clarification===undefined?undefined:resolveSqlClarification({store,project:PROJECT,actorId,binding:body.clarification,contextId:context.id,currentSql:currentCode,answer:message});
+        const allowSyncInput=canClarifySyncInput(req);
+        const {clarification,syncInput:inheritedSyncInput}=body.clarification===undefined?{}:resolveSqlClarification({
+          store,project:PROJECT,actorId,binding:body.clarification,contextId:context.id,currentSql:currentCode,answer:message,allowSyncInput,
+        });
+        const hasSyncInput = Boolean(syncSelection || inheritedSyncInput);
+        const mode = (fundPreparation || hasSyncInput) && options.generator ? "SYNTHETIC_MODEL" : "LIVE_MODEL";
         const derivedFrom = body.derivation === undefined ? undefined : resolveAgentContextDerivation({derivation:body.derivation, actorId,
           targetContextId:context.id,currentSql:currentCode,project:PROJECT,read:(kind,id)=>store.get(kind,id,PROJECT)});
         const repairBasis=body.repairComparison===undefined?undefined:resolveSqlRepairComparison({store,project:PROJECT,actorId,sourceRunId:body.sourceRunId,
@@ -8068,7 +8076,7 @@ export function createV2Server(options = {}) {
               language,
               contextId: context.id,
               ...(fundPreparation ? { fundPreparation } : {}),
-              ...(syncSelection ? { syncInput: freezeSyncSqlInput({ ...syncSqlResources, actorId, selection: syncSelection,
+              ...(inheritedSyncInput ? {syncInput:inheritedSyncInput} : syncSelection ? { syncInput: freezeSyncSqlInput({ ...syncSqlResources, actorId, selection: syncSelection,
                 current: selectedSyncSqlInput(syncSqlResources,syncSelection) }) } : {}),
               ...(language==='SPARK_SQL'?{initialSql:currentCode,usedTokens:0}:{}),
               ...(clarification?{clarification,...clarificationAttribution({clarification})}:derivedFrom?clarificationAttribution(store.get('agent',derivedFrom.taskId,PROJECT)):{}),
@@ -8083,7 +8091,7 @@ export function createV2Server(options = {}) {
                   ? "PYTHON_DEVELOPMENT"
                   : "SQL_DEVELOPMENT",
               fullLifecycleE2E: false,
-              validationContractId:syncSelection ? syncSqlContractId : validationFamily(context.id).id,
+              validationContractId:hasSyncInput ? syncSqlContractId : validationFamily(context.id).id,
               maxAttempts: language === "PYTHON" ? 5 : 3,
             }),
         );
@@ -8268,7 +8276,7 @@ export function createV2Server(options = {}) {
               let generated;
               const modelStartedAt = Date.now();
               if (!checkFundExecution(attempt)) return;
-              if(task.clarification){try{assertSqlClarificationTask(get('agent',task.id),{store,project:PROJECT});}catch(cause){store.update('agent',task.id,PROJECT,{status:'FAILED',stage:'CLARIFICATION_SOURCE_CHANGED',error:cause.message,finishedAt:new Date().toISOString()});return;}}
+              if(task.clarification){try{assertSqlClarificationTask(get('agent',task.id),{store,project:PROJECT,allowSyncInput});}catch(cause){store.update('agent',task.id,PROJECT,{status:'FAILED',stage:'CLARIFICATION_SOURCE_CHANGED',error:cause.message,finishedAt:new Date().toISOString()});return;}}
               if(explicitRepair)resolveExplicitSqlRepairSource({sourceRunId:body.sourceRunId,actorId,contextId:context.id,currentSql:currentCode,project:PROJECT,read:(kind,id)=>store.get(kind,id,PROJECT)});
               const comparison=repairBasis?resolveSqlRepairComparison({store,project:PROJECT,actorId,sourceRunId:body.sourceRunId,contextId:context.id,currentSql:currentCode,binding:repairBasis.binding}):undefined;
               let feedbackRun=attempt===1?explicitRepair?.run:undefined;
@@ -8329,10 +8337,10 @@ export function createV2Server(options = {}) {
               if (usedTokens > Number(env.V2_MODEL_TOKEN_BUDGET ?? 32000))
                 throw new Error("本次 Agent 已达到 Token 预算上限");
               if (!checkFundExecution(attempt, generated)) return;
+              if(task.clarification){try{assertSqlClarificationTask(get('agent',task.id),{store,project:PROJECT,allowSyncInput});}catch{store.update('agent',task.id,PROJECT,{usedTokens,status:'FAILED',stage:'CLARIFICATION_SOURCE_CHANGED',error:'原澄清依据在模型返回前发生变化；已保留用量，未执行SQL。',
+                attempts:[...get('agent',task.id).attempts,{attempt,status:'CLARIFICATION_SOURCE_CHANGED',model:generated.model,usage:generated.usage,computationSkipped:true}],finishedAt:new Date().toISOString()});return;}}
               if (task.syncInput && JSON.stringify(get("agent", task.id).syncInput) !== JSON.stringify(task.syncInput))
                 throw fail(409, "原任务的同步冻结输入已变化");
-              if(task.clarification){try{assertSqlClarificationTask(get('agent',task.id),{store,project:PROJECT});}catch{store.update('agent',task.id,PROJECT,{usedTokens,status:'FAILED',stage:'CLARIFICATION_SOURCE_CHANGED',error:'原澄清依据在模型返回前发生变化；已保留用量，未执行SQL。',
-                attempts:[...get('agent',task.id).attempts,{attempt,status:'CLARIFICATION_SOURCE_CHANGED',model:generated.model,usage:generated.usage,computationSkipped:true}],finishedAt:new Date().toISOString()});return;}}
               const requirements=sqlRequirementReport({task,message,context,generated,attempt});
               if(requirements&&requirements.status!=='MODEL_PROPOSED'){
                 const code=requirements.status==='CLARIFICATION_REQUIRED'?'REQUIREMENT_CLARIFICATION_REQUIRED':'REQUIREMENT_EVIDENCE_INVALID';

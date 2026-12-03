@@ -5,8 +5,10 @@ export const clarificationUuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]
 const hash=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const text=(v,n)=>typeof v==='string'&&v.trim().length>0&&v.length<=n;
 export function validSqlClarification(value){
- return Boolean(exact(value,['protocol','originalTaskId','originalRequest','contextId','sourceSqlHash','turns','depth','digest'])&&
+ return Boolean(exact(value,['protocol','originalTaskId','originalRequest','contextId','sourceSqlHash','turns','depth','digest',
+  ...(value?.syncSnapshotHash!==undefined?['syncSnapshotHash']:[])])&&
   value.protocol===sqlClarificationProtocol&&clarificationUuid(value.originalTaskId)&&text(value.originalRequest,2000)&&text(value.contextId,80)&&hash(value.sourceSqlHash)&&hash(value.digest)&&
+  (value.syncSnapshotHash===undefined||hash(value.syncSnapshotHash))&&
   Number.isSafeInteger(value.depth)&&value.depth>=1&&value.depth<=3&&Array.isArray(value.turns)&&value.turns.length===value.depth&&
   value.turns[0]?.taskId===value.originalTaskId&&new Set(value.turns.map(t=>t?.taskId)).size===value.depth&&value.turns.every(t=>
    exact(t,['taskId','sourceDigest','question','answer','usedTokens','usageEstimated','attemptCount'])&&clarificationUuid(t.taskId)&&hash(t.sourceDigest)&&text(t.question,300)&&text(t.answer,1000)&&
@@ -27,6 +29,7 @@ export function clarificationReceiptMatches(task,body){
  if(body?.clarification===undefined&&task?.clarification===undefined)return true;
  const c=task?.clarification;if(!validSqlClarification(c)||!clarificationUuid(task.id)||c.turns.some(t=>t.taskId===task.id)||
   task.humanClarified!==true||task.directAutonomousEligible!==false||task.clarificationOriginTaskId!==c.originalTaskId||task.contextId!==c.contextId||
+  c.syncSnapshotHash!==task.syncInput?.snapshotHash||
   task.message!==c.turns.at(-1).answer||typeof task.initialSql!=='string')return false;
  if(body!==undefined&&(!body||typeof body!=='object'||!body.clarification))return false;
  return body===undefined||task.initialSql===body.sql&&task.message===body.message&&task.contextId===body.contextId&&

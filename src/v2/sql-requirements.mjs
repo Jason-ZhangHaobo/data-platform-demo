@@ -102,6 +102,7 @@ export function validateFrozenSqlRequirements(report,binding,source,sql){
   Object.keys(report).length!==reportKeys.length+(report.humanClarified===true?3:0)+(report.clarification!==undefined?1:0)||reportKeys.some(k=>!Object.hasOwn(report,k))||
   !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(report.taskId??'')||typeof report.request!=='string'||!report.request.trim()||report.request.length>2000||report.attempt>3||
   report.contextId!==source.contextId||report.revisionId!==source.revisionId||report.sqlHash!==source.sqlHash||
+  report.clarification!==undefined&&report.clarification.syncSnapshotHash!==source.syncInput?.snapshotHash||
   source.attribution?.kind==='ENGINEER_AUTHORED'||source.attribution&&source.attribution.originAgentTaskId!==report.taskId)throw fail();
  const task={id:binding.taskId,message:report.request,contextId:source.contextId,revisionId:source.revisionId,sql,
   ...clarificationAttribution(report),...(report.clarification?{clarification:report.clarification}:{}),
