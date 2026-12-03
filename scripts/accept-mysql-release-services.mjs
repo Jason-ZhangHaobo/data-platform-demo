@@ -13,7 +13,7 @@ export async function verifyMysqlCustomerScope({base, api, selector, holdings, c
   assert.equal(expectedRows.length, 2);
   const [allowed, forbidden] = expectedRows;
   assert.notEqual(allowed.client_id, forbidden.client_id);
-  assert.notEqual(allowed.holding_market_value, forbidden.holding_market_value);
+  assert.notEqual(allowed.total_assets, forbidden.total_assets);
   const evidencePath = "/data-services/task-evidence?" + selector;
   const requestId = randomUUID();
   const expectedVersionGrants = {[holdings.id]: holdings.versionId, [combined.id]: combined.versionId};
