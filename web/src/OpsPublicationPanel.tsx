@@ -15,6 +15,49 @@ const statuses: Record<string,string> = {
 };
 const label = (value?: string) => (value && statuses[value]) || "状态待确认";
 
+export function OpsPublicationBatches({target,evidence,selectedBatchId,lineagePanelId,onViewLineage}: {
+  target: Parameters<typeof publicationMonitorHref>[0]; evidence: Evidence; selectedBatchId?: string;
+  lineagePanelId: string; onViewLineage: (id:string)=>void;
+}) {
+  return <div className="ops-live-table-v2 ops-publication-batches">
+    <table role="table" aria-label="确切发布批次">
+      <caption><span>发布编号 <code>{target.releaseId}</code></span><span>代码版本 <code>{target.revisionId}</code></span></caption>
+      <thead role="rowgroup"><tr role="row">
+        <th role="columnheader" scope="col">原批次编号</th><th role="columnheader" scope="col">保存状态</th>
+        <th role="columnheader" scope="col">调度状态</th>
+        {evidence.failureSettlement && <th role="columnheader" scope="col">Worker 回执</th>}
+        <th role="columnheader" scope="col">批次操作</th>
+      </tr></thead>
+      <tbody role="rowgroup">{evidence.batches.map(batch => {
+        const {id,sequence,status,schedulerTriggered}=batch;
+        const reportHref=evidence.source && batch.reportSource && publicationBatchReportHref(target,batch.reportSource.batchId);
+        const lineageId=evidence.source && status==="SUCCEEDED" ? id : undefined;
+        const selectedBatch=Boolean(id && selectedBatchId===id);
+        return <tr role="row" key={id}>
+          <th scope="row" role="rowheader" className="ops-publication-batch-id">第 {sequence} 批 <code>{id}</code></th>
+          <td role="cell"><span className="ops-publication-cell-label" aria-hidden="true">保存状态</span>
+            <span className={`status-pill ${status?.toLowerCase()??""}`}>{batch.pendingLabel ?? label(status)}</span>
+          </td>
+          <td role="cell"><span className="ops-publication-cell-label" aria-hidden="true">调度状态</span>
+            {schedulerTriggered===true?"已触发":schedulerTriggered===false?"未触发":"待核对"}
+          </td>
+          {evidence.failureSettlement && <td role="cell"><span className="ops-publication-cell-label" aria-hidden="true">Worker 回执</span>
+            {batch.workerResult==="CONFIRMED"?"原回执已确认":batch.workerResult==="PENDING"?"待核对":"—"}
+          </td>}
+          <td role="cell" className="ops-publication-batch-actions">
+            {batch.serviceHref || reportHref || lineageId ? <div className="ops-publication-batch-controls">
+              {batch.serviceHref && <a className="button" href={batch.serviceHref} aria-label={`第 ${sequence} 批 · 接口记录`}>接口记录</a>}
+              {reportHref && <a className="button" href={reportHref} aria-label={`第 ${sequence} 批 · 批次报表`}>批次报表</a>}
+              {lineageId && <button type="button" className="button" aria-label={`第 ${sequence} 批 · 字段来源`} aria-pressed={selectedBatch}
+                aria-controls={selectedBatch?lineagePanelId:undefined} onClick={()=>onViewLineage(lineageId)}>字段来源</button>}
+            </div> : "暂无可用操作"}
+          </td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
+}
+
 export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:boolean}) {
   const location = window.location.href;
   const target = opsPublicationTarget(location,agent);
@@ -49,6 +92,7 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   const downloadHref = publication && publicationHistoryExportHref(publication);
   const activeSelection=selected?.key===key?selected:undefined;
   const activeLineage=lineage?.selection===activeSelection?lineage:undefined;
+  const lineagePanelId=agent?"agent-publication-batch-lineage":"ops-publication-batch-lineage";
   const report = evidence?.batches.find(batch => batch.id === target?.reportBatchId);
   const viewLineage=(id:string)=>{
     if(!publication)return;
@@ -69,26 +113,9 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
       : !current ? <p role="status">正在核对原发布与两个批次…</p>
       : !evidence ? <p role="alert">原发布记录暂未确认，请核对当前账号和发布来源后重新读取。</p>
       : <>
-        <div className="ops-live-table-v2">
-          <table aria-label="确切发布批次">
-            <caption>发布 {target.releaseId} · 代码版本 {target.revisionId}</caption>
-            <thead><tr><th scope="col">原批次编号</th><th scope="col">保存状态</th><th scope="col">调度状态</th>{evidence.failureSettlement && <th scope="col">Worker 回执</th>}<th scope="col">接口</th><th scope="col">报表</th></tr></thead>
-            <tbody>{evidence.batches.map(batch => <tr key={batch.id}>
-              <th scope="row">第 {batch.sequence} 批 <small>{batch.id}</small></th>
-              <td>{batch.pendingLabel ?? label(batch.status)}</td><td>{batch.schedulerTriggered ? "已触发" : "未触发"}</td>
-              {evidence.failureSettlement && <td>{batch.workerResult==="CONFIRMED"?"原回执已确认":batch.workerResult==="PENDING"?"待核对":"—"}</td>}
-              <td>{batch.serviceHref ? <a href={batch.serviceHref}>查看第 {batch.sequence} 批接口</a> : "—"}</td>
-              <td>{batch.reportSource && publication ? <a href={publicationBatchReportHref(publication, batch.reportSource.batchId)}>查看第 {batch.sequence} 批报表</a> : "—"}</td>
-            </tr>)}</tbody>
-          </table>
-        </div>
-        {publication&&<div className="agent-delivery-actions">
-          {evidence.batches.map(({id,status,sequence})=>status==="SUCCEEDED"&&id&&
-            <button type="button" className="button" key={id} aria-pressed={activeSelection?.id===id} onClick={()=>viewLineage(id)}>
-              查看第 {sequence} 批字段来源
-            </button>)}
-        </div>}
-        {activeSelection&&<section className="ops-batch-lineage-v2" aria-label="所选批次字段来源">
+        <OpsPublicationBatches target={publication??target} evidence={evidence} selectedBatchId={activeSelection?.id}
+          lineagePanelId={lineagePanelId} onViewLineage={viewLineage}/>
+        {activeSelection&&<section id={lineagePanelId} className="ops-batch-lineage-v2" aria-label="所选批次字段来源">
           {!activeLineage ?
             <p role="status">正在核对所选批次的字段来源…</p> :
            activeLineage.failed ? <p role="alert">原批次的字段来源暂未确认。可重新读取。</p> :
