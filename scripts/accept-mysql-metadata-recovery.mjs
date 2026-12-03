@@ -165,19 +165,76 @@ export async function startFixture(directory, objects, env, faults, entryPoint =
   }
 }
 
+function metadataFixtureEnvironment(database = "shuduo_metadata_test") {
+  const mysqlPassword = process.env.SHUDUO_TEST_METADATA_PASSWORD;
+  assert.ok(mysqlPassword, "Missing disposable CI MySQL metadata credential");
+  return { V2_MYSQL_HOST: "127.0.0.1", V2_MYSQL_PORT: process.env.SHUDUO_TEST_MYSQL_PORT,
+    V2_MYSQL_DATABASE: database, V2_MYSQL_USER: "shuduo_fixture_metadata",
+    V2_MYSQL_PASSWORD: mysqlPassword, V2_MYSQL_CONNECT_ATTEMPTS: "1" };
+}
+
+export async function verifyMysqlWriterInventory() {
+  const env = metadataFixtureEnvironment("shuduo_writer_inventory_test");
+  const inspector = await MySqlMetadataBackend.open(env);
+  let reader, queryCode;
+  try {
+    reader = await mysql.createConnection({ host: env.V2_MYSQL_HOST, port: Number(env.V2_MYSQL_PORT),
+      database: env.V2_MYSQL_DATABASE, user: "shuduo_fixture_reader", password: process.env.SHUDUO_TEST_MYSQL_READER_PASSWORD });
+    const read = () => readPersistedWriters({ execute: async (...args) => {
+      try { return await reader.execute(...args); }
+      catch (error) {
+        queryCode = /^[A-Z0-9_]{1,60}$/.test(error?.code ?? "") ? error.code : "UNKNOWN";
+        throw error;
+      }
+    }});
+    const idleSnapshot = await inspector.load(PROJECT);
+    const idleWriters = await read();
+    assert.equal(idleWriters.status, "NO_PENDING_RECORDS");
+    assert.equal(idleWriters.metadataRevision, idleSnapshot.revision);
+    const writerFixture = [
+      ["release_run", { status: "SCHEDULED" }],
+      ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
+      ["manual_delivery_task", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic rehearsal data" } }],
+      ["agent", { stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
+      ["agent_background", { status: "ACTIVE", expiresAt: Date.now() + 60000 }],
+      ["agent_tick", { startedAt: Date.now() }],
+      ["agent_tick", { finishedAt: Date.now(), result: { state: "ADVANCED" } }],
+      ["service_call", { outcome: "PENDING" }],
+      ...Array.from({ length: 4097 }, () => ["service_call", { outcome: "SUCCEEDED" }]),
+    ].map(([kind, data]) => ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
+    await inspector.compareAndSwap(PROJECT, idleSnapshot.revision,
+      { ...idleSnapshot.payload, documents: [...idleSnapshot.payload.documents, ...writerFixture] });
+    const pendingWriters = await read();
+    assert.equal(pendingWriters.status, "PENDING_RECORDS", [pendingWriters.reason, queryCode].filter(Boolean).join(" "));
+    assert.equal(pendingWriters.metadataRevision, idleSnapshot.revision + 1);
+    assert.equal(pendingWriters.scheduledBatches, 1);
+    assert.equal(pendingWriters.pending.remoteResults, 2);
+    assert.equal(pendingWriters.pending.modelResults, 1);
+    assert.equal(pendingWriters.pending.activeBackgroundGrants, 1);
+    assert.equal(pendingWriters.pending.dispatchTicks, 1);
+    assert.equal(pendingWriters.pending.serviceCalls, 1);
+    assert.doesNotMatch(JSON.stringify(pendingWriters), /synthetic|signedBody/);
+    assert.equal((await inspector.load(PROJECT)).revision, pendingWriters.metadataRevision);
+    await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision, idleSnapshot.payload);
+    const restored = await read();
+    assert.equal(restored.status, "NO_PENDING_RECORDS");
+    assert.equal(restored.metadataRevision, pendingWriters.metadataRevision + 1);
+    console.log("MySQL read-only writer inventory verified with retained history");
+  } finally {
+    reader?.destroy();
+    await inspector.close();
+  }
+}
+
 export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
   assert.equal(batch.engine, "Apache Spark");
   assert.equal(batch.engineVersion, "3.5.9");
   assert.deepEqual(batch.rows, expectedRows);
   assert.equal(batch.testSqlValidation.passed, true);
-  const mysqlPassword = process.env.SHUDUO_TEST_METADATA_PASSWORD;
-  assert.ok(mysqlPassword, "Missing disposable CI MySQL metadata credential");
-  const env = { V2_MYSQL_HOST: "127.0.0.1", V2_MYSQL_PORT: process.env.SHUDUO_TEST_MYSQL_PORT,
-    V2_MYSQL_DATABASE: "shuduo_metadata_test", V2_MYSQL_USER: "shuduo_fixture_metadata",
-    V2_MYSQL_PASSWORD: mysqlPassword, V2_MYSQL_CONNECT_ATTEMPTS: "1" };
+  const env = metadataFixtureEnvironment();
   const root = await mkdtemp(join(tmpdir(), "shuduo-mysql-metadata-"));
   const objects = join(root, "objects");
-  let instance, inspector, writerEvidenceReader, bootCount = 0;
+  let instance, inspector, bootCount = 0;
   const instanceIds = new Set();
   try {
     await mkdir(objects);
@@ -185,30 +242,6 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
     inspector = await MySqlMetadataBackend.open(env);
     const [[{ version }]] = await inspector.pool.query("SELECT VERSION() AS version");
     assert.match(version, /^8\./);
-    writerEvidenceReader = await mysql.createConnection({ host: env.V2_MYSQL_HOST, port: Number(env.V2_MYSQL_PORT),
-      database: env.V2_MYSQL_DATABASE, user: "shuduo_fixture_reader", password: process.env.SHUDUO_TEST_MYSQL_READER_PASSWORD });
-    const idleSnapshot = await inspector.load(PROJECT);
-    const idleWriters = await readPersistedWriters(writerEvidenceReader);
-    assert.equal(idleWriters.status, "NO_PENDING_RECORDS");
-    assert.equal(idleWriters.metadataRevision, idleSnapshot.revision);
-    const writerFixture = [
-      ["release_run", { status: "SCHEDULED" }],
-      ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
-      ["agent", { stage: "MODEL_OUTCOME_UNKNOWN", message: "synthetic hidden request" }],
-    ].map(([kind, data]) => ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
-    await inspector.compareAndSwap(PROJECT, idleSnapshot.revision,
-      { ...idleSnapshot.payload, documents: [...idleSnapshot.payload.documents, ...writerFixture] });
-    const pendingWriters = await readPersistedWriters(writerEvidenceReader);
-    assert.equal(pendingWriters.metadataRevision, idleSnapshot.revision + 1);
-    assert.equal(pendingWriters.status, "PENDING_RECORDS");
-    assert.equal(pendingWriters.scheduledBatches, 1);
-    assert.equal(pendingWriters.pending.remoteResults, 1);
-    assert.equal(pendingWriters.pending.modelResults, 1);
-    assert.doesNotMatch(JSON.stringify(pendingWriters), /synthetic|signedBody/);
-    assert.equal((await inspector.load(PROJECT)).revision, pendingWriters.metadataRevision);
-    await inspector.compareAndSwap(PROJECT, pendingWriters.metadataRevision, idleSnapshot.payload);
-    writerEvidenceReader.destroy();
-    writerEvidenceReader = undefined;
     const metadataFailureSlug = "metadata-incomplete-draft", dataFailureSlug = "object-incomplete-draft";
     const refusedSnapshotId = "release-run:" + source.failedObjectBatchId;
     const orphanSnapshotId = "release-run:" + source.orphanObjectBatchId;
@@ -471,7 +504,6 @@ export async function verifyMysqlMetadataRecovery({ batch, expectedRows }) {
   } finally {
     try { await instance?.stop(); }
     finally {
-      writerEvidenceReader?.destroy();
       await inspector?.close();
       await rm(root, { recursive: true, force: true });
     }

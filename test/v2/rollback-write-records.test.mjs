@@ -29,7 +29,7 @@ test("rollback evidence separates registered future schedules, active records an
   const observed = snapshot(1);
   assert.equal(observed.status, "PENDING_RECORDS");
   assert.deepEqual(observed.pending, { activeOperations: 1, activeBackgroundGrants: 1, agentWakes: 2, signedWakes: 1,
-    releaseTicks: 1, modelResults: 2, remoteResults: 3, persistencePending: false });
+    releaseTicks: 1, dispatchTicks: 0, serviceCalls: 0, modelResults: 2, remoteResults: 3, persistencePending: false });
   documents.agent_wake.push({ status: "fictional-unknown" });
   assert.equal(snapshot().status, "UNCONFIRMED");
   assert.equal(snapshot().unrecognizedStates, 1);
@@ -37,6 +37,30 @@ test("rollback evidence separates registered future schedules, active records an
   delete persistence.dataState.dirty;
   assert.equal(snapshot().status, "UNCONFIRMED");
   assert.equal(snapshot().pending, undefined);
+});
+
+test("the rollback inventory counts standalone rehearsal, unfinished dispatch and admitted queries", () => {
+  const documents = {
+    manual_delivery_task: [{ status: "RUNNING", remoteSubmission: {} }],
+    agent_tick: [{ startedAt: 900 }, { finishedAt: 950, result: { state: "ADVANCED" } }],
+    service_call: [{ outcome: "PENDING" }, { outcome: "SUCCEEDED" }],
+  };
+  const snapshot = () => rollbackWriteRecords({ store: { list: kind => documents[kind] ?? [] }, project: PROJECT, now: 1000,
+    metadata: { healthy: true, dirty: false, remoteRevision: 4 },
+    persistence: { healthy: true, dataState: { healthy: true, dirty: false, remoteRevision: 5 } }, activeOperations: 0 });
+  const observed = snapshot();
+  assert.equal(observed.status, "PENDING_RECORDS");
+  assert.equal(observed.pending.dispatchTicks, 1);
+  assert.equal(observed.pending.serviceCalls, 1);
+  assert.equal(observed.pending.remoteResults, 1);
+  documents.manual_delivery_task[0].status = "FAILED";
+  documents.agent_tick[0] = { finishedAt: 990, result: { state: "STEP_FAILED" } };
+  documents.service_call[0].outcome = "TIMED_OUT";
+  assert.equal(snapshot().status, "NO_PENDING_RECORDS");
+  documents.agent_tick.push({ finishedAt: 995 });
+  documents.service_call.push({ outcome: "UNRECOGNIZED" });
+  assert.equal(snapshot().status, "UNCONFIRMED");
+  assert.equal(snapshot().unrecognizedStates, 2);
 });
 
 test("legacy metadata can be observed through one bounded SELECT without upgrading the control plane", async () => {
@@ -72,6 +96,17 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
   assert.equal(pending.pending.remoteResults, 1);
   assert.equal(pending.pending.modelResults, 1);
   assert.equal(pending.pending.activeBackgroundGrants, 1);
+  rows = [
+    { ...first, kind: "manual_delivery_task", job_status: "RUNNING", remote_kind: "OBJECT" },
+    { ...first, kind: "agent_tick", tick_result_kind: null, tick_result_state: null, tick_finished_kind: null, tick_finished_at: null },
+    { ...first, kind: "agent_tick", tick_result_kind: "OBJECT", tick_result_state: "ADVANCED", tick_finished_kind: "UNSIGNED INTEGER", tick_finished_at: "1796316000000" },
+    { ...first, kind: "service_call", call_outcome: "PENDING" },
+  ];
+  const admitted = await observed();
+  assert.equal(admitted.status, "PENDING_RECORDS");
+  assert.equal(admitted.pending.dispatchTicks, 1);
+  assert.equal(admitted.pending.serviceCalls, 1);
+  assert.equal(admitted.pending.remoteResults, 1);
   rows = [{ ...first, kind: "publication_wake", signed_state: "unrecognized fixture state" }];
   const unrecognized = await observed();
   assert.equal(unrecognized.status, "UNCONFIRMED");

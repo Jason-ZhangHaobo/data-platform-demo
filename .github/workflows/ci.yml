@@ -95,14 +95,17 @@ jobs:
           MYSQL_PWD=root mysql --no-defaults --protocol=socket --user=root --batch <<SQL
           CREATE DATABASE shuduo_ingestion_test CHARACTER SET utf8mb4;
           CREATE DATABASE shuduo_metadata_test CHARACTER SET utf8mb4;
+          CREATE DATABASE shuduo_writer_inventory_test CHARACTER SET utf8mb4;
           CREATE DATABASE shuduo_agent_publication_test CHARACTER SET utf8mb4;
           CREATE USER 'shuduo_fixture_reader'@'127.0.0.1' IDENTIFIED BY '$reader_password';
           CREATE USER 'shuduo_fixture_writer'@'127.0.0.1' IDENTIFIED BY '$writer_password';
           CREATE USER 'shuduo_fixture_metadata'@'127.0.0.1' IDENTIFIED BY '$metadata_password';
           GRANT SELECT ON \`shuduo\_ingestion\_test\`.* TO 'shuduo_fixture_reader'@'127.0.0.1';
           GRANT SELECT ON \`shuduo\_metadata\_test\`.* TO 'shuduo_fixture_reader'@'127.0.0.1';
+          GRANT SELECT ON \`shuduo\_writer\_inventory\_test\`.* TO 'shuduo_fixture_reader'@'127.0.0.1';
           GRANT CREATE, SELECT, INSERT, UPDATE, ALTER, DELETE ON shuduo_ingestion_test.fixture_holdings TO 'shuduo_fixture_writer'@'127.0.0.1';
           GRANT CREATE, SELECT, INSERT, UPDATE ON \`shuduo\_metadata\_test\`.* TO 'shuduo_fixture_metadata'@'127.0.0.1';
+          GRANT CREATE, SELECT, INSERT, UPDATE ON \`shuduo\_writer\_inventory\_test\`.* TO 'shuduo_fixture_metadata'@'127.0.0.1';
           GRANT CREATE, SELECT, INSERT, UPDATE ON \`shuduo\_agent\_publication\_test\`.* TO 'shuduo_fixture_metadata'@'127.0.0.1';
           SQL
           JAVA_HOME="${JAVA_HOME_17_X64:?Runner JDK 17 is required}" \

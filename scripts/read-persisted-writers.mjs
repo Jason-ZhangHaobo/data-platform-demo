@@ -2,14 +2,17 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 import { PROJECT } from "../src/v2/request-scope.mjs";
-import { persistedWriteRecords, rollbackRecordKinds as kinds } from "../src/v2/rollback-write-records.mjs";
+import { persistedWriteRecords, rollbackRecordKinds as kinds, settledServiceCallOutcomes } from "../src/v2/rollback-write-records.mjs";
 const rowLimit = 4096;
 const protocol = "shuduo-persisted-writer-evidence/v1";
 const scope = "PERSISTED_METADATA_ONLY";
 const unconfirmed = reason => ({ protocol, scope, status: "UNCONFIRMED", reason });
+const numericTimestampTypes = ["INTEGER", "UNSIGNED INTEGER", "DOUBLE"];
+const sqlTimestampTypes = numericTimestampTypes.map(type => "'" + type + "'").join(",");
 
 // The project row provides one committed snapshot. JSON_TABLE leaves business
 // data, authentication records, requests and signed payloads in the database.
+// Completed, well-formed query records do not consume the bounded pending scan.
 const query = `
   SELECT /*+ MAX_EXECUTION_TIME(5000) */
     s.revision, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS observed_at_ms,
@@ -21,7 +24,13 @@ const query = `
     LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.status')), 80) AS job_status,
     LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.stage')), 80) AS job_stage,
     LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.state')), 80) AS signed_state,
-    CASE WHEN JSON_TYPE(JSON_EXTRACT(d.record_json, '$.expiresAt')) IN ('INTEGER','DOUBLE')
+    LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.outcome')), 80) AS call_outcome,
+    JSON_TYPE(JSON_EXTRACT(d.record_json, '$.result')) AS tick_result_kind,
+    LEFT(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.result.state')), 80) AS tick_result_state,
+    JSON_TYPE(JSON_EXTRACT(d.record_json, '$.finishedAt')) AS tick_finished_kind,
+    CASE WHEN d.kind = 'agent_tick' AND JSON_TYPE(JSON_EXTRACT(d.record_json, '$.finishedAt')) IN (${sqlTimestampTypes})
+      THEN JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.finishedAt')) END AS tick_finished_at,
+    CASE WHEN JSON_TYPE(JSON_EXTRACT(d.record_json, '$.expiresAt')) IN (${sqlTimestampTypes})
       THEN JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.expiresAt')) END AS expires_at,
     JSON_TYPE(JSON_EXTRACT(d.record_json, '$.remoteSubmission')) AS remote_kind,
     JSON_TYPE(JSON_EXTRACT(d.record_json, '$.resultUnknown')) AS unknown_kind,
@@ -32,6 +41,11 @@ const query = `
     project VARCHAR(100) PATH '$.project' ERROR ON EMPTY ERROR ON ERROR,
     record_json LONGTEXT PATH '$.data' ERROR ON EMPTY ERROR ON ERROR
   )) AS d ON d.kind IN (${kinds.map(kind => "'" + kind + "'").join(",")})
+    AND CASE WHEN CAST(d.kind AS BINARY) = 'service_call' AND CAST(d.project AS BINARY) = CAST(s.project_id AS BINARY)
+      AND JSON_TYPE(d.record_json) = 'OBJECT'
+      THEN NOT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.record_json, '$.outcome')) AS BINARY)
+        IN (${settledServiceCallOutcomes.map(outcome => "'" + outcome + "'").join(",")}), FALSE)
+      ELSE TRUE END
   WHERE s.project_id = ?
   LIMIT ${rowLimit + 1}
 `;
@@ -55,11 +69,18 @@ export async function readPersistedWriters(connection) {
     if (!records.has(row.kind) || row.record_matches !== 1 || row.record_valid !== 1 ||
         ![null, "NULL", "OBJECT"].includes(row.remote_kind) ||
         ![null, "NULL", "BOOLEAN"].includes(row.unknown_kind)) return unconfirmed("METADATA_RECORD_UNCONFIRMED");
+    if (row.kind === "agent_tick" && (![null, "OBJECT"].includes(row.tick_result_kind) ||
+        (row.tick_finished_kind !== null && !numericTimestampTypes.includes(row.tick_finished_kind)))) return unconfirmed("METADATA_RECORD_UNCONFIRMED");
     records.get(row.kind).push({
       status: row.job_status, stage: row.job_stage, state: row.signed_state,
       expiresAt: row.expires_at === null ? undefined : Number(row.expires_at),
       remoteSubmission: row.remote_kind === "OBJECT",
       resultUnknown: row.unknown_kind === "BOOLEAN" && row.result_unknown === 1,
+      outcome: row.call_outcome,
+      ...(row.kind === "agent_tick" ? {
+        result: row.tick_result_kind === "OBJECT" ? { state: row.tick_result_state } : undefined,
+        finishedAt: row.tick_finished_at === null ? undefined : Number(row.tick_finished_at),
+      } : {}),
     });
   }
 
