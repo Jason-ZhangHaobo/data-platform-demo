@@ -117,10 +117,12 @@ export async function readSyncedPositions(client) {
 }
 function checkedSyncedPositions(value) {
   const selection = parseSyncSqlSelection(value?.selection);
+  const mirror=selection.kind===materializedSyncInputKind && selection.mode==='INCREMENTAL_MIRROR';
   if (value?.contextId !== "holdings-t1" ||
-      value.sourceType !== undefined && (selection.kind !== archivedSyncInputKind || value.sourceType !== "SERVER_MYSQL") ||
-      value.syncMode !== undefined && (value.sourceType !== "SERVER_MYSQL" || value.syncMode !== "INCREMENTAL_UPSERT" ||
-        !Number.isInteger(value.retainedRows) || value.retainedRows<0 || value.retainedRows>value.rowCount) ||
+      (mirror ? value.sourceType!=='SERVER_MYSQL'||value.syncMode!=='INCREMENTAL_MIRROR'||value.retainedRows!==undefined :
+        value.sourceType !== undefined && (selection.kind !== archivedSyncInputKind || value.sourceType !== "SERVER_MYSQL") ||
+        value.syncMode !== undefined && (value.sourceType !== "SERVER_MYSQL" || value.syncMode !== "INCREMENTAL_UPSERT" ||
+          !Number.isInteger(value.retainedRows) || value.retainedRows<0 || value.retainedRows>value.rowCount)) ||
       value.retainedRows !== undefined && value.syncMode === undefined ||
       ![selection.runId, value.taskId, value.sourceRevisionId, value.metadataVersionId].every(id => matches(identifier,id)) ||
       !matches(digest,selection.targetHash) || !Number.isInteger(value.rowCount) || value.rowCount < (selection.kind===materializedSyncInputKind?0:1) || value.rowCount > 500 ||
@@ -129,7 +131,8 @@ function checkedSyncedPositions(value) {
   if(selection.kind&&selection.taskId!==value.taskId)throw Error('原持仓批次与任务未核对一致');
   return { contextId:value.contextId, selection,
     taskId:value.taskId,sourceRevisionId:value.sourceRevisionId,metadataVersionId:value.metadataVersionId,rowCount:value.rowCount,
-    ...(value.sourceType && {sourceType:value.sourceType}), ...(value.syncMode ? {syncMode:value.syncMode,retainedRows:value.retainedRows} : {}),
+    ...(value.sourceType && {sourceType:value.sourceType}), ...(value.syncMode ? {syncMode:value.syncMode} : {}),
+    ...(value.retainedRows!==undefined ? {retainedRows:value.retainedRows} : {}),
     ...(value.verifiedCurrency === "CNY" ? {verifiedCurrency:"CNY"} : {}) };
 }
 
@@ -164,15 +167,15 @@ export async function readMaterializedSyncSqlArchives(client){
  const value=await client.request('/development/synced-positions/materialized');
  if(value?.protocol!=='shuduo-materialized-holdings/v1'||value.readOnly!==true||!Array.isArray(value.candidates)||value.candidates.length>100)throw Error('完整持仓快照目录未确认');
  const seen=new Set();return value.candidates.map(c=>{
-  const {taskId,runId,targetTable,mode,targetHash,landingSnapshotHash,taskName,rowCount,finishedAt,verification,changeEpochId,changeStateHash}=c??{};
-  const selection=parseSyncSqlSelection({kind:materializedSyncInputKind,targetTable,taskId,runId,targetHash,landingSnapshotHash,mode,...(mode==='INCREMENTAL_CHANGELOG'?{changeEpochId,changeStateHash}:{})});
+  const {taskId,runId,targetTable,mode,targetHash,landingSnapshotHash,taskName,rowCount,finishedAt,verification,changeEpochId,changeStateHash,landingReceiptHash}=c??{};
+  const selection=parseSyncSqlSelection({kind:materializedSyncInputKind,targetTable,taskId,runId,targetHash,landingSnapshotHash,mode,...(mode==='INCREMENTAL_CHANGELOG'?{changeEpochId,changeStateHash}:{}),...(mode==='INCREMENTAL_MIRROR'?{landingReceiptHash}:{})});
   if(seen.has(runId)||typeof taskName!=='string'||!taskName.trim()||taskName.length>100||!Number.isInteger(rowCount)||rowCount<0||rowCount>500||!Number.isFinite(Date.parse(finishedAt))||verification!=='REQUIRES_CHECK')throw Error('完整快照目录不完整');seen.add(runId);return {...selection,taskName,rowCount,finishedAt,verification};
  });
 }
 export async function readMaterializedSyncedPositions(client,expected){
  if(![expected.taskId,expected.runId].every(v=>matches(identifier,v)&&v.length===36))throw Error('请选择确切完整快照的任务/运行UUID');
  const offer=checkedSyncedPositions(await client.request(`/development/synced-positions/materialized/${expected.taskId}/${expected.runId}`));
- if(offer.selection.kind!==materializedSyncInputKind||offer.taskId!==expected.taskId||offer.selection.runId!==expected.runId||['targetTable','mode','targetHash','landingSnapshotHash','changeEpochId','changeStateHash'].some(k=>expected[k]!==undefined&&offer.selection[k]!==expected[k]))throw Error('所选完整快照、模式或控制摘要已变化，未自动替换');if(expected.rowCount!==undefined&&expected.rowCount!==offer.rowCount)throw Error('所选完整快照行数与目录回执不一致');return offer;
+ if(offer.selection.kind!==materializedSyncInputKind||offer.taskId!==expected.taskId||offer.selection.runId!==expected.runId||['targetTable','mode','targetHash','landingSnapshotHash','changeEpochId','changeStateHash','landingReceiptHash'].some(k=>expected[k]!==undefined&&offer.selection[k]!==expected[k]))throw Error('所选完整快照、模式或控制摘要已变化，未自动替换');if(expected.rowCount!==undefined&&expected.rowCount!==offer.rowCount)throw Error('所选完整快照行数与目录回执不一致');return offer;
 }
 
 export async function readSyncReviewEvidence(client, expected) {

@@ -67,7 +67,7 @@ function AnalysisView({analysis,title,refresh,verify,fail}:{analysis:Analysis;ti
       <div><dt>顾问</dt><dd>{analysis.source.advisorId}</dd></div>
       <div><dt>数据源</dt><dd>{customerAnalysisSourceLabel(analysis.source)}</dd></div>
       <div><dt>原同步运行</dt><dd><code>{analysis.source.syncRunId}</code></dd></div>
-      {analysis.source.sourceType==='LOCAL_CSV'&&<div><dt>原目标表</dt><dd><code>{analysis.source.targetTable}</code></dd></div>}
+      {'targetTable' in analysis.source&&<div><dt>原目标表</dt><dd><code>{analysis.source.targetTable}</code></dd></div>}
       <div><dt>持仓快照摘要</dt><dd><code>{analysis.source.landingSnapshotHash}</code></dd></div>
       <div><dt>发布批次</dt><dd><code>{analysis.source.batchId}</code></dd></div>
       <div><dt>报表运行</dt><dd><code>{analysis.report.runId}</code></dd></div>

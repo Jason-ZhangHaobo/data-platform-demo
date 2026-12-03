@@ -11,6 +11,9 @@ import { createV2Server } from "../src/v2/server.mjs";
 import { referenceSql } from "../src/v2/context.mjs";
 import { readNativeSyncReview } from "../src/v2/native-sync-review-client.mjs";
 import { readPackageInputCheck } from "../src/v2/package-input-check-client.mjs";
+import { readInputEvidence } from "../src/v2/input-evidence-client.mjs";
+import { inputEvidenceReaders } from "../src/v2/input-evidence.mjs";
+import { verifySavedSyncSqlPackageInput } from "../src/v2/sync-sql-saved-lifecycle.mjs";
 import { readNativeSyncPublication, submitNativeSyncPublication } from "../src/v2/native-sync-publication-client.mjs";
 import { V2Client } from "../src/v2/client.mjs";
 import { verifyMysqlReleaseServices } from "./accept-mysql-release-services.mjs";
@@ -74,7 +77,7 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   let generations = 0;
   const {intentPlanner, reportPlanner, counts:planningCalls} = fixtureWealthReportPlanners({clarification:true});
   const app = createV2Server({ root, intentPlanner, reportPlanner, generator: async ({context}) => {
-    assert.ok(++generations <= 2, "Unexpected repeated generation");
+    assert.ok(++generations <= 3, "Unexpected repeated generation");
     assert.equal(context.expected, undefined);
     assert.ok(context.tables.every(t => t.rows === undefined));
     return {sql:referenceSql, explanation:"仓库虚构场景的固定 SQL 生成器", usage:{total_tokens:1}};
@@ -558,6 +561,49 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   assert.equal(exactInput.input.snapshotHash,exactRun.syncInput.snapshotHash);
   t.diagnostic(JSON.stringify({mysqlIncrementalArchive:true,updatedSourceRows:1,retainedRows:1,archivedPositions:2,
     customerAssets:exactRun.rows.map(row=>row.total_assets),targetOverwritten:true,archiveProofVerified:true,deliveryPrepared:true}));
+
+  // Use the canonical two-decimal, same-day source for the development contract.
+  const developmentMirror=await api('/sync/tasks',201,{...snapshotConfig,name:'虚构清仓镜像开发',
+    mode:'INCREMENTAL_MIRROR',targetTable:'raw_positions_development_mirror'},'mirror-development-task');
+  const developmentMirrorPath='/sync/tasks/'+developmentMirror.id+'/run';
+  const developmentSeed=await api(developmentMirrorPath,200,{},'mirror-development-seed');
+  assert.equal(developmentSeed.finalCount,1);
+  await writer.execute('DELETE FROM fixture_holdings WHERE position_id=?',[initial[1][0]]);
+  const developmentCleared=await api(developmentMirrorPath,200,{},'mirror-development-clear');
+  assert.deepEqual([developmentCleared.finalCount,developmentCleared.deleted],[0,1]);
+  await writer.execute(insert,initial[1]);
+  const developmentLater=await api(developmentMirrorPath,200,{},'mirror-development-reopen');
+  assert.equal(developmentLater.finalCount,1);
+  const frozenMirror=await api('/development/synced-positions/materialized/'+developmentMirror.id+'/'+developmentCleared.id,200);
+  assert.equal(frozenMirror.selection.landingReceiptHash,developmentCleared.landingReceiptHash);
+  assert.equal(frozenMirror.rowCount,0);
+  const initiatedMirror=await api('/agent/tasks',202,{contextId:'holdings-t1',message:'计算原镜像清仓批次的资产并保留现金',
+    sql:'SELECT 1',syncInput:frozenMirror.selection},'mysql-mirror-cleared-agent');
+  const completedMirror=await waitForTask('/agent/tasks/'+initiatedMirror.id,initiatedMirror);
+  const runMirror=await api('/runs/'+completedMirror.runId,200);
+  assert.equal(runMirror.engineVersion,'3.5.9');
+  assert.equal(runMirror.mainSqlExecuted,true);
+  assert.equal(runMirror.validation.regressions.length,5);
+  assert.ok(runMirror.validation.passed);
+  assert.deepEqual(runMirror.rows.map(row=>[row.total_assets,row.holding_market_value,row.security_count]),[['300.00','0.00',0],['200.00','0.00',0]]);
+  assert.equal(runMirror.syncInput.runId,developmentCleared.id);
+  assert.equal(generations,3);
+  const startedMirrorDelivery=await api('/agent/tasks/'+completedMirror.id+'/prepare-delivery',202,{},'mysql-mirror-cleared-delivery');
+  const mirrorDelivery=await waitForTask('/agent/deliveries/'+startedMirrorDelivery.id,startedMirrorDelivery);
+  const mirrorBinding={packageId:mirrorDelivery.packageId,packageDigest:mirrorDelivery.packageDigest};
+  const mirrorInput=await readPackageInputCheck(readOnlyClient,mirrorBinding);
+  assert.equal(mirrorInput.input.proof.scope,'RETAINED_MYSQL_MIRROR_SNAPSHOT');
+  assert.equal(mirrorInput.input.proof.targetRows,0);
+  const mirrorWorkflow=await api('/agent/tasks/'+completedMirror.id+'/workflow',200);
+  assert.equal(mirrorWorkflow.verification.testSqlValidation.passed,true);
+  const mirrorSidecar=await readInputEvidence(readOnlyClient,mirrorBinding);
+  const mirrorReaders=inputEvidenceReaders(mirrorSidecar,{bundle:mirrorWorkflow.package,project:mirrorSidecar.projectId,actor:mirrorSidecar.actorId});
+  const mirrorOffline=verifySavedSyncSqlPackageInput({...mirrorReaders,originalPackage:mirrorWorkflow.package,packageDigest:mirrorBinding.packageDigest,
+    project:mirrorSidecar.projectId,actor:mirrorSidecar.actorId});
+  assert.deepEqual(mirrorOffline.input,mirrorInput.input);
+  t.diagnostic(JSON.stringify({mysqlMirrorAgent:true,targetRestored:developmentLater.finalCount,frozenPositions:0,
+    retainedCash:[300,200],sparkVersion:runMirror.engineVersion,regressions:5,packageFiles:Object.keys(mirrorWorkflow.package.files).length,
+    rehearsalPassed:true,portableProofVerified:true,upstreamCoverageVerified:false}));
 
   t.diagnostic(JSON.stringify({mirrorMySQLVersion:probe.serverVersion,mirrorSeed:mirrorSeed.finalCount,
     mirrorUpdates:mirrored.updated,mirrorDeletes:[mirrored.deleted,cleared.deleted],mirrorFinal:cleared.finalCount,

@@ -59,10 +59,11 @@ function validMysqlLanding(value){
      new Set(rows.map(row=>row?.run_id)).size!==rows.length||!rows.every(row=>byRun.has(row?.run_id))))return false;
  try{
   for(const row of snapshots){
-   if(!exact(row,snapshotKeys)||!sha(row.snapshot_hash)||row.target_table!=='raw_positions'||typeof row.payload!=='string'||
+   const run=byRun.get(row.run_id),task=byTask.get(run.taskId);
+   if(!task||!exact(row,snapshotKeys)||!sha(row.snapshot_hash)||row.target_table!==task.targetTable||typeof row.payload!=='string'||
      !Number.isSafeInteger(row.byte_count)||row.byte_count<1||row.byte_count>1024*1024)return false;
-   const payload=JSON.parse(row.payload),run=byRun.get(row.run_id),task=byTask.get(run.taskId);
-   if(!task||!exact(payload,['binding','createdAt','format','rows','runId','targetHash','targetTable'])||
+   const payload=JSON.parse(row.payload);
+   if(!exact(payload,['binding','createdAt','format','rows','runId','targetHash','targetTable'])||
      payload.runId!==run.id||payload.targetTable!==row.target_table||payload.format!=='shuduo-sync-run/v1'||
      !exact(payload.binding,landingBinding)||!Object.values(payload.binding).every(text)||
      !text(payload.createdAt)||!sha(payload.targetHash)||!Array.isArray(payload.rows)||payload.rows.length!==run.finalCount||payload.rows.length>500)return false;
@@ -70,13 +71,18 @@ function validMysqlLanding(value){
    if(!payload.rows.every(item=>exact(item,fields)&&Object.values(item).every(scalar)))return false;
   }
   for(const row of receipts){
-   if(!exact(row,['run_id','target_table','payload','receipt_hash'])||!sha(row.receipt_hash)||row.target_table!=='raw_positions'||typeof row.payload!=='string')return false;
+   const run=byRun.get(row.run_id),task=byTask.get(run.taskId);
+   if(!task||!exact(row,['run_id','target_table','payload','receipt_hash'])||!sha(row.receipt_hash)||row.target_table!==task.targetTable||typeof row.payload!=='string')return false;
    const data=JSON.parse(row.payload);
    const keys=['protocol','runId','targetTable','binding','mode','sourceType','requestHash','landedAt','readCount','inserted','updated','unchanged','deleted','finalCount','targetHash','snapshotStatus','landingSnapshotHash'];
+   if(task.mode==='INCREMENTAL_MIRROR'){
+    if(!sha(data.sourceIdentity))return false;
+    keys.push('sourceIdentity');
+   }
    if(Object.hasOwn(data,'watermark'))keys.push('watermark');
    if(Object.hasOwn(data,'contractCheckId'))keys.push('contractCheckId');
    if(Object.hasOwn(data,'retainedRowOrigins'))keys.push('retainedRowOrigins');
-   if(!exact(data,keys)||data.sourceType!=='SERVER_MYSQL'||data.runId!==row.run_id||
+   if(!exact(data,keys)||data.sourceType!=='SERVER_MYSQL'||data.mode!==task.mode||data.targetTable!==row.target_table||data.runId!==row.run_id||
      !exact(data.binding,landingBinding)||!Object.values(data.binding).every(text)||
      !Object.entries(data).every(([key,item])=>key==='binding'||key==='retainedRowOrigins'||scalar(item))||
      ('retainedRowOrigins' in data&&(!Array.isArray(data.retainedRowOrigins)||data.retainedRowOrigins.length>500||

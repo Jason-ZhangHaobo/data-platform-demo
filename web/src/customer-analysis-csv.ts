@@ -10,6 +10,7 @@ export function displayHoldingRatio(ratio:string) {
 
 export function customerAnalysisSourceLabel(source:CustomerAssetAnalysis['source']) {
   if(source.sourceType==='LOCAL_CSV') return 'CSV 完整持仓快照（'+source.targetRows+' 行）';
+  if(source.syncMode==='INCREMENTAL_MIRROR') return 'MySQL 完整镜像快照（'+source.targetRows+' 行）';
   return source.syncMode==='INCREMENTAL_UPSERT'
     ? 'MySQL 增量持仓归档（保留 '+source.retainedRows+' 行）'
     : 'MySQL 全量持仓归档';

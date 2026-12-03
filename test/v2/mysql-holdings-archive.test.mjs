@@ -11,8 +11,8 @@ import {createV2Server, PROJECT} from '../../src/v2/server.mjs';
 import {V2Client} from '../../src/v2/client.mjs';
 import {runV2Cli} from '../../bin/shuduo.mjs';
 import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
-import {readArchivedSyncedPositions, readSyncSqlArchives} from '../../src/v2/sync-sql-output-schema-client.mjs';
-import {archivedSyncSqlInput, materializedSyncSqlCandidates, syncSqlArchiveCandidates} from '../../src/v2/sync-sql-archive.mjs';
+import {readArchivedSyncedPositions, readSyncSqlArchives, readMaterializedSyncSqlArchives, readMaterializedSyncedPositions} from '../../src/v2/sync-sql-output-schema-client.mjs';
+import {archivedSyncSqlInput, materializedSyncSqlCandidates, materializedSyncSqlInput, syncSqlArchiveCandidates} from '../../src/v2/sync-sql-archive.mjs';
 import {freezeSyncSqlInput, readSyncSqlInput, syncSqlContractId, syncSqlOutputColumns, syncSqlOutputSchemaDetails} from '../../src/v2/sync-sql-input.mjs';
 import {checkRegisteredPackageInput} from '../../src/v2/package-input-check.mjs';
 import {checkedPackageInputCheck,readPackageInputCheck} from '../../src/v2/package-input-check-client.mjs';
@@ -118,6 +118,60 @@ test('a MySQL mirror serializes requests and reuses a precommit interrupted run 
   assert.equal(recovered.id,prior.id);
   assert.equal(recovered.deleted,1);
   assert.equal(ingestion.retainedRunSnapshot(task.id,seed.id).rowCount,f.rows.length+1);
+});
+
+test('a cleared MySQL mirror binds its exact receipt and stays reproducible after holdings return', async t=>{
+  const f=await setup(t),{ingestion,store,landingStore}=f.resources,actor='local-engineer';
+  const task=ingestion.createTask({name:'原清仓镜像',sourceId:f.source.id,targetTable:'cleared_holdings_mirror',
+    mode:'INCREMENTAL_MIRROR',mapping:f.mapping,keyFields:['position_id']});
+  const seed=await ingestion.runServerMysqlTask(task.id);
+  const original=f.rows.splice(0);
+  const cleared=await ingestion.runServerMysqlTask(task.id);
+  f.rows.push({...original[0],amount_rmb:'5000.00'});
+  const later=await ingestion.runServerMysqlTask(task.id);
+  assert.deepEqual([seed.finalCount,cleared.finalCount,later.finalCount],[original.length,0,1]);
+  assert.equal(cleared.deleted,original.length);
+  const reads=f.reads();
+  await new Promise(resolve=>f.app.server.listen(0,'127.0.0.1',resolve));
+  const client=new V2Client({baseUrl:'http://127.0.0.1:'+f.app.server.address().port+'/api/v2'});
+  const listing=await readMaterializedSyncSqlArchives(client),candidate=listing.find(item=>item.runId===cleared.id);
+  const offer=await readMaterializedSyncedPositions(client,candidate);
+  assert.equal(offer.rowCount,0);
+  assert.equal(offer.sourceType,'SERVER_MYSQL');
+  assert.equal(offer.selection.landingReceiptHash,cleared.landingReceiptHash);
+  assert.ok(!(await readSyncSqlArchives(client)).some(row=>row.runId===cleared.id));
+  let cli;
+  assert.equal(await runV2Cli(['sql','materialized-positions','--task-id',task.id,'--run-id',cleared.id],{},
+    {client,output:line=>{cli=JSON.parse(line);},error:()=>{}}),0);
+  assert.deepEqual(cli,offer);
+  const mcp=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{
+    name:'sql_materialized_positions',arguments:{taskId:task.id,runId:cleared.id,landingReceiptHash:cleared.landingReceiptHash}
+  }},{client}));
+  assert.deepEqual(mcp.result.structuredContent,offer);
+  await assert.rejects(readMaterializedSyncedPositions(client,{...candidate,landingReceiptHash:'0'.repeat(64)}));
+  const archive=materializedSyncSqlInput(f.resources,task.id,cleared.id);
+  assert.deepEqual(archive.context.expected.map(row=>[row.total_assets,row.security_count]),[['300.00',0],['200.00',0]]);
+  const binding=freezeSyncSqlInput({...f.resources,actorId:actor,selection:offer.selection,current:archive});
+  const input={...binding,actorId:actor,agentTaskId:randomUUID(),developmentMode:'SYNTHETIC_MODEL'};
+  const bundle=store.create('delivery_package',PROJECT,syntheticPackage({binding,input,context:archive.context}));
+  const portable=buildInputEvidence({...f.resources,actor,bundle,
+    readSnapshot:id=>landingStore.db.prepare('SELECT * FROM landing_run_snapshots WHERE run_id=?').get(id),
+    readReceipt:id=>landingStore.db.prepare('SELECT * FROM landing_run_receipts WHERE run_id=?').get(id)});
+  assert.deepEqual(portable.receipts.map(row=>row.run_id),[cleared.id]);
+  const reader=inputEvidenceReaders(portable,{bundle,project:PROJECT,actor});
+  const checked=verifySavedSyncSqlPackageInput({...reader,project:PROJECT,actor,originalPackage:bundle,packageDigest:bundle.digest});
+  assert.equal(checked.input.proof.scope,'RETAINED_MYSQL_MIRROR_SNAPSHOT');
+  assert.equal(checked.input.proof.targetRows,0);
+  assert.equal(checked.input.proof.landingReceiptHash,cleared.landingReceiptHash);
+  const changed=structuredClone(portable);
+  const payload=JSON.parse(changed.receipts[0].payload);
+  payload.sourceIdentity='c'.repeat(64);
+  changed.receipts[0].payload=JSON.stringify(payload);
+  changed.receipts[0].receipt_hash=publishedReportHash(payload);
+  const {evidenceHash,...body}=changed;
+  assert.throws(()=>inputEvidenceReaders({...body,evidenceHash:publishedReportHash(body)},{bundle,project:PROJECT,actor}),
+    {code:'SYNC_LANDING_RECEIPT_MISMATCH'});
+  assert.equal(f.reads(),reads);
 });
 
 test('CLI and MCP select the same MySQL archive through HTTP without rereading the source', async t => {

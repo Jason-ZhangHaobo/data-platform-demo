@@ -166,7 +166,8 @@ export function syncSqlDeliverySource({ agent, run, revision }) {
 
 export function validateSyncSqlDeliveryContext(binding, context) {
   const invalid = () => fail(422, "交付输入、同步快照摘要或独立预期不一致");
-  if (!binding || typeof binding !== "object" || Object.keys(binding).length !== (binding.kind===materializedSyncInputKind?(binding.mode==='INCREMENTAL_CHANGELOG'?17:15):binding.kind===archivedSyncInputKind?14:12)) throw invalid();
+  if (!binding || typeof binding !== "object" || Object.keys(binding).length !== (binding.kind===materializedSyncInputKind?
+    (binding.mode==='INCREMENTAL_CHANGELOG'?17:binding.mode==='INCREMENTAL_MIRROR'?16:15):binding.kind===archivedSyncInputKind?14:12)) throw invalid();
   const { targetTable: target, runId, targetHash, taskId, sourceRevisionId, metadataVersionId, rowCount, snapshotId,
     snapshotHash, actorId, agentTaskId, developmentMode } = binding;
   const selection = syncSqlSelectionFromBinding(binding);
@@ -236,11 +237,14 @@ function readInputMetadata(resources, binding, actorId) {
   const mysql = task.sourceType === "SERVER_MYSQL";
   const materialized = !mysql && binding.kind === materializedSyncInputKind;
   if (mysql) {
-    if (binding.kind !== archivedSyncInputKind || sync.landingSnapshotHash !== binding.landingSnapshotHash ||
+    const mirror = task.mode==='INCREMENTAL_MIRROR';
+    if ((mirror ? binding.kind!==materializedSyncInputKind || binding.mode!==task.mode ||
+        sync.landingReceiptHash!==binding.landingReceiptHash : binding.kind!==archivedSyncInputKind) ||
+        sync.landingSnapshotHash !== binding.landingSnapshotHash ||
         !mysqlArchiveRunMatches(resources, task, sync, frozen)) return null;
     try {
       const retained = ingestion?.retainedRunSnapshot(task.id, sync.id, {includeMysqlOrigins:true});
-      if (retained?.status !== "VERIFIED" || !mysqlRetainedRowsVerified(resources, task, sync, retained)) return null;
+      if (retained?.status !== "VERIFIED" || !mirror && !mysqlRetainedRowsVerified(resources, task, sync, retained)) return null;
     } catch { return null; }
   } else if (task.sourceType !== "LOCAL_CSV" || sync.sourceHash !== frozen.contentHash) return null;
   if (materialized) {

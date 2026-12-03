@@ -39,7 +39,7 @@ export function checkedSyncSqlScheduledSchema(value:unknown, expected:SyncSqlSch
 export function readSyncSqlOutputSchema(client:{request:(path:string)=>Promise<unknown>},input:{runId:string}):Promise<SyncSqlOutputSchema>;
 export type SyncedPositionsOffer = {contextId:"holdings-t1";selection:import('./sync-sql-selection.mjs').SyncSqlSelection;
   taskId:string;sourceRevisionId:string;metadataVersionId:string;rowCount:number;verifiedCurrency?:"CNY";sourceType?:"SERVER_MYSQL";
-  syncMode?:"INCREMENTAL_UPSERT";retainedRows?:number};
+  syncMode?:"INCREMENTAL_UPSERT"|"INCREMENTAL_MIRROR";retainedRows?:number};
 export function readSyncedPositions(client:{request:(path:string)=>Promise<unknown>}):Promise<SyncedPositionsOffer>;
 export type SyncSqlArchiveCandidate={taskId:string;runId:string;targetHash:string;landingSnapshotHash:string;taskName:string;rowCount:number;finishedAt:string;verification:'REQUIRES_CHECK';sourceType?:"SERVER_MYSQL";syncMode?:"INCREMENTAL_UPSERT"};
 export function readSyncSqlArchives(client:{request:(path:string)=>Promise<unknown>}):Promise<SyncSqlArchiveCandidate[]>;
@@ -50,4 +50,4 @@ export function readSyncReviewEvidence(client:{request:(path:string)=>Promise<un
 
 export type MaterializedSyncSqlCandidate=import('./sync-sql-selection.mjs').MaterializedSyncSelection&{taskName:string;rowCount:number;finishedAt:string;verification:'REQUIRES_CHECK'};
 export function readMaterializedSyncSqlArchives(client:{request:(path:string)=>Promise<unknown>}):Promise<MaterializedSyncSqlCandidate[]>;
-export function readMaterializedSyncedPositions(client:{request:(path:string)=>Promise<unknown>},expected:{taskId:string;runId:string;targetTable?:string;mode?:string;targetHash?:string;landingSnapshotHash?:string;changeEpochId?:string;changeStateHash?:string;rowCount?:number}):Promise<SyncedPositionsOffer>;
+export function readMaterializedSyncedPositions(client:{request:(path:string)=>Promise<unknown>},expected:{taskId:string;runId:string;targetTable?:string;mode?:string;targetHash?:string;landingSnapshotHash?:string;landingReceiptHash?:string;changeEpochId?:string;changeStateHash?:string;rowCount?:number}):Promise<SyncedPositionsOffer>;

@@ -44,14 +44,17 @@ export async function checkedCustomerAssetAnalysis(value, expected) {
     if (expected[field]!==undefined && expected[field]!==actual) invalid();
   }
   const csv=source?.sourceType==='LOCAL_CSV', incremental=source?.syncMode!==undefined;
+  const mirror=source?.sourceType==='SERVER_MYSQL' && source.syncMode==='INCREMENTAL_MIRROR';
   const change=csv && source.syncMode==='INCREMENTAL_CHANGELOG';
-  const originKeys=csv?['syncMode','targetTable','targetRows','targetHash',...(change?['changeEpochId','changeStateHash']:[])]:
+  const materialized=csv||mirror;
+  const originKeys=materialized?['syncMode','targetTable','targetRows','targetHash',...(change?['changeEpochId','changeStateHash']:[]),
+    ...(mirror?['landingReceiptHash']:[])]:
     ['landingReceiptHash',...(incremental?['syncMode','retainedRows']:[])];
   if (!exact(source,['taskId','releaseId','batchId','sequence','packageDigest','revisionId','developmentRunId',
       'sourceType','syncTaskId','syncRunId','sourceRevisionId','metadataVersionId',
       'landingSnapshotHash','snapshotHash','businessDate','advisorId',...originKeys]) ||
       (!csv && source.sourceType!=='SERVER_MYSQL') ||
-      (csv ? !['FULL','INCREMENTAL_UPSERT','INCREMENTAL_CHANGELOG'].includes(source.syncMode) ||
+      (materialized ? (mirror ? !hash(source.landingReceiptHash) : !['FULL','INCREMENTAL_UPSERT','INCREMENTAL_CHANGELOG'].includes(source.syncMode)) ||
         typeof source.targetTable!=='string' || !/^[a-z][a-z0-9_]{0,62}$/.test(source.targetTable) || !hash(source.targetHash) ||
         !Number.isSafeInteger(source.targetRows) || source.targetRows<0 || source.targetRows>500 ||
         (change && (!uuid(source.changeEpochId) || !hash(source.changeStateHash))) :
@@ -82,7 +85,7 @@ export async function checkedCustomerAssetAnalysis(value, expected) {
     checkDistribution(customer.assetClasses,holding,customer.securityCount);
     checkDistribution(customer.industries,holding,customer.securityCount);
   }
-  if(csv && securities>source.targetRows) invalid();
+  if(materialized && securities>source.targetRows) invalid();
   const {digest,...body}=value;
   const bytes=new TextEncoder().encode(inputEvidenceCanonical(body));
   const observed=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
