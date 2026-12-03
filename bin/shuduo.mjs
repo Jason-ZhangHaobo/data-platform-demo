@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { V2Client, V2_OPERATIONS } from "../src/v2/client.mjs";
+import { comparePublicationHistoryFile } from "../src/v2/publication-history-file.mjs";
 import{readSqlRunComparison,readRunComparisonCandidates}from'../src/v2/run-comparison-client.mjs';
 import {readSyncSqlOutputSchema,readSyncedPositions,readSyncReviewEvidence} from "../src/v2/sync-sql-output-schema-client.mjs";
 import {submitPublishedReport,lookupPublishedReport,resumePublishedReport,readPublishedReportResult,readPublishedReportEvidence,readPublishedReportDevelopment,readPublishedReportConsumption} from '../src/v2/published-report-client.mjs';
@@ -130,6 +131,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent v3-inspect --checkpoint ABSOLUTE_PATH
   shuduo agent v3-inspect --checkpoint ABSOLUTE_PATH --workbench [--delivery-request-id ORIGINAL_UUID]
   shuduo agent v3-reconcile --checkpoint ABSOLUTE_PATH
+  shuduo agent v3-check-monitoring-file --checkpoint ABSOLUTE_PATH --file PUBLICATION_HISTORY_JSON
   shuduo agent v3-reconcile --checkpoint ABSOLUTE_PATH --first-plan ABSOLUTE_PATH --second-plan ABSOLUTE_PATH --out-file ABSOLUTE_PATH
   shuduo agent v3-prepare-delivery --checkpoint ABSOLUTE_PATH --bill-file ABSOLUTE_PATH --confirm
   shuduo agent v3-rehearse --checkpoint ABSOLUTE_PATH --bill-file ABSOLUTE_PATH --confirm
@@ -549,10 +551,11 @@ function validateManualDeliveryFlags(parsed,argv){
 export async function runV2Cli(argv, env = process.env, options = {}) {
   const parsed = parse(argv),
     [resource, action] = parsed.positionals,
+    offlineMonitoring = resource === "agent" && action === "v3-check-monitoring-file",
     out = options.output ?? console.log,
     err = options.error ?? console.error,
     client =
-      options.client ??
+      offlineMonitoring ? undefined : options.client ??
       new V2Client({
         baseUrl:
           parsed.options.base_url ??
@@ -783,6 +786,12 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
         deliveryId:required(parsed.options,"delivery_id"),requestSha256:required(parsed.options,"request_sha256")}));
     else if (resource === "agent" && action === "execution-evidence")
       result = await client.request(agentExecutionEvidencePath(required(parsed.options,"request_id")));
+    else if (offlineMonitoring) {
+      const flags = argv.filter(value=>value.startsWith("--"));
+      if (parsed.positionals.length !== 2 || flags.length !== 2 || !flags.includes("--checkpoint") || !flags.includes("--file"))
+        throw Error("离线回执核对仅接受原检查点及发布历史 JSON");
+      result = comparePublicationHistoryFile(required(parsed.options,"checkpoint"), required(parsed.options,"file"));
+    }
     else if (resource === "agent" && ["v3-review","v3-inspect","v3-reconcile"].includes(action)) {
       const args=parsed.options, workbench=action==="v3-inspect" && args.workbench===true, reconciling=action==="v3-reconcile";
       const flags=argv.filter(value=>value.startsWith("--")).map(value=>value.slice(2).replaceAll("-","_"));
