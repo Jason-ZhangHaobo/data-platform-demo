@@ -5,6 +5,7 @@ import { fundContextId } from "../../src/v2/fund-contexts.mjs";
 import { validationFamilyForContext } from "../../src/v2/context.mjs";
 import { generateSql } from "../../src/v2/model.mjs";
 import { getContext, referenceSqlForContext } from "../../src/v2/context.mjs";
+import { syncSqlContextId, syncSqlContractId } from "../../src/v2/sync-sql-contract.mjs";
 import{createHash}from'node:crypto';import{sqlLineageSchemaHash}from'../../src/v2/sql-column-lineage.mjs';
 
 const contextId = "stock-cash-t1", family = validationFamilyForContext(contextId);
@@ -61,6 +62,29 @@ test("model-bound feedback is rebuilt from allowlisted fields even when the call
   good.extra = "SYNTHETIC_SECRET"; good.checks[2].expected = "SYNTHETIC_EXPECTED";
   assert.doesNotMatch(JSON.stringify(safeSqlRepairFeedback(good, contextId)), /SYNTHETIC_|expected|extra/);
   good.checks[2].fields.push("arbitrary_sql"); assert.equal(safeSqlRepairFeedback(good, contextId), undefined);
+});
+test("frozen holdings retries preserve their contract and signal duplicate customer grain without business rows", async () => {
+  const context=getContext(syncSqlContextId), registered=validationFamilyForContext(context.id);
+  const run={contextId:context.id, status:"VALIDATION_FAILED", validationContractId:syncSqlContractId,
+    syncInput:{snapshotHash:"a".repeat(64)}, rows:[{client_id:"SYNTHETIC_CLIENT_DO_NOT_SEND"}],
+    validation:{passed:false,contractId:syncSqlContractId,regressions:registered.contextIds.map(contextId=>({contextId,passed:false,
+      issues:["SYNTHETIC_CLIENT_DO_NOT_SEND 客户记录重复","客户记录数不符"]}))}};
+  const feedback=buildSqlRepairFeedback(run,context.id);
+  assert.equal(feedback.contractId,syncSqlContractId);
+  assert.ok(feedback.checks.every(check=>check.issueKinds.includes("DUPLICATE_CLIENT")));
+  assert.equal(buildSqlRepairFeedback({...run,syncInput:undefined},context.id),undefined);
+  assert.equal(buildSqlRepairFeedback({...run,validationContractId:registered.id},context.id),undefined);
+  assert.equal(safeSqlRepairFeedback({...feedback,contextId:"stock-cash-t1"},"stock-cash-t1"),undefined);
+  await generateSql({message:"使用清仓后的虚构同步快照",context,currentSql:"SELECT client_id FROM accounts",repairFeedback:feedback,
+    remainingBudget:16000},{DASHSCOPE_API_KEY:"sk-synthetic-test-only"},async (_url,options)=>{
+    const body=JSON.parse(options.body),prompt=JSON.parse(body.messages[1].content);
+    assert.equal(prompt.repairFeedback.contractId,syncSqlContractId);
+    assert.match(prompt.duplicateClientRepairFocus.instruction,/SELECT DISTINCT client_id FROM accounts.*最终 FROM 必须读取该集合/);
+    assert.match(body.messages[0].content,/按 duplicateClientRepairFocus 修正最终客户粒度/);
+    assert.doesNotMatch(body.messages[1].content,/SYNTHETIC_CLIENT_DO_NOT_SEND/);
+    return Response.json({choices:[{message:{content:JSON.stringify({sql:referenceSqlForContext(context.id),explanation:"合成测试响应"})}}],
+      usage:{total_tokens:1000}});
+  });
 });
 test("the model request includes bounded real check outcomes but cannot receive fixture values through repair metadata", async () => {
   const feedback = buildSqlRepairFeedback(receipt(), contextId); feedback.expected = "SYNTHETIC_EXPECTED_DO_NOT_SEND";
