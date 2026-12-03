@@ -45,7 +45,7 @@ const tempRoot = mkdtempSync(join(tmpdir(), "shuduo-python-e2e-")),
     root,
     store,
     businessStore,
-    artifactStore: new LocalArtifactStore(join(artifactDirectory, "object-store")),
+    ...(isolatedOutput ? { artifactStore: new LocalArtifactStore(join(artifactDirectory, "object-store")) } : {}),
     env: { ...process.env, V2_LOCAL_DEVELOPMENT: "true" },
     releaseTimeUnitMs: 5,
   });
@@ -371,11 +371,14 @@ try {
       await verifyPythonEvaluationConsumption({ request, store, project: PROJECT, item,
         releaseRuns: releaseRuns.sort((left, right) => left.sequence - right.sequence),
         caseNumber: index + 1, evaluationRunId, key, stage: consumption });
+      const lastConsumption = consumption.batches.at(-1);
+      consumption.rowCount = lastConsumption.rowCount;
       outcome.modelAttemptCount = completedAgent.attempts.length;
       outcome.reportedTokens = Number(completedAgent.usedTokens ?? 0);
       outcome.scheduledBatchCount = releaseRuns.length;
       outcome.packageId = packageItem.id;
       outcome.releaseId = release.id;
+      outcome.dapiId = lastConsumption.serviceId;
       outcome.localFullLifecycleE2E = pythonLifecycleStages.every(
         (stage) => stages[stage].status === "PASSED",
       );
