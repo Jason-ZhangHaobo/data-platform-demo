@@ -34,11 +34,11 @@ export function createAgentDispatcher({ store, project, engine, persist, now = D
       () => store.create("agent_dispatch_guard", project, { expiresAt: 0 }));
     const currentGuard = store.get("agent_dispatch_guard", guard.id, project);
     if (currentGuard.expiresAt > now()) return response("BUSY");
-    // Model output may already be durably linked while the tick ACK was lost.
-    // Recover that receipt; do not consume the following Spark boundary under
-    // the old request id (or silently undercount the event budget).
+    // The model output or failed Spark result can be durable before its tick
+    // receipt. Recover the receipt before starting work for the next checkpoint.
     const priorTask=prior&&store.get("agent",prior.taskId,project);
-    if(priorTask && Number.isSafeInteger(prior.taskVersion) && priorTask.version!==prior.taskVersion && priorTask.stage==="READY_FOR_RUN"){
+    if(priorTask && Number.isSafeInteger(prior.taskVersion) && priorTask.version!==prior.taskVersion &&
+        ["READY_FOR_MODEL","READY_FOR_RUN"].includes(priorTask.stage)){
       const recovered=response("ADVANCED",{requestId,taskId:priorTask.id,status:priorTask.status,stage:priorTask.stage,recoveredCheckpoint:true});
       store.update("agent_tick",prior.id,project,{result:recovered,finishedAt:now()},{expectedVersion:prior.version});
       await persist();return recovered;
