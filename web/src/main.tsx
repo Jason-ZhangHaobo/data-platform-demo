@@ -324,6 +324,9 @@ async function requestApi<T>(
   requestOptions: { actorId?: string; idempotencyKey?: string } = {},
 ): Promise<T> {
   let response: Response;
+  const reconcilableAdvance = body !== undefined && /^\/agent\/tasks\/[0-9a-f-]{36}\/advance$/.test(path);
+  const outcomeError = (message: string) => Object.assign(new Error(message),
+    reconcilableAdvance ? { code: "REQUEST_OUTCOME_UNCONFIRMED" } : {});
   try {
     response = await fetch("/api/v2" + path, {
       credentials: "same-origin",
@@ -346,10 +349,10 @@ async function requestApi<T>(
     });
   } catch (cause) {
     if (cause instanceof Error && cause.name === "TimeoutError")
-      throw new Error(
+      throw outcomeError(
         "请求超时，操作结果尚未确认；输入内容已保留。请先查看运行历史，不要重复提交。",
       );
-    throw new Error(
+    throw outcomeError(
       "无法连接服务，输入内容已保留。请检查当前访问通道是否仍在运行。",
     );
   }
@@ -357,7 +360,7 @@ async function requestApi<T>(
   try {
     value = await response.json();
   } catch {
-    throw new Error("服务响应无法解析，操作结果尚未确认；输入内容已保留。");
+    throw outcomeError("服务响应无法解析，操作结果尚未确认；输入内容已保留。");
   }
   if (!response.ok) throw Object.assign(new Error(value?.message ?? "请求失败"),{status:response.status,...(typeof value?.code==="string"&&/^[A-Z0-9_]{1,80}$/.test(value.code)?{code:value.code}:{})});
   return value;

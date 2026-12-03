@@ -1,5 +1,14 @@
 import { agentTaskFinished } from "./agent-task-scope.ts";
 
+const advanceReadbackCodes = new Set([
+  "AGENT_STEP_BUSY", "STALE_AGENT_VERSION", "REQUEST_LANE_BUSY", "REQUEST_OUTCOME_UNCONFIRMED",
+]);
+
+export function shouldReadAdvanceRecord(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && advanceReadbackCodes.has(code);
+}
+
 export const modelRecoveryNeedsAction = (stage?: string) =>
   stage === "MODEL_NOT_SENT" || stage === "MODEL_OUTCOME_UNKNOWN";
 
