@@ -13,6 +13,7 @@ type MonitorTarget = {
   reportBatchId?: string;
   source?: {runId:string;packageDigest:string;verificationId:string;reviewDigest:string};
 };
+export type PublicationReadAccess = "checking" | "sign-in" | "ready";
 
 const fields = ["taskId", "releaseId", "revisionId", "firstBatchId", "secondBatchId"] as const;
 const sourceFields = ["runId", "packageDigest", "verificationId", "reviewDigest"] as const;
@@ -48,6 +49,14 @@ export function publicationMonitorHref(target:MonitorTarget, agent = false) {
   for (const field of fields) query.set(field,target[field]);
   if (target.source) for (const field of sourceFields) query.set(field,target.source[field]);
   return "/v2/?" + query + (agent ? "#agent-publication-history" : "#ops-exact-publication");
+}
+
+export function originalTaskFromIncompletePublicationHref(href:string) {
+  const url = new URL(href);
+  const taskId = url.searchParams.get("task");
+  if (url.pathname !== "/v2/" || url.hash !== "#agent-publication-history" ||
+      url.searchParams.size !== 2 || url.searchParams.get("module") !== "agent-center" || !uuid(taskId)) return;
+  return "/v2/?" + new URLSearchParams({module:"agent-center",task:taskId}) + "#agent-delivery";
 }
 
 export function publicationHistoryExportHref(target:MonitorTarget) {

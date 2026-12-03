@@ -1,6 +1,6 @@
 import {lazy, Suspense, useEffect, useRef, useState} from "react";
 import {Download} from "lucide-react";
-import {opsPublicationTarget, publicationBatchReportHref, publicationHistoryExportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication, shouldObserveOpsPublication} from "./ops-publication";
+import {opsPublicationTarget, originalTaskFromIncompletePublicationHref, publicationBatchReportHref, publicationHistoryExportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication, shouldObserveOpsPublication, type PublicationReadAccess} from "./ops-publication";
 import {createPublicationReader, observePublication} from "./publication-read";
 const OpsBatchReportPanel = lazy(async () => ({default:(await import("./OpsBatchReportPanel")).OpsBatchReportPanel}));
 const SqlColumnLineagePanel = lazy(async () => ({default:(await import("./SqlColumnLineagePanel")).SqlColumnLineagePanel}));
@@ -58,7 +58,9 @@ export function OpsPublicationBatches({target,evidence,selectedBatchId,lineagePa
   </div>;
 }
 
-export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:boolean}) {
+export function OpsPublicationPanel({api, access, onLogin, agent = false}: {
+  api: Api; access: PublicationReadAccess; onLogin:()=>void; agent?:boolean;
+}) {
   const location = window.location.href;
   const target = opsPublicationTarget(location,agent);
   const [revision, setRevision] = useState(0);
@@ -67,12 +69,18 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   const [selected,setSelected]=useState<{key:string;id:string}>();
   const [lineage,setLineage]=useState<{selection:NonNullable<typeof selected>;value?:Awaited<ReturnType<typeof readOpsBatchLineage>>;failed?:true}>();
   const lineageRequest=useRef<NonNullable<typeof selected>|undefined>(undefined);
-  const current = response?.key === key ? response : undefined;
+  const current = access === "ready" && response?.key === key ? response : undefined;
   const request = useRef(api);
   request.current = api;
   const reader = useRef<ReturnType<typeof createPublicationReader<Evidence>> | undefined>(undefined);
   useEffect(() => {
-    if (!target) return;
+    if (!target || access !== "ready") {
+      setResponse(undefined);
+      setSelected(undefined);
+      setLineage(undefined);
+      lineageRequest.current = undefined;
+      return;
+    }
     const publicationReader = createPublicationReader({
       read: () => readOpsPublication(request.current, target),
       onValue: evidence => setResponse({key, evidence}),
@@ -81,13 +89,14 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
     reader.current = publicationReader;
     void publicationReader.refresh();
     return () => { publicationReader.close(); reader.current = undefined; };
-  }, [key]);
+  }, [key, access]);
   const evidence = current?.evidence;
   const observe = shouldObserveOpsPublication(evidence);
   useEffect(() => {
     if (observe) return observePublication(() => reader.current?.refresh());
   }, [key, observe]);
   if (target === undefined) return null;
+  const originalTask = target === null && agent ? originalTaskFromIncompletePublicationHref(location) : undefined;
   const publication = target && evidence?.source ? {...target,source:evidence.source} : undefined;
   const downloadHref = publication && publicationHistoryExportHref(publication);
   const activeSelection=selected?.key===key?selected:undefined;
@@ -107,9 +116,17 @@ export function OpsPublicationPanel({api, agent = false}: {api: Api; agent?:bool
   return <section id={agent?"agent-publication-history":"ops-exact-publication"} className="ops-live-evaluation-v2" aria-labelledby="ops-exact-publication-title">
     <header>
       <div><h3 id="ops-exact-publication-title">{agent?"原任务的发布证据":"原发布批次"}</h3><p>私有测试记录 · 只读核对同一发布与代码版本</p></div>
-      {target && <button className="button" disabled={!current} onClick={() => setRevision(value => value + 1)}>重新读取批次</button>}
+      {target && access === "ready" && <button className="button" disabled={!current} onClick={() => setRevision(value => value + 1)}>重新读取批次</button>}
     </header>
-    {target === null ? <p role="alert">发布定位信息不完整，请从原任务的发布记录打开。</p>
+    {target === null ? <div>
+      <p role="alert">链接缺少确切发布或批次信息。请从原任务的发布记录打开。</p>
+      {originalTask && <a className="button" href={originalTask}>返回原任务的核验与交付</a>}
+    </div>
+      : access === "sign-in" ? <div>
+        <p>请使用该任务的受邀账号登录。登录后会继续读取当前链接指定的发布和两个原批次。</p>
+        <button type="button" className="button" onClick={onLogin}>登录查看原两批回执</button>
+      </div>
+      : access === "checking" ? <p role="status">正在核对当前会话权限…</p>
       : !current ? <p role="status">正在核对原发布与两个批次…</p>
       : !evidence ? <p role="alert">原发布记录暂未确认，请核对当前账号和发布来源后重新读取。</p>
       : <>
