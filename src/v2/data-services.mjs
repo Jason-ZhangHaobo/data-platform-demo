@@ -3,7 +3,7 @@ import {assetQueryContract,assetQueryDocument,assetQueryFields as assetFields} f
 import {distributionFields,distributionComposition,distributionResponseSchema,combineDistributionResults,snapshotContractById} from './distribution-services.mjs';
 import {initDistributionStore,distributionDescriptor,materializeDistribution,distributionSnapshotEvidence,queryDistribution,resultSnapshotHash} from './distribution-query-store.mjs';
 import { fundDapiContract, normalizeFundFilters } from "./fund-dapi-contract.mjs";
-import { expectedFundCallRows } from "./fund-call-result.mjs";
+import { expectedFundCallPage } from "./fund-call-result.mjs";
 import { fundContext } from "./fund-lookthrough.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
@@ -917,7 +917,7 @@ export class DataServiceManager {
     });
   }
 
-  async recheckFundCall(serviceId, callId) {
+  async recheckFundCall(serviceId, callId, { publicationAttachment = false } = {}) {
     const invalid = () => fail(409, "基金历史调用的授权、版本或独立结果未确认", "FUND_CALL_EVIDENCE_UNCONFIRMED");
     const service = this.#service(serviceId), call = this.store.get("service_call", callId, this.project);
     if (call?.serviceId !== service.id || call.outcome !== "SUCCEEDED" ||
@@ -948,16 +948,24 @@ export class DataServiceManager {
     const context = contextId && fundContext(contextId);
     if (!context || children.some(child => child.sourceReleaseRunId !== children[0].sourceReleaseRunId)) throw invalid();
     const query = queryFor(version.outputContractId, call.parameters);
-    const expected = expectedFundCallRows(version, children, query, context);
+    const expected = expectedFundCallPage(version, children, query, context);
     const response = await this.#execute({ ...version, timeoutMs: Math.min(version.timeoutMs, 1000) }, query);
     certify();
     const savedCall = this.store.get("service_call", call.id, this.project), savedVersion = this.#version(version.id);
     if (!savedCall || serviceHash(savedCall) !== serviceHash(call) ||
         savedVersion.configHash !== version.configHash || !serviceVersionConfigValid(savedVersion)) throw invalid();
+    const invocation = call.invocationEvidence;
+    const verifiedFullPage = publicationAttachment && this.scope === "PRIVATE_CLOUD_TEST" &&
+      invocation?.channel === "BEARER_HTTP" &&
+      invocation.parametersDigest === consumerParametersDigest(query) &&
+      invocation.paginationDigest === serviceHash(expected.pagination) &&
+      serviceHash(response.pagination) === invocation.paginationDigest &&
+      query.trade_date === context.businessDate && query.portfolio_id === undefined && query.asset_class === undefined;
     return { callId: call.id, versionId: version.id, configHash: version.configHash, rowCount: call.rowCount, resultHash: call.resultHash,
       verified: response.data.length === call.rowCount && serviceHash(response.data) === call.resultHash,
-      independentResultVerified: expected.length === call.rowCount && serviceHash(expected) === call.resultHash,
-      expectedRowCount: expected.length, paginationUnit: response.resultContract?.paginationUnit };
+      independentResultVerified: expected.rows.length === call.rowCount && serviceHash(expected.rows) === call.resultHash,
+      expectedRowCount: expected.rows.length, paginationUnit: response.resultContract?.paginationUnit,
+      ...(verifiedFullPage ? { verifiedFullPage:expected.pagination } : {}) };
   }
 
   async recheckDistributionCall(serviceId,callId) {

@@ -2,6 +2,10 @@ import { fundDapiContract, normalizeFundFilters } from "./fund-dapi-contract.mjs
 import { fundContext } from "./fund-lookthrough.mjs";
 
 export function expectedFundCallRows(version, children, parameters, context = fundContext()) {
+  return expectedFundCallPage(version, children, parameters, context).rows;
+}
+
+export function expectedFundCallPage(version, children, parameters, context) {
   const filters = normalizeFundFilters(parameters);
   const { page, pageSize } = parameters;
   if (!Number.isSafeInteger(page) || page < 1 || page > 10000 ||
@@ -16,9 +20,11 @@ export function expectedFundCallRows(version, children, parameters, context = fu
       return 0;
     });
   const offset = (page - 1) * pageSize;
+  const pagination = total => ({page,pageSize,total,totalPages:Math.max(1,Math.ceil(total/pageSize))});
   if (version.serviceType === "DAPI") {
-    return rows.slice(offset, offset + pageSize)
+    const projected = rows.slice(offset, offset + pageSize)
       .map(row => Object.fromEntries(version.fields.map(field => [field, row[field]])));
+    return {rows:projected,pagination:pagination(rows.length)};
   }
   const groups = new Map();
   for (const row of rows) {
@@ -31,5 +37,5 @@ export function expectedFundCallRows(version, children, parameters, context = fu
     }
     groups.get(key).exposures.push(exposure);
   }
-  return [...groups.values()].slice(offset, offset + pageSize);
+  return {rows:[...groups.values()].slice(offset, offset + pageSize),pagination:pagination(groups.size)};
 }

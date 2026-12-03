@@ -4353,8 +4353,18 @@ test('invited fund consumption serves both original batches with pinned and revo
   const contractId=context.outputContractId, keys=['portfolio_id','trade_date','asset_class'];
   const releaseQuery=new URLSearchParams({agent_task_id:created.id,package_digest:pack.digest,release_id:releaseId});
   const evidencePath='/data-services/task-evidence?'+releaseQuery;
+  const downloadPath=publicationHistoryDownloadPath(created.id,{sourceKind:'AGENT',releaseId,packageDigest:pack.digest,
+    sourceRunId:created.runId,verificationId});
+  const beforeConsumption=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
+  assert.equal(beforeConsumption.status,200,beforeConsumption.body.message);
+  assert.deepEqual(beforeConsumption.body.consumption.batches,ids.map((batchId,index)=>({batchId,sequence:index+1,status:'READ',calls:[]})));
   delete f.env.V2_FC_PUBLIC_READ_ONLY;
-  f.alignWallClock();
+  const alignConsumptionClock=()=>{
+    f.alignWallClock();
+    const finishedAt=Date.parse(f.store.get('release_run',ids[1],PROJECT).finishedAt);
+    if(f.now()<finishedAt)f.later(finishedAt-f.now());
+  };
+  alignConsumptionClock();
   const reports=[];
   for (const [index,batchId] of ids.entries()) {
     const suffix=index+1, limits={timeoutMs:1500,rateLimitPerMinute:5};
@@ -4394,7 +4404,7 @@ test('invited fund consumption serves both original batches with pinned and revo
     const grant=await f.call('/data-services/applications',{name:applicationName,serviceIds:[a.id,x.id]},randomUUID());
     assert.equal(grant.status,201,grant.body.message);
     const app=grant.body.application, token=grant.body.token;
-    f.alignWallClock();
+    alignConsumptionClock();
     const invoke=async(type,slug,query,status,tokenValue=token)=>{
       const response=await fetch(f.base+'/open/'+type+'/'+slug+'?'+new URLSearchParams(query),
         {headers:tokenValue?{authorization:'Bearer '+tokenValue}:{}});
@@ -4436,7 +4446,7 @@ test('invited fund consumption serves both original batches with pinned and revo
     const empty=await invoke('xapis',x.slug,{trade_date:'2026-09-10'},200);
     assert.deepEqual(empty.data,[]);
     await invoke('xapis',x.slug,queries,401,'');
-    await invoke('dapis',a.slug,queries,200);
+    await invoke('dapis',a.slug,{...queries,page:2,portfolio_id:rows[0].portfolio_id},200);
     await invoke('dapis',a.slug,queries,429);
     const revoked=await f.call('/data-services/applications/'+app.id+'/revoke',{});
     assert.equal(revoked.status,200,revoked.body.message);
@@ -4466,6 +4476,50 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.equal(history.body.status,'VERIFIED');
   assert.deepEqual([...new Set(history.body.services.filter(x=>x.status==='VERIFIED').flatMap(x=>x.sourceRunIds))].sort(),[...ids].sort());
   assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:4});
+  const callsBefore=f.store.list('service_call',PROJECT), appsBefore=f.store.list('service_app',PROJECT), queueBefore=f.queueCounts();
+  const saved=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
+  assert.equal(saved.status,200,saved.body.message);
+  assert.match(saved.headers.get('content-disposition'),/^attachment;/);
+  assert.equal(saved.headers.get('cache-control'),'no-store');
+  assert.equal(saved.body.release.fundBusinessDate,context.businessDate);
+  assert.equal(saved.body.monitoringVerified,true);
+  assert.deepEqual(saved.body.consumption.batches.map(batch=>batch.batchId),ids);
+  for (const [index,batch] of saved.body.consumption.batches.entries()) {
+    const original=reports[index];
+    assert.equal(batch.status,'READ');
+    assert.equal(batch.sequence,index+1);
+    const byType=type=>batch.calls.find(call=>call.type===type);
+    assert.equal(batch.calls.length,2);
+    assert.ok(batch.calls.every(call=>call.applicationStatus==='REVOKED'&&call.paginationComplete));
+    for (const [type,id,firstPage] of [['DAPI',original.versions.amount,original.successfulCallIds[0]],
+                                      ['XAPI',original.versions.composition,original.successfulCallIds[4]]]) {
+      const observed=byType(type), ledger=f.store.get('service_call',firstPage,PROJECT);
+      assert.equal(observed.versionId,id);
+      assert.equal(observed.callIdDigest,sha256(firstPage));
+      assert.equal(observed.rowsDigest,ledger.resultHash);
+      assert.equal(observed.rowCount,type==='DAPI'?2:1);
+    }
+    assert.equal(byType('DAPI').sourceDigest,byType('XAPI').sourceDigest);
+  }
+  assert.notEqual(saved.body.consumption.batches[0].calls[0].sourceDigest,saved.body.consumption.batches[1].calls[0].sourceDigest);
+  assert.doesNotMatch(JSON.stringify(saved.body),/"(?:token|query|portfolio_id|asset_class|rows|parameters|callId|invocationEvidence)"/);
+  assert.equal((await fetch(f.base+downloadPath,{headers:ownerViewHeaders})).status,403);
+  assert.deepEqual(f.store.list('service_call',PROJECT),callsBefore);
+  const secondDapiPage=f.store.get('service_call',reports[0].successfulCallIds[1],PROJECT);
+  try {
+    f.store.update('service_call',secondDapiPage.id,PROJECT,{invocationEvidence:{...secondDapiPage.invocationEvidence,paginationDigest:'0'.repeat(64)}});
+    const callsWithChangedPage=f.store.list('service_call',PROJECT);
+    const partial=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
+    assert.equal(partial.status,200,partial.body.message);
+    const [first,second]=partial.body.consumption.batches;
+    assert.equal(first.calls.find(call=>call.type==='DAPI').paginationComplete,false);
+    assert.equal(first.calls.find(call=>call.type==='XAPI').paginationComplete,true);
+    assert.deepEqual(second,saved.body.consumption.batches[1]);
+    assert.deepEqual(f.store.list('service_call',PROJECT),callsWithChangedPage);
+  } finally { f.store.update('service_call',secondDapiPage.id,PROJECT,secondDapiPage); }
+  assert.deepEqual(f.store.list('service_app',PROJECT),appsBefore);
+  assert.deepEqual(f.queueCounts(),queueBefore);
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:4});
   if(reproduction){
     validateDeliveryPackage(pack,pack.digest);
     const save=(name,value)=>writeFileSync(join(reproduction.outputDir,name),JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
@@ -4481,7 +4535,8 @@ test('invited fund consumption serves both original batches with pinned and revo
         exposureRows:exposures.length,portfolioGroups:portfolios.length})),
       formalCasesAdded:0});
   }
-  t.diagnostic(JSON.stringify({batches:reports.length,pagedSuccessfulCalls:reports.reduce((n,b)=>n+b.verifiedCalls,0),allRevoked:true,afterCloseReadback:true}));
+  t.diagnostic(JSON.stringify({batches:reports.length,pagedSuccessfulCalls:reports.reduce((n,b)=>n+b.verifiedCalls,0),allRevoked:true,afterCloseReadback:true,
+    publicationAttachments:true,attachmentVerifiedPaginations:4,filteredReplacementRejected:true}));
 });
 
 test('fund reproduction accepts only a private loopback model configuration',t=>{

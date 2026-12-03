@@ -9,9 +9,29 @@ const invalid = () => Object.assign(new Error("基金 Agent 的原批次、固�
   status: 409, code: "FUND_AGENT_CONSUMPTION_UNCONFIRMED",
 });
 
-export async function fundAgentTaskConsumption({ store, project, agent, packageDigest, releaseId, callIdDigest, manager, timeUnitMs, batchId, fundSignedExecutionFor, privateSources, canReadService }) {
+function fundPublicationPagination(checkedCalls) {
+  const groups = new Map();
+  for (const call of checkedCalls.toReversed()) {
+    const page = call.verifiedFullPage;
+    if (!page || call.rowCount === 0 || page.page > page.totalPages) continue;
+    const key = JSON.stringify([call.applicationId,page.pageSize,page.total,page.totalPages]);
+    const group = groups.get(key) ?? { pages:new Map(), totalPages:page.totalPages };
+    if (!group.pages.has(page.page)) group.pages.set(page.page,call);
+    groups.set(key,group);
+  }
+  for (const {pages,totalPages} of groups.values()) {
+    if (pages.size !== totalPages) continue;
+    const first = pages.get(1);
+    return {paginationCoverage:{status:"COMPLETE",applicationId:first.applicationId},
+      savedPageCall:{applicationId:first.applicationId,applicationStatus:first.applicationStatus,
+        callIdDigest:consumerDigest(first.callId),resultHash:first.resultHash,rowCount:first.rowCount,finishedAt:first.finishedAt}};
+  }
+}
+
+export async function fundAgentTaskConsumption({ store, project, agent, packageDigest, releaseId, callIdDigest, manager, timeUnitMs, batchId, fundSignedExecutionFor, privateSources, canReadService, publicationAttachment = false }) {
   const selection = { taskId: agent.id, packageDigest, releaseId };
   const scope = privateSources ? "PRIVATE_CLOUD_TEST" : "LOCAL_TEST_ONLY";
+  if (publicationAttachment && (!privateSources || !batchId || callIdDigest !== undefined)) throw invalid();
   const sources = privateSources ?? (() => fundAgentServiceSources({ store, project, selection, timeUnitMs, fundSignedExecutionFor }));
   const original = sources();
   if (original.length !== 2) throw invalid();
@@ -59,7 +79,7 @@ export async function fundAgentTaskConsumption({ store, project, agent, packageD
       if (matching.length > 10) throw invalid();
       entry.checkedCalls = [];
       for (const call of matching) {
-        const proof = await manager.recheckFundCall(service.id, call.id);
+        const proof = await manager.recheckFundCall(service.id, call.id, {publicationAttachment});
         if (!proof.verified || !proof.independentResultVerified) throw invalid();
         const app = manager.application(call.applicationId);
         entry.checkedCalls.push({ ...proof, applicationId: app.id, applicationStatus: app.status, finishedAt: call.finishedAt,
@@ -69,6 +89,7 @@ export async function fundAgentTaskConsumption({ store, project, agent, packageD
       if (entry.call) {
         entry.status = "VERIFIED";
         entry.notice = "原授权调用的分页结果、固定版本和独立基金预期一致。";
+        if (publicationAttachment) Object.assign(entry,fundPublicationPagination(entry.checkedCalls));
       }
     } catch (error) {
       if (![400, 403, 404, 409, 422, 504].includes(error.status)) throw error;
