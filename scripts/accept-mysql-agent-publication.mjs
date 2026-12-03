@@ -564,7 +564,7 @@ if(process.argv[1]===entryPoint){
       V2_PUBLIC_SERVICE_EXPIRES_AT:new Date(at+65000).toISOString()}:
       !readOnly||expiredWorker?{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"}:{}),
     ...((!readOnly&&!servicePlan)||expiredWorker?{V2_AGENT_DRIVER_MODE:"OSS_EVENTS",OSS_BUCKET:eventBucket,V2_AGENT_EVENT_ACCOUNT_ID:eventAccount,
-      V2_SPARK_EXECUTOR_SECRET:queueConfig.sharedSecret}:{})},{
+      V2_SPARK_EXECUTOR_SECRET:queueConfig.sharedSecret,V2_SPARK_EXECUTOR_TRANSPORT:"OSS_QUEUE"}:{})},{
     host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>!readOnly&&!servicePlan||expiredWorker?runner:undefined,
     createArtifactStore:()=>new LocalArtifactStore(artifacts),createDataBackend:()=>fileObjects(objects),
     agentWakeTransport:fixtureQueueTransport(join(objects,"publication-wakes"),wakeFile),
