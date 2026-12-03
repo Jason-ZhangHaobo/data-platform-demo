@@ -247,6 +247,30 @@ test("V2 API exposes versioned DAPI/XAPI to an authorized external caller", asyn
     store.update("service_app",savedApp.id,PROJECT,{customerAccess:{clientId:"CLIENT-002",maskedFields:[]}});
     await assert.rejects(server.app.dataServices.recheckCall(xapi.body.id,combined.body.callId), {code:"CONSUMPTION_RECEIPT_UNAVAILABLE"});
     store.update("service_app",savedApp.id,PROJECT,{customerAccess:savedApp.customerAccess});
+
+    const pinnedXapiVersion = publishedXapi.body.version.id;
+    const versionGrants = { [xapi.body.id]: pinnedXapiVersion };
+    const reviewed = await request(server.base, "/api/v2/data-services/applications", {
+      key: randomUUID(), body: { name: "虚构组合版本验收", serviceIds: [xapi.body.id], expectedVersionGrants: versionGrants },
+    });
+    assert.equal(reviewed.status, 201);
+    const reviewedCall = await request(server.base, "/api/v2/open/xapis/customer-asset-overview?page=1&page_size=1", {
+      headers: { Authorization: "Bearer " + reviewed.body.token },
+    });
+    assert.equal(reviewedCall.status, 200);
+    const appId = reviewed.body.application.id, callId = reviewedCall.body.callId;
+    const revokedReviewed = await request(server.base, `/api/v2/data-services/applications/${appId}/revoke`, { body: {} });
+    assert.equal(revokedReviewed.body.status, "REVOKED");
+    const recheck = options => server.app.dataServices.recheckCall(xapi.body.id, callId, options);
+    assert.equal((await recheck()).verified, true);
+    for (const grants of [{ [xapi.body.id]: randomUUID() }, undefined]) {
+      store.update("service_app", appId, PROJECT, { versionGrants: grants });
+      await assert.rejects(recheck(), { code: "HISTORICAL_CONSUMPTION_UNCONFIRMED" });
+      await assert.rejects(recheck({ pinnedVersionId: pinnedXapiVersion }), { code: "HISTORICAL_CONSUMPTION_UNCONFIRMED" });
+    }
+    store.update("service_app", appId, PROJECT, { versionGrants });
+    assert.equal((await recheck()).verified, true);
+
     const status = await request(server.base, "/api/v2/status");
     assert.equal(status.body.dataServices.serviceCount, 3);
     assert.equal(status.body.dataServices.cloudVerified, false);
