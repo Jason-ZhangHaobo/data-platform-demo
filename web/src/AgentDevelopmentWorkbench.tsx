@@ -3,12 +3,11 @@ import {MaterializedSyncInputPicker,materializedModeLabels} from './Materialized
 import {syncLandingEvidenceMessage} from './sync-landing-evidence';
 import {recoverManualRun} from './manual-run-confirmation';
 import {frozenDeliveryMode} from './frozen-delivery-mode';
-import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useRef, useState, type ComponentProps } from "react";
 import { Bot, CheckCircle2, ChevronDown, Code2, FileCode2, GitCompareArrows, History, LoaderCircle, Play, Plus, RefreshCw, Send, Square, Undo2 } from "lucide-react";
 import { developmentRunLog } from "./run-log";
 import {nextDevelopmentFeedback,developmentValidationScenarios} from './development-feedback';
 import type {DevelopmentFeedback} from './development-feedback';
-import { AgentDeliveryPanel } from "./AgentDeliveryPanel";
 import { AgentRequirementExample } from "./AgentRequirementExample";
 import {AgentRequirementUnderstanding} from './AgentRequirementUnderstanding';
 import {AgentClarificationReply} from './AgentClarificationReply';
@@ -54,6 +53,12 @@ import type {ValidationFamily} from "./validation-family";
 import "./agent-development.css";
 const FundAgentPreparation = lazy(() => import("./FundAgentPreparation"));
 const SqlEditor = lazy(() => import("./SqlEditor"));
+const LazyAgentDeliveryPanel = lazy(async () => ({ default: (await import("./AgentDeliveryPanel")).AgentDeliveryPanel }));
+function AgentDeliveryPanel(props: ComponentProps<typeof LazyAgentDeliveryPanel>) {
+  return <Suspense fallback={<p id="agent-delivery" role="status">正在加载交付记录…</p>}>
+    <LazyAgentDeliveryPanel {...props}/>
+  </Suspense>;
+}
 const ManualDeliveryWorkbench = lazy(async () => ({default:(await import("./DeliveryWorkbench")).DeliveryWorkbench}));
 const RunColumnLineagePanel=lazy(()=>import('./RunColumnLineagePanel'));
 const RunComparisonPanel=lazy(()=>import('./RunComparisonPanel'));
@@ -250,6 +255,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   }
   const runPending = Boolean(run && !terminal(run.status));
   const working = automatic || busy, durable = task?.executionMode === "DURABLE_SQL_AGENT_V1";
+  const showEditor = Boolean(task || draft || baselineRevisionId || originalCanWrite && !readOnly);
   const displayedTask = task && automatic && modelObservation && observesModelStart(task,modelObservation) ? modelObservation : task;
   useEffect(() => {
     if (!automatic || !task || task.executionMode !== "DURABLE_SQL_AGENT_V1" ||
@@ -1097,7 +1103,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
         )}
       </section>
       <section id="agent-code" className="agent-dev-artifacts"><header><div><FileCode2 size={16} /><strong>main.sql</strong><span>{dirty ? "修改待验证" : baselineRevisionId ? `版本 ${baselineRevisionId.slice(0,8)}` : "等待生成"}</span></div><div><button className="icon-button" aria-label="查看代码差异" disabled={!dirty && !task?.initialSql} title={!dirty && !task?.initialSql ? "没有原始草稿，不能重建历史差异" : "对照原始或未修改版本"} aria-pressed={diff} onClick={() => setDiff(!diff)}><GitCompareArrows size={16} /></button><button className="icon-button" disabled={working || !dirty} aria-label="撤销未保存修改" onClick={() => setDraft(baseline)}><Undo2 size={15} /></button></div></header>
-        <div className="agent-dev-editor"><Suspense fallback={<div className="agent-dev-empty">正在加载代码编辑器…</div>}><SqlEditor value={draft} original={codeOriginal} diff={diff} onChange={setDraft} readOnly={derivationActive||readOnly||!scopeEditable||Boolean(publicationTarget)||working||(fundTask&&!takeoverEditing)} /></Suspense></div>
+        <div className="agent-dev-editor">{showEditor
+          ? <Suspense fallback={<div className="agent-dev-empty">正在加载代码编辑器…</div>}><SqlEditor value={draft} original={codeOriginal} diff={diff} onChange={setDraft} readOnly={derivationActive||readOnly||!scopeEditable||Boolean(publicationTarget)||working||(fundTask&&!takeoverEditing)} /></Suspense>
+          : <p className="agent-dev-empty">选择开发任务后可在此查看 SQL。</p>}</div>
         <div className="agent-dev-code-actions"><small><Code2 size={14} />{takeoverEditing?"人工接管 · 使用原准备回执核验":fundTask?"此处展示与准备回执绑定的生成代码":derivationActive?"源SQL已冻结；新任务确认后才按目标口径生成新版本":readOnly ? "代码只读；编辑与执行尚未开放" : !scopeEditable ? "其他任务只读；请查看指定任务续接" : automatic ? "Agent 处理中，可随时停止后接管" : "可直接编辑；修改后需重新验证"}</small>{runPending && !automatic && <button className="button" disabled={!canWrite || busy} onClick={async () => { if (!run) return; setBusy(true); try { setRun(await api<Run>(`/runs/${run.id}/cancel`, {})); setNotice("取消标记已保存；迟到结果不会覆盖已取消状态。"); } catch(e) { setError((e as Error).message); } finally { setBusy(false); } }}><Square size={13} />停止运行</button>}{takeoverEligible && !takeoverEditing && <button className="button" disabled={working || Boolean(pendingSaveKey)} onClick={() => { setFundTakeoverRunId(run!.id); setDiff(false); setNotice("已打开当前失败版本供修改。保存后会用同一交易日和输入运行 Spark。"); }}>接管这次失败</button>}
           {(!fundTask||takeoverEditing)&&<button className="button" disabled={derivationActive||!canWrite || working || runPending || manualUnconfirmed || Boolean(pendingSaveKey) || Boolean(pendingAgentKey) || (maySelectSync && syncRequested) || !draft.trim() || takeoverEditing&&!dirty} onClick={() => void runDraft()}><Play size={14} />保存并运行我的代码</button>}</div>
         {selectedHistoryCode&&task&&run&&<section ref={historyCodeRegion} tabIndex={-1} className="agent-dev-history-code" aria-label="历史运行证据">

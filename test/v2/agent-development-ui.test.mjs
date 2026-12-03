@@ -32,6 +32,14 @@ test("workspace is lazy loaded, identity scoped and private preview is opt-in", 
   assert.match(css, /minmax\(0,1fr\)/);
 });
 
+test("the lazy SQL editor still supports saved code and editable blanks without loading on an empty read-only view", () => {
+  const ui = readFileSync("web/src/AgentDevelopmentWorkbench.tsx", "utf8");
+  assert.match(ui, /const showEditor = Boolean\(task \|\| draft \|\| baselineRevisionId \|\| originalCanWrite && !readOnly\)/);
+  assert.match(ui, /className="agent-dev-editor">\{showEditor\s*\? <Suspense[\s\S]*?<SqlEditor/);
+  assert.match(ui, /const LazyAgentDeliveryPanel = lazy\(/);
+  assert.match(ui, /<Suspense fallback=\{<p id="agent-delivery"[^>]*>[^<]+<\/p>\}>\s*<LazyAgentDeliveryPanel/);
+});
+
 test("the workbench exposes its single business context selector before history and details", () => {
   const ui = readFileSync("web/src/AgentDevelopmentWorkbench.tsx", "utf8");
   const header = ui.slice(ui.indexOf('<header className="agent-dev-heading">'), ui.indexOf('<div className="agent-dev-grid">'));
