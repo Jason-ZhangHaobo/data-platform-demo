@@ -20,7 +20,7 @@ import { verifyMysqlReleaseServices } from "./accept-mysql-release-services.mjs"
 import { fixtureWealthReportPlanners } from "./accept-agent-wealth-report.mjs";
 import { verifyMysqlCustomerReports } from "./accept-mysql-customer-report.mjs";
 import { verifyMysqlLifecycleRestart } from "./accept-mysql-lifecycle-restart.mjs";
-import { verifyMysqlMetadataRecovery } from "./accept-mysql-metadata-recovery.mjs";
+import { verifyMysqlMetadataRecovery, verifyMysqlWriterInventory } from "./accept-mysql-metadata-recovery.mjs";
 import { verifyMysqlAgentPublication } from "./accept-mysql-agent-publication.mjs";
 import { verifyMysqlSyncContract } from "./accept-mysql-contract-gate.mjs";
 import { verifyMysqlSnapshotPublication } from "./accept-mysql-incremental-publication.mjs";
@@ -54,6 +54,7 @@ test("Agent develops from a historical MySQL batch and its reviewed package serv
   const writerPassword = process.env.SHUDUO_TEST_MYSQL_WRITER_PASSWORD;
   assert.ok(Number.isInteger(port) && port > 0 && port <= 65535 && readerPassword && writerPassword &&
     readerPassword !== writerPassword, "Set the three dedicated MySQL fixture variables before running this test");
+  await verifyMysqlWriterInventory();
   const host = "127.0.0.1";
   const writer = await mysql.createConnection({
     host, port, database, user: "shuduo_fixture_writer", password: writerPassword, connectTimeout: 5000,
