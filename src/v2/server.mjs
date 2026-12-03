@@ -7035,7 +7035,7 @@ export function createV2Server(options = {}) {
             publicationSession(access,scopeActor(),developmentNow())?.readOnly===false
             ? {startsAt:access.startsAt,expiresAt:access.expiresAt} : undefined;
           const preflight=await cloudPublication.publicationPreflight(agent.id,selector,window);
-          return json(res,200,{...preflight,...(window&&publicationWake?{backgroundPublicationSupported:true}:{})});
+          return json(res,200,{...preflight,...(window&&publicationWake?{backgroundPublicationSupported:true,approvalAndDispatchSupported:true}:{})});
         }
         if (local && method === "GET" && !privatePublication[2]) {
           const selector=url.search?validatePublicationSelector(publicationSelectorFromUrl(url),actorId):undefined;
@@ -7070,11 +7070,14 @@ export function createV2Server(options = {}) {
         }
         if (method==="POST" && !privatePublication[2]) {
           const body=await readBody(req);
-          if(Object.keys(body).some(k=>!["sourceKind","sourceRunId","packageDigest","verificationId","attestations","reviewDigest","approvalOnly","approvalId","dispatchInBackground"].includes(k)))throw fail(422,"发布请求包含未支持字段");
+          if(Object.keys(body).some(k=>!["sourceKind","sourceRunId","packageDigest","verificationId","attestations","reviewDigest","approvalOnly","approvalId","dispatchInBackground","approveAndDispatch"].includes(k)))throw fail(422,"发布请求包含未支持字段");
           const dispatch=Object.hasOwn(body,"dispatchInBackground");
           if (dispatch && (body.dispatchInBackground!==true || typeof body.approvalId!=="string" || body.approvalOnly!==undefined))
             throw fail(422,"后台发起须使用当前确切版本的原批准");
-          if (dispatch && !publicationWake) throw fail(503,"当前没有可用的后台发布驱动");
+          const approveAndDispatch=Object.hasOwn(body,"approveAndDispatch");
+          if (approveAndDispatch && (body.approveAndDispatch!==true || dispatch || body.approvalOnly!==undefined || body.approvalId!==undefined))
+            throw fail(422,"审阅并委托后台不能与其他批准步骤同时提交");
+          if ((dispatch || approveAndDispatch) && !publicationWake) throw fail(503,"当前没有可用的后台发布驱动");
           const exact = Object.hasOwn(body,"reviewDigest");
           if (exact && (typeof body.reviewDigest !== "string" || !/^[a-f0-9]{64}$/.test(body.reviewDigest)))
             throw fail(422,"人工审阅摘要格式不合法");
@@ -7085,7 +7088,9 @@ export function createV2Server(options = {}) {
           if (publicationAccess && (agent.requestBound === true || agent.derivedFrom) && selector.sourceKind === "AGENT" && !exact)
             throw fail(422,"此任务须先审阅原交付、文件演练及发布预检摘要");
           return json(res,202,await cloudPublication.publish({agent,...selector,attestations:body.attestations,
-            approvalOnly:body.approvalOnly,approvalId:body.approvalId,approvalWindow,...(dispatch?{deferToWake:publicationWake.enqueue}:{}),
+            approvalOnly:body.approvalOnly,approvalId:body.approvalId,approvalWindow,
+            ...(approveAndDispatch?{approveAndDispatch:true}:{}),
+            ...(dispatch||approveAndDispatch?{deferToWake:publicationWake.enqueue}:{}),
             ...(exact?{reviewDigest:body.reviewDigest,initiatedBySession:true}:{}),idempotencyKey:text(req.headers["idempotency-key"],1,100)}));
         }
       }

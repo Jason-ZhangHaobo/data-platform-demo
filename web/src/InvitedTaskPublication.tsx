@@ -191,7 +191,8 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
       throw Error('须核对当前窗口、原发布记录和四项审阅依据。');
     const p=await preflight(),requestId=p.approvalRequestId;
     if(!mounted.current||latest.current.reading||activeWindow()?.expiresAt!==window.expiresAt||p.reviewDigest!==review.preflight.reviewDigest||!requestId||
-      requestId!==review.preflight.approvalRequestId||p.backgroundPublicationSupported!==review.preflight.backgroundPublicationSupported){
+      requestId!==review.preflight.approvalRequestId||p.backgroundPublicationSupported!==review.preflight.backgroundPublicationSupported||
+      p.approvalAndDispatchSupported!==review.preflight.approvalAndDispatchSupported){
       if(mounted.current)closeReview();
       throw Error('窗口或审阅版本已变化，请重新读取并审阅。');
     }
@@ -222,6 +223,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
         onCancel={dismiss} approvalActions={<AgentPublicationApprovalActions key={review.preflight.approvalRequestId}
           requestId={review.preflight.approvalRequestId} expected={{...exact,reviewDigest:review.preflight.reviewDigest}} window={review.window}
           disabled={reading||busy||!activeWindow()} confirmed={reviewAttestationsComplete(checked,true)} backgroundSupported={review.preflight.backgroundPublicationSupported}
+          approvalAndDispatchSupported={review.preflight.approvalAndDispatchSupported}
           api={api} beforeWrite={beforeWrite} onSaved={setApproval} onClose={dismiss} onReleased={id=>{
             history.replaceState(null,'',pinInvitedPublication(location.href,source,deliveryId,undefined,id));closeReview();
             reader.current?.invalidate();void load();
