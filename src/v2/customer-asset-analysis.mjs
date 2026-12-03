@@ -1,16 +1,17 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { formatCents } from './derived-amounts.mjs';
 import { publishedReportHash } from './published-report-source.mjs';
-import { archivedSyncSqlInput } from './sync-sql-archive.mjs';
+import { archivedSyncSqlInput, materializedSyncSqlInput } from './sync-sql-archive.mjs';
 import { readSyncSqlInput } from './sync-sql-input.mjs';
-import { archivedSyncInputKind } from './sync-sql-selection.mjs';
+import { archivedSyncInputKind, materializedSyncInputKind } from './sync-sql-selection.mjs';
 import { assertSyncReportWidgets, isSyncReportEvidence } from './sync-sql-report.mjs';
 import { equalValidationNumber } from './validation-number.mjs';
-import { customerAnalysisKind, customerAnalysisMetrics } from './customer-analysis-plan-contract.mjs';
+import { customerAnalysisKind, materializedCustomerAnalysisKind, customerAnalysisMetrics } from './customer-analysis-plan-contract.mjs';
+import { mysqlArchiveStrategies } from './mysql-holdings-archive.mjs';
 
 const unproven = () => Object.assign(Error('原报表、发布批次与冻结持仓明细未能核对，请重新读取同一报表。'),
   { status:409, code:'CUSTOMER_ANALYSIS_UNPROVEN' });
-const unsupported = () => Object.assign(Error('客户资产分析需要来自已核验 MySQL 全量持仓的 Agent 发布报表。'),
+const unsupported = () => Object.assign(Error('客户资产分析需要来自已核验持仓归档或完整目标快照的 Agent 发布报表。'),
   { status:422, code:'CUSTOMER_ANALYSIS_UNSUPPORTED' });
 
 function cents(value) {
@@ -95,37 +96,52 @@ export function customerAssetMetrics(context, publishedRows) {
   });
 }
 
-function checkedCustomerArchive({store,project,ingestion,resolved,actorId}) {
+export function customerAnalysisKindForBinding(task,binding) {
+  if (task?.sourceType==='SERVER_MYSQL' && binding?.kind===archivedSyncInputKind &&
+      task.targetTable==='raw_positions' && Object.hasOwn(mysqlArchiveStrategies,task.mode)) return customerAnalysisKind;
+  if (task?.sourceType==='LOCAL_CSV' && binding?.kind===materializedSyncInputKind &&
+      task.targetTable===binding.targetTable && task.mode===binding.mode) return materializedCustomerAnalysisKind;
+}
+
+function checkedCustomerSnapshot({store,project,ingestion,resolved,actorId}) {
   const evidence=resolved.sourceEvidence,src=resolved.source;
   if (src?.kind!=='AGENT' || !isSyncReportEvidence(evidence)) throw unsupported();
   if (evidence.sourceTaskId!==src.taskId || evidence.releaseId!==src.releaseId ||
       evidence.sourceReleaseRunId!==src.batchId || evidence.packageDigest!==src.packageDigest ||
       evidence.sourceRevisionId!==src.revisionId || evidence.sourceRunId!==src.runId) throw unproven();
   const revision = store.get('revision',src.revisionId,project), binding=revision?.syncInput;
-  if (binding?.kind!==archivedSyncInputKind) throw unsupported();
+  if (!binding) throw unsupported();
   const task=store.get('offline_sync_task',binding.taskId,project);
   if (!task) throw unproven();
-  if (task.sourceType!=='SERVER_MYSQL') throw unsupported();
+  const kind=customerAnalysisKindForBinding(task,binding);
+  if (!kind) throw unsupported();
   if (revision.author!==actorId) throw unproven();
-  const archive=archivedSyncSqlInput({store,project,ingestion},binding.taskId,binding.runId);
+  const materialized=kind===materializedCustomerAnalysisKind;
+  const readSnapshot=materialized?materializedSyncSqlInput:archivedSyncSqlInput;
+  const archive=readSnapshot({store,project,ingestion},binding.taskId,binding.runId);
   const frozen=readSyncSqlInput({store,project,actorId,binding});
-  if (archive.sourceType!=='SERVER_MYSQL' || !same(archive.context,frozen) ||
+  if ((!materialized && archive.sourceType!=='SERVER_MYSQL') || !same(archive.context,frozen) ||
       !same(binding,{...archive.selection,...archive.source,snapshotId:binding.snapshotId,snapshotHash:binding.snapshotHash}) ||
       evidence.snapshotHash!==binding.snapshotHash || evidence.syncRunId!==binding.runId ||
       evidence.metadataVersionId!==binding.metadataVersionId || evidence.businessDate!==frozen.businessDate) throw unproven();
   const sync=store.get('offline_sync_run',binding.runId,project);
-  return {frozen,binding,sync,archive};
+  const materializedSource=materialized?{
+    syncMode:binding.mode,targetTable:binding.targetTable,targetRows:binding.rowCount,targetHash:binding.targetHash,
+    ...(binding.mode==='INCREMENTAL_CHANGELOG'?{changeEpochId:binding.changeEpochId,changeStateHash:binding.changeStateHash}:{}),
+  }:undefined;
+  return {frozen,binding,sync,archive,kind,sourceType:task.sourceType,materializedSource};
 }
 
 // Only this projection leaves the server for a planning call. Values and
 // customer-level rows are verified locally against the selected batch.
 export function customerAnalysisPlanCapability(resources) {
   try {
-    const {frozen,binding,sync}=checkedCustomerArchive(resources);
+    const {frozen,binding,sync,kind,sourceType,materializedSource}=checkedCustomerSnapshot(resources);
     customerAssetMetrics(frozen,resources.resolved.rows);
-    return {kind:customerAnalysisKind,metricIds:[...customerAnalysisMetrics],
-      dimensions:['asset_class','industry'],sourceType:'SERVER_MYSQL',
-      syncRunId:binding.runId,metadataVersionId:binding.metadataVersionId,landingReceiptHash:sync.landingReceiptHash,
+    return {kind,metricIds:[...customerAnalysisMetrics],
+      dimensions:['asset_class','industry'],sourceType,
+      syncRunId:binding.runId,metadataVersionId:binding.metadataVersionId,
+      ...(materializedSource??{landingReceiptHash:sync.landingReceiptHash}),
       landingSnapshotHash:binding.landingSnapshotHash,snapshotHash:binding.snapshotHash,businessDate:frozen.businessDate,
       grain:'按顾问范围内的客户和交易日',denominator:'客户当日持仓市值，不含现金'};
   } catch(error) {
@@ -142,14 +158,15 @@ export function customerAssetAnalysis({store,project,ingestion,record,artifacts,
       !same(run.sourceEvidence,evidence) || !same(resolved.rows,data.rows) || snapshot.assetId!==resolved.asset.id ||
       snapshot.contentHash!==resolved.asset.evidenceHash || snapshot.assetVersionId!==src.batchId) throw unproven();
   assertSyncReportWidgets(run.widgets, resolved.expected);
-  const {frozen,binding,sync,archive}=checkedCustomerArchive({store,project,ingestion,resolved,actorId:record.actorId});
+  const {frozen,binding,sync,archive,sourceType,materializedSource}=checkedCustomerSnapshot({store,project,ingestion,resolved,actorId:record.actorId});
   const batch=store.get('release_run',src.batchId,project);
   const body={protocol:'shuduo-customer-asset-analysis/v1',scope:'LOCAL_TEST_ONLY',readOnly:true,
     report:{requestId:record.requestId,reportId:report.id,versionId:version.id,runId:run.id,
       reportSnapshotId:snapshot.id,resultHash:run.resultHash},
     source:{taskId:src.taskId,releaseId:src.releaseId,batchId:src.batchId,sequence:batch.sequence,packageDigest:src.packageDigest,
-      revisionId:src.revisionId,developmentRunId:src.runId,sourceType:'SERVER_MYSQL',syncTaskId:binding.taskId,syncRunId:binding.runId,
-      sourceRevisionId:binding.sourceRevisionId,metadataVersionId:binding.metadataVersionId,landingReceiptHash:sync.landingReceiptHash,
+      revisionId:src.revisionId,developmentRunId:src.runId,sourceType,syncTaskId:binding.taskId,syncRunId:binding.runId,
+      sourceRevisionId:binding.sourceRevisionId,metadataVersionId:binding.metadataVersionId,
+      ...(materializedSource??{landingReceiptHash:sync.landingReceiptHash}),
       landingSnapshotHash:binding.landingSnapshotHash,snapshotHash:binding.snapshotHash,businessDate:frozen.businessDate,advisorId:frozen.advisorId,
       ...(archive.syncMode?{syncMode:archive.syncMode,retainedRows:archive.retainedRows}:{})},
     customers:customerAssetMetrics(frozen,data.rows)};

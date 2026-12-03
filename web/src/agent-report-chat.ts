@@ -63,11 +63,12 @@ export async function readWealthBatch(api:<T>(path:string)=>Promise<T>,source:Re
   const [runs,schema]=await Promise.all([api<SourceRun[]>(serviceSourcesPath(b)),readSyncSqlOutputSchema({request:path=>api(path)},{runId:source.runId})]);
   if(!Array.isArray(runs)||!runs.every(r=>sourceRunMatches(r,b)))throw Error('原发布来源无法核对。');
   const matched=runs.filter(r=>r.id===source.batchId&&sourceRunEligible(r)),r=matched[0],e=r?.sourceEvidence;
+  const input=schema.inputMetadata,sourceType=input?.sourceType;
   if(matched.length!==1||![1,2].includes(r.sequence??0)||!e||e.protocol!=='shuduo-sync-sql-consumption-source/v1'||
     schema.status!=='MATCHED'||schema.source.revisionId!==source.revisionId||schema.source.snapshotHash!==e.snapshotHash||
-    schema.inputMetadata?.sourceType!=='SERVER_MYSQL'||schema.inputMetadata.syncRunId!==e.syncRunId||
-    schema.inputMetadata.frozen.metadataVersionId!==e.metadataVersionId)throw Error('指定批次或原 MySQL 持仓归档未能核对。');
-  return {sequence:r.sequence!,businessDate:e.businessDate};
+    !input||(sourceType!=='SERVER_MYSQL'&&sourceType!=='LOCAL_CSV')||input.syncRunId!==e.syncRunId||
+    input.frozen.metadataVersionId!==e.metadataVersionId)throw Error('指定批次或原持仓快照未能核对。');
+  return {sequence:r.sequence!,businessDate:e.businessDate,sourceType};
 }
 
 export function appliedChatReport(plan:Record<string,unknown>|undefined,source:ReportBatch|undefined) {

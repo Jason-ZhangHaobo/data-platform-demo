@@ -234,6 +234,7 @@ function readInputMetadata(resources, binding, actorId) {
       !task || frozen?.sourceId !== task.sourceId)
     return null;
   const mysql = task.sourceType === "SERVER_MYSQL";
+  const materialized = !mysql && binding.kind === materializedSyncInputKind;
   if (mysql) {
     if (binding.kind !== archivedSyncInputKind || sync.landingSnapshotHash !== binding.landingSnapshotHash ||
         !mysqlArchiveRunMatches(resources, task, sync, frozen)) return null;
@@ -242,6 +243,14 @@ function readInputMetadata(resources, binding, actorId) {
       if (retained?.status !== "VERIFIED" || !mysqlRetainedRowsVerified(resources, task, sync, retained)) return null;
     } catch { return null; }
   } else if (task.sourceType !== "LOCAL_CSV" || sync.sourceHash !== frozen.contentHash) return null;
+  if (materialized) {
+    if (task.mode !== binding.mode || sync.landingSnapshotHash !== binding.landingSnapshotHash ||
+        (binding.mode === 'INCREMENTAL_CHANGELOG' && (task.changeConfig?.epochId !== binding.changeEpochId ||
+          sync.changeState?.epochId !== binding.changeEpochId || sync.changeState?.changeStateHash !== binding.changeStateHash ||
+          sync.changeState?.specHash !== task.changeSpecHash))) return null;
+    try { if (ingestion?.retainedRunSnapshot(task.id, sync.id).status !== 'VERIFIED') return null; }
+    catch { return null; }
+  }
   const source = read("ingestion_source", task.sourceId);
   const describe = (metadata, revisionId) => {
     const revision = read("source_revision", revisionId);
@@ -255,7 +264,7 @@ function readInputMetadata(resources, binding, actorId) {
   };
   const input = describe(frozen, binding.sourceRevisionId);
   if (!input) return null;
-  const report = { syncRunId:binding.runId, ...(mysql ? {sourceType:'SERVER_MYSQL'} : {}), frozen:input, current:null };
+  const report = { syncRunId:binding.runId, ...(mysql || materialized ? {sourceType:task.sourceType} : {}), frozen:input, current:null };
   try { checkedSyncSqlInputMetadata(report); } catch { return null; }
   const current = describe(read("source_metadata", source?.currentMetadataId), source?.currentRevisionId);
   try { return checkedSyncSqlInputMetadata({ ...report, current }); }

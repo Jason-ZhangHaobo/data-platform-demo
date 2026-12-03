@@ -1,11 +1,12 @@
 import {useEffect,useRef,useState} from 'react';
 import {LoaderCircle,Plus,RefreshCw} from 'lucide-react';
 import {publishedReportInput} from '../../src/v2/published-report-request.mjs';
+import {customerAnalysisMetrics} from '../../src/v2/customer-analysis-plan-contract.mjs';
 import {submitPublishedReport,lookupPublishedReport,resumePublishedReport} from '../../src/v2/published-report-client.mjs';
 import type{PublishedReportReceipt}from'../../src/v2/published-report-client.mjs';
 import type{PublishedReportBinding}from'../../src/v2/published-report-request.mjs';
 import type{PublishedReportSource}from'./published-report-read';
-type Pending={requestId:string;name:string;source:PublishedReportBinding};
+type Pending={requestId:string;name:string;source:PublishedReportBinding;metricIds?:string[]};
 type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
 export function PublishedReportCreator({api,source,canCreate,onCreated,defaultName="财富顾问资产分析报告",pinnedBatch=false}:{api:Api;source:PublishedReportSource;canCreate:boolean;defaultName?:string;pinnedBatch?:boolean;onCreated:(receipt:PublishedReportReceipt)=>void}){
  const[name,setName]=useState(defaultName),[batchId,setBatchId]=useState(source.batchIds[0]),[pending,setPending]=useState<Pending>(),[receipt,setReceipt]=useState<PublishedReportReceipt>(),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[missing,setMissing]=useState(false),[storageBlocked,setStorageBlocked]=useState(false);
@@ -23,7 +24,7 @@ export function PublishedReportCreator({api,source,canCreate,onCreated,defaultNa
   alive.current=true;
   try{
    const raw=localStorage.getItem(key);
-   if(raw){const saved=JSON.parse(raw) as Pending,body=publishedReportInput({name:saved.name,source:saved.source});
+   if(raw){const saved=JSON.parse(raw) as Pending,body=publishedReportInput({name:saved.name,source:saved.source,metricIds:saved.metricIds});
     if(JSON.stringify([body.source.kind,body.source.taskId??'',body.source.releaseId,body.source.packageDigest,body.source.revisionId,body.source.runId])!==signature||!source.batchIds.includes(body.source.batchId)||typeof saved.requestId!=='string')throw Error('OTHER_SOURCE');
     const p={requestId:saved.requestId,...body};setPending(p);setName(p.name);setBatchId(p.source.batchId);void lookup(p);
    }
@@ -34,7 +35,8 @@ export function PublishedReportCreator({api,source,canCreate,onCreated,defaultNa
   if(!canCreate||busy||storageBlocked)return;
   setBusy(true);setNotice('');
   try{
-   const{batchIds,...base}=source,p=original??{requestId:crypto.randomUUID(),...publishedReportInput({name,source:{...base,batchId}})};
+   const{batchIds,...base}=source,p=original??{requestId:crypto.randomUUID(),...publishedReportInput({name,source:{...base,batchId},
+     ...(pinnedBatch?{metricIds:[...customerAnalysisMetrics]}:{})})};
    if(!batchIds.includes(p.source.batchId))throw Error('原批次当前未确认，未改用其他批次');
    localStorage.setItem(key,JSON.stringify(p));setPending(p);setMissing(false);
    const value=await submitPublishedReport(client,p);if(alive.current)accept(value);

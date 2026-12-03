@@ -4,10 +4,8 @@ import {checkedPublishedReportArtifacts} from './report-provenance.mjs';
 import {fundReportLineage,fundReportDevelopment} from "./fund-report-lineage.mjs";
 import {publishedReportTemplate} from './report-template.mjs';
 import { isSyncReportEvidence, syncReportLineage } from "./sync-sql-report.mjs";
-import { customerAssetAnalysis,customerAnalysisPlanCapability } from './customer-asset-analysis.mjs';
+import { customerAssetAnalysis,customerAnalysisPlanCapability,customerAnalysisKindForBinding } from './customer-asset-analysis.mjs';
 import { requestsCustomerAnalysis,hasCustomerBalanceWidgets } from './customer-analysis-plan-contract.mjs';
-import { archivedSyncInputKind } from './sync-sql-selection.mjs';
-import { mysqlArchiveStrategies } from './mysql-holdings-archive.mjs';
 import { distributionReportLineage } from './distribution-reports.mjs';
 import { distributionMetadataById } from './output-contract-metadata.mjs';
 const fail=(status,code,message)=>Object.assign(Error(message),{status,code});
@@ -30,7 +28,7 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
    return {record,artifacts:checkedPublishedReportArtifacts({store,project,reportStore,record})};
  };
  // Navigation only. The analysis GET separately revalidates the report rows,
- // the published batch and the retained MySQL snapshot before returning money.
+ // the published batch and the retained snapshot before returning money.
  const analysisLink=(record,reportId,run,actor)=>{
    const src=record?.input?.source, proof=run.sourceEvidence;
    if(record?.status!=='SUCCEEDED'||record.actorId!==actor||src?.kind!=='AGENT'||!isSyncReportEvidence(proof)||
@@ -41,10 +39,10 @@ export function createPublishedReportWorkflow({store,project,reports,reportStore
       proof.packageDigest!==src.packageDigest||proof.sourceRevisionId!==src.revisionId||proof.sourceRunId!==src.runId||
       store.deduplicatedId(keyFor(actor,record.requestId),publishedReportHash(record.input))!==record.id) return;
    const revision=store.get('revision',src.revisionId,project), binding=revision?.syncInput;
-   if(revision?.author!==actor||binding?.kind!==archivedSyncInputKind||binding.runId!==proof.syncRunId||
+   if(revision?.author!==actor||!binding||binding.runId!==proof.syncRunId||
       binding.snapshotHash!==proof.snapshotHash||binding.metadataVersionId!==proof.metadataVersionId) return;
    const task=store.get('offline_sync_task',binding.taskId,project);
-   if(task?.sourceType==='SERVER_MYSQL' && Object.hasOwn(mysqlArchiveStrategies,task.mode) && task.targetTable==='raw_positions') return record.requestId;
+   if(customerAnalysisKindForBinding(task,binding)) return record.requestId;
  };
  const view=(r,artifacts)=>{
   const result={protocol:'shuduo-published-report-creation/v1',id:r.id,requestId:r.requestId,status:r.status,scope:'LOCAL_TEST_ONLY',source:r.input.source,name:r.input.name,stage:r.stage,error:r.error,

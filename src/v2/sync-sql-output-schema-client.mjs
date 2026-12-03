@@ -40,7 +40,7 @@ export function checkedSyncSqlInputMetadata(value, expected = {}) {
     return { metadataVersionId:item.metadataVersionId, sourceRevisionId:item.sourceRevisionId, schemaHash:item.schemaHash,
       columns:item.columns.map(({ name, type, position, nullable }) => ({ name, type, position, nullable })) };
   };
-  if (!record(value) || value.sourceType !== undefined && value.sourceType !== "SERVER_MYSQL" || !matches(identifier, value.syncRunId) ||
+  if (!record(value) || value.sourceType !== undefined && !["SERVER_MYSQL","LOCAL_CSV"].includes(value.sourceType) || !matches(identifier, value.syncRunId) ||
       (expected.syncRunId !== undefined && value.syncRunId !== expected.syncRunId)) throw invalid();
   const frozen = checkedVersion(value.frozen), current = value.current === null ? null : checkedVersion(value.current);
   if (["metadataVersionId", "sourceRevisionId"].some(key => expected[key] !== undefined && frozen[key] !== expected[key]) ||

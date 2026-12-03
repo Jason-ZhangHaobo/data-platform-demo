@@ -26,6 +26,10 @@ test('verified customer planning keeps published columns intact and preserves th
  assert.equal(matchesCustomerAnalysisProposal(proposal),true);
  assert.deepEqual(proposal.widgets.map(w=>w.id),['total_assets','holding_value','client_security_count']);
  assert.deepEqual(proposal.customerAnalysis.metricIds,['asset_class_distribution','industry_distribution']);
+ const materialized=publishedReportPlanningContext(resolved,{readCustomerAnalysis:()=>({...capability,kind:'MATERIALIZED_HOLDINGS_CUSTOMER_ANALYSIS'})});
+ const snapshotPlan=validatePublishedReportPlan(request,materialized);
+ assert.equal(snapshotPlan.customerAnalysis.kind,'MATERIALIZED_HOLDINGS_CUSTOMER_ANALYSIS');
+ assert.equal(matchesCustomerAnalysisProposal(snapshotPlan),true);
  assert.equal(validatePublishedReportPlan({...request,metricIds:['available_cash']},combined).customerAnalysis,undefined);
  assert.throws(()=>validatePublishedReportPlan({...request,customerAnalysis:capability},ordinary),{code:'INVALID_PUBLISHED_REPORT_PLAN'});
  const noLongerVerified=publishedReportPlanningContext(resolved,{expectedHash:publishedReportHash(combined),readCustomerAnalysis:()=>undefined});

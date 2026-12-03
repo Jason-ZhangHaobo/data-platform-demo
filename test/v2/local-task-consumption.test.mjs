@@ -84,7 +84,7 @@ test('frozen pagination requires distinct verified pages from one application an
  const entry={serviceId:'service',versionId:'version',configHash:'a'.repeat(64),status:'VERIFIED',sourceRunIds:['batch']};
  const saved=(id,page,applicationId='a',patch={})=>({id,serviceId:entry.serviceId,serviceVersionId:entry.versionId,
    outcome:'SUCCEEDED',statusCode:200,applicationId,rowCount:1,parameters:{page,pageSize:1},...patch});
- const read=calls=>readSyncSqlPaginationCoverage({entry,calls,expectedRows:2,
+ const read=(calls,includeCallIds=false)=>readSyncSqlPaginationCoverage({entry,calls,expectedRows:2,includeCallIds,
    application:()=>({scope:'LOCAL_TEST_ONLY',status:'REVOKED',versionGrants:{service:'version'}}),
    recheckCall:async(serviceId,callId,{pinnedVersionId})=>{
      assert.equal(serviceId,'service');assert.equal(pinnedVersionId,'version');
@@ -99,4 +99,6 @@ test('frozen pagination requires distinct verified pages from one application an
  }
  assert.deepEqual(await read([saved('bad',2),second,saved('duplicate',1),first]),
    {status:'COMPLETE',applicationId:'a',pageSize:1,totalPages:2,verifiedPages:[1,2]});
+ assert.deepEqual(await read([saved('wrong-app-first',1,'b'),saved('bad',2),second,saved('duplicate',1),first],true),
+   {status:'COMPLETE',applicationId:'a',pageSize:1,totalPages:2,verifiedPages:[1,2],verifiedCallIds:['duplicate','second']});
 });

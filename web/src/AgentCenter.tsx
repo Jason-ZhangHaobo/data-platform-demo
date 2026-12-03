@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 
 import './agent-report-chat.css';
+import {isCustomerAnalysisKind,type CustomerAnalysisKind} from '../../src/v2/customer-analysis-plan-contract.mjs';
 import {ReportClarificationReply} from './ReportClarificationReply';
 import {readChatReportPlan, type SourceReportPlan} from './source-report-plan';
 import {reportChatReplyKey} from '../../src/v2/report-clarification-contract.mjs';
@@ -53,7 +54,7 @@ type IntentRoute = {
 type IntentTask = {
   reportSource?:PublishedReportBinding;
   requestId?:string;
-  reportPlanningProfile?:"MYSQL_HOLDINGS_CUSTOMER_ANALYSIS";
+  reportPlanningProfile?:CustomerAnalysisKind;
   id: string;
   status: string;
   messageHash?: string;
@@ -214,7 +215,7 @@ export function AgentCenter({
   const [notFound,setNotFound]=useState(false);
   const [actionBusy,setActionBusy]=useState(false),[batchRetry,setBatchRetry]=useState(0);
   const [batchRead,setBatchRead]=useState<{key:string;value?:Awaited<ReturnType<typeof readWealthBatch>>;error?:string}>();
-  const wealthSource=target?.source??(task?.reportPlanningProfile==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS'?task.reportSource:undefined);
+  const wealthSource=target?.source??(task&&isCustomerAnalysisKind(task.reportPlanningProfile)?task.reportSource:undefined);
   const sourceKey=JSON.stringify(wealthSource??null);
   useEffect(()=>{
     let active=true;setBatchRead(undefined);
@@ -287,7 +288,7 @@ export function AgentCenter({
               return;
             }
             const result = await api<Record<string, unknown>>(getPath);
-            if(item.destinationId==='reports'&&selected.reportSource&&selected.reportPlanningProfile==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS'){
+            if(item.destinationId==='reports'&&selected.reportSource&&isCustomerAnalysisKind(selected.reportPlanningProfile)){
               if(nextGraph.intentId!==selected.id||item.executionEvidence!=='SPECIALIST_TASK_LINKED'||result.id!==item.specialistTaskId)
                 throw Error('任务图与原报表方案不匹配');
               const plan=await readChatReportPlan({request:path=>api(path)},{root:result,source:selected.reportSource});
@@ -310,7 +311,7 @@ export function AgentCenter({
             restored[item.destinationId] = {
               destinationId: item.destinationId,
               id: item.specialistTaskId!,
-              status: item.destinationId==='reports'&&selected.reportPlanningProfile==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS' ? "UNCONFIRMED" : "FAILED",
+              status: item.destinationId==='reports'&&isCustomerAnalysisKind(selected.reportPlanningProfile) ? "UNCONFIRMED" : "FAILED",
               getPath,
               error: (cause as Error).message,
             };
@@ -464,7 +465,7 @@ export function AgentCenter({
   };
   const selectHistory=async(item:IntentTask)=>{
     resetTask();
-    if(item.reportPlanningProfile==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS'&&item.reportSource?.kind==='AGENT'&&item.requestId){
+    if(isCustomerAnalysisKind(item.reportPlanningProfile)&&item.reportSource?.kind==='AGENT'&&item.requestId){
       setTarget({source:item.reportSource,requestId:item.requestId});
       history.replaceState(null,'',chatBatchLocation(location.href,item.reportSource,item.requestId));
     } else {
@@ -583,7 +584,7 @@ export function AgentCenter({
       setGraph(invocation.graph);
       setApprovals(await api<StepApproval[]>(`/agent/intents/${task.id}/approvals`));
       setHandoffs(await api<Handoff[]>(`/agent/intents/${task.id}/handoffs`));
-      if(ticket===selectionEpoch.current&&step.destinationId==='reports'&&task.reportPlanningProfile==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS')
+      if(ticket===selectionEpoch.current&&step.destinationId==='reports'&&isCustomerAnalysisKind(task.reportPlanningProfile))
         await loadTask(task);
     } catch (cause) {
       if(ticket!==selectionEpoch.current)return;
@@ -670,7 +671,7 @@ export function AgentCenter({
         ? fillToolPath(applyTemplate, activity.id)
         : undefined;
     if (!activity || !applyPath || actionLock.current) return;
-    if(task?.reportPlanningProfile==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS' && step.destinationId==='reports' && (!verifiedBatch||!activity.boundPlan||
+    if(task&&isCustomerAnalysisKind(task.reportPlanningProfile) && step.destinationId==='reports' && (!verifiedBatch||!activity.boundPlan||
       activity.boundPlan.requestBasisState!=='VERIFIED'||activity.boundPlan.proposal?.kind!=='PUBLISHED_REPORT'||
       !sameReportSource(activity.boundPlan.sourceBinding,task.reportSource)))return;
     const ticket=selectionEpoch.current;actionLock.current=true;setActionBusy(true);
@@ -719,7 +720,7 @@ export function AgentCenter({
     sameReportSource(reportActivity?.boundPlan?.sourceBinding,wealthSource)?reportActivity.boundPlan:undefined;
   const chatQuestion=chatPlan?.status==='NEEDS_CLARIFICATION'&&chatPlan.proposal?.kind==='CLARIFICATION_REQUIRED'?chatPlan.proposal.question:undefined;
   const appliedReport=appliedChatReport(activities.reports?.result,task?.reportSource);
-  const fullAnalysis=(activities.reports?.result?.proposal as {customerAnalysis?:{kind?:string}}|undefined)?.customerAnalysis?.kind==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS';
+  const fullAnalysis=isCustomerAnalysisKind((activities.reports?.result?.proposal as {customerAnalysis?:{kind?:string}}|undefined)?.customerAnalysis?.kind);
   const route = task?.route,
     steps = route?.steps ?? (route ? [{ destinationId: route.destinationId, label: route.destination.label, risk: route.destination.risk, objective: route.summary }] : []),
     selectedMessage = task ? submittedMessages[task.id] : undefined,
@@ -759,7 +760,7 @@ export function AgentCenter({
         <header className="agent-os-chat-head-v2"><div><span className="eyebrow">INDEPENDENT AGENT WORKSPACE</span><h2>{task ? taskTitle(task) : "你想完成什么数据工作？"}</h2></div><div className="agent-os-head-meta-v2"><span>证券数据实验室</span><span>{modelConfigured ? "模型已连接" : "模型待连接"}</span></div></header>
         {local&&<div className="agent-chat-batch-context">
           {target===null?<p role="alert">批次链接不完整。请新建会话并重新选择报表批次。</p>:
-            wealthSource?<><strong>{verifiedBatch?`第 ${verifiedBatch.sequence} 批 · MySQL 持仓归档`:'报表批次待核对'}</strong>
+            wealthSource?<><strong>{verifiedBatch?`第 ${verifiedBatch.sequence} 批 · ${verifiedBatch.sourceType==='LOCAL_CSV'?'CSV 完整持仓快照':'MySQL 持仓归档'}`:'报表批次待核对'}</strong>
               <span>{verifiedBatch?.businessDate} · 批次 {wealthSource.batchId.slice(0,8)}</span>
               {batchRead?.key===sourceKey&&batchRead.error&&<p role="alert">{batchRead.error} <button className="button" onClick={()=>setBatchRetry(n=>n+1)}>重新核对批次</button></p>}
               {target?.requestId&&!task&&!busy&&<button className="button" onClick={()=>void restore(target).catch(cause=>setError((cause as Error).message))}>查询原规划请求</button>}
@@ -790,7 +791,7 @@ export function AgentCenter({
                     {activity && <div className="agent-os-activity-v2"><CircleDot size={12} /><span>{activity.boundPlan||activity.status==='UNCONFIRMED' ? reportReceipt?'报表已生成':reportPhase(activity) : complete ? activity.result?.planMode==='PUBLISHED_SOURCE_REPORT_V1' ? reportReceipt?'报表已生成':activity.status==='SUCCEEDED'?'方案待审阅':'报表回执待核对' : activity.applied ? '专业草稿已写入' : '专业Agent已完成' : activity.status === "FAILED" ? activity.error : activity.status === "CANCELLED" ? "专业Agent已取消" : activity.status === "INTERRUPTED" ? "服务重启后专业任务已中断" : "专业Agent执行中"}</span>{activity.id !== "preparing" && activity.id !== "failed" && <code>{activity.id.slice(0, 8)}</code>}</div>}
                     {recoveryText && <div className="agent-os-activity-v2"><Clock3 size={12} /><span>{recoveryText}</span>{graphStep?.invocationAttempt && <code>尝试 {graphStep.invocationAttempt}</code>}</div>}
                     {approval && <div className="agent-os-activity-v2"><ShieldCheck size={12} /><span>{approval.status === "BOUND" ? "本次批准已绑定专业任务" : "步骤已批准，等待绑定任务"}</span><code>{approval.id.slice(0, 8)}</code></div>}
-                    {proposal?.customerAnalysis?.kind==='MYSQL_HOLDINGS_CUSTOMER_ANALYSIS'&&<div className="agent-report-plan"><strong>{proposal.name}</strong><p>按客户与交易日核对总资产、持仓市值和证券数量。资产类别与行业分布按原冻结明细计算，占比分母为该客户的持仓市值。</p></div>}
+                    {isCustomerAnalysisKind(proposal?.customerAnalysis?.kind)&&<div className="agent-report-plan"><strong>{proposal?.name}</strong><p>按客户与交易日核对总资产、持仓市值和证券数量。资产类别与行业分布按原冻结明细计算，占比分母为该客户的持仓市值。</p></div>}
                     {artifactRows.length > 0 && <details className="agent-os-artifact-v2"><summary>查看专业Agent产物</summary><div>{artifactRows.map((row) => <section key={row.label}><span>{row.label}</span>{Array.isArray(row.value) ? <div className="agent-os-artifact-tags-v2">{row.value.map((item) => <code key={item}>{item}</code>)}</div> : <p>{row.value}</p>}</section>)}</div></details>}
                     <div className="agent-os-step-actions-v2">{task.status !== "CANCELLED" && task.approvalMode !== "PLAN_ONLY" && (!activity || retryable(activity.status)&&!activity.boundPlan) && <button onClick={() => prepareStep(step)} disabled={!canWrite || !modelConfigured || actionBusy || Boolean(wealthSource&&!verifiedBatch)}><Wrench size={13} />{step.destinationId==='schedules'&&scopeChat?'批准原开发任务的交付':retryable(activity?.status) ? "重新批准并重试" : "批准并执行此步骤"}</button>}{activity && pending(activity.status) && <button className="secondary" onClick={() => cancelSpecialist(step)} disabled={!canWrite || childCancelBusy === step.destinationId}><Clock3 size={12} />{childCancelBusy === step.destinationId ? "正在取消…" : "取消专业子任务"}</button>}{canApply && !activity.applied && !(activity?.error&&activity.result?.planMode==='PUBLISHED_SOURCE_REPORT_V1') && <button disabled={!canWrite||actionBusy||Boolean(wealthSource&&(!verifiedBatch||activity.result?.requestBasisState!=='VERIFIED'||!sameReportSource(activity.result?.sourceBinding,wealthSource)))} onClick={() => applyDraft(step)}><Check size={13} />{activity?.result?.planMode==='PUBLISHED_SOURCE_REPORT_V1'?'按审阅方案生成报表':'应用为草稿'}</button>}{activity?.applied && (activity.result?.planMode!=='PUBLISHED_SOURCE_REPORT_V1'||reportReceipt) && <span className="agent-os-applied-v2"><Check size={12} />{activity?.result?.planMode==='PUBLISHED_SOURCE_REPORT_V1'?'报表已实际生成':'草稿已写入'}</span>}{!(step.destinationId==='development'&&sqlStep)&&<button className="secondary" disabled={graph?.intentId!==task.id} onClick={() => openProfessionalWorkspace(step)}><ExternalLink size={12} />记录接管并打开工作台</button>}</div>
                     {activity?.error&&activity.status!=='FAILED'&&<div role="alert">{activity.error}

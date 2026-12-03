@@ -4,7 +4,7 @@ type InputColumn = Column & {nullable:boolean};
 type InputVersion = {metadataVersionId:string;sourceRevisionId:string;schemaHash:string;columns:InputColumn[]};
 type InputMetadata = {
   syncRunId:string;
-  sourceType?:"SERVER_MYSQL";
+  sourceType?:"SERVER_MYSQL"|"LOCAL_CSV";
   frozen:InputVersion;
   current:InputVersion|null;
   differences:{name:string;before:InputColumn|null;after:InputColumn|null}[];

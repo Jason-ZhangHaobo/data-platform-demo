@@ -11,7 +11,7 @@ type SourceProof =
 
 type PackageBinding = {packageId:string;packageDigest:string};
 export type PackageSyncInput = {
-  taskId?:string;runId?:string;sourceRevisionId?:string;metadataVersionId?:string;targetHash?:string;
+  kind?:'SYNC_RUN_ARCHIVE_V1'|'SYNC_MATERIALIZED_HOLDINGS_V1';taskId?:string;runId?:string;sourceRevisionId?:string;metadataVersionId?:string;targetHash?:string;
   snapshotHash?:string;landingSnapshotHash?:string;rowCount?:number};
 type CheckSelection = PackageBinding & {sourceType?:'SERVER_MYSQL';expectedSyncInput?:PackageSyncInput};
 export type PackageInputCheck={protocol:'shuduo-package-input-check/v1';status:'VERIFIED';scope:'LOCAL_SAVED_INPUT_ONLY';readOnly:true;
