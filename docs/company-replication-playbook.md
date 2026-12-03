@@ -359,6 +359,27 @@ NODE
 
 通过时报告返回 `VERIFIED` 和 `LOCAL_SAVED_EVIDENCE`。复核器在内存重放 CSV 字段映射，检查冻结快照和原开发断言。它核对同包批准、双批监控、完整分页、固定接口版本、撤权历史及两份独立聚合报表，输出必要编号和摘要。缺失或错误的原件以非零退出码终止。两批记录属于同一发布，计分继续按正式 v3 固定案例独立记录。运行复核命令只读留存库，无需运行数舵服务、Spark 或模型。
 
+#### 复刻显式删除后的清仓链路
+
+为同一个原发布准备独立交接目录。留存三份 SQLite 切片、原删除事件 CSV 和原八文件包，从原包下载完整目标快照的输入证明。两批分别保存报表溯源附件和质量回执。元数据切片保留原开发各次尝试、审核、发布、调用、撤销及质检的必要记录和幂等键。仅交接这次发布对应的快照与撤销状态，省去会话、应用令牌及令牌摘要。关闭写入并完成 SQLite 检查点后再交接。
+
+`manifest.json` 记录协议 `shuduo-local-frozen-replication/v1`、范围 `LOCAL_SAVED_EVIDENCE`、原源码提交 `sourceCommit`、`project`、`actor`、`releaseId`、顺序固定的 `batchIds`、`packageDigest`、开发幂等 `requestId` 和 `testClockUnitMs`。`files` 记录下列原件各自的 SHA-256。交接者从已核验的原材料生成清单，将可信的清单摘要随审阅记录传递。
+
+| 材料 | 文件 |
+| --- | --- |
+| 封存的证据库 | `metadata.sqlite`、`business.sqlite`、`reports.sqlite` |
+| 清仓输入和原交付 | `positions.csv`、`input-evidence.json`、`delivery-package.json` |
+| 原两批独立附件 | `batch-1-lineage.json`、`batch-2-lineage.json`、`batch-1-quality.json`、`batch-2-quality.json` |
+
+在包含复核器的干净源码目录，用 Node.js 24 执行。结果可重定向到独立的受保护目录。
+
+```sh
+node scripts/verify-saved-sync-sql-handoff.mjs \
+  --directory "$SYNC_DIR" --manifest-sha256 "$SYNC_HANDOFF_SHA256"
+```
+
+先核对清单和文件摘要，再按原编号进行只读整链路复核。清仓样例中 `input.proof.sourceCsvRows` 为 1，`targetRows` 为 0。两位虚构客户仍各保留原现金。离线报告需返回 `VERIFIED`、两批授权消费及报表回执、五项字段来源和两批质量 `PASSED`。在独立目录复核无需原落地库、运行中的服务或模型。恢复持仓后的新 CSV 和错批次附件在原编号下会被拒绝。
+
 #### 核对 MySQL 留存归档
 
 如果交付包绑定 MySQL 持仓归档，交接元数据、业务快照、报表快照和从原包下载的输入证明。下列命令核对输入证明中的原同步回执、字段映射和落地快照，并复核同版本的两批消费和溯源文件。全量和按键增量均沿用原归档验证，源库无需启动。
