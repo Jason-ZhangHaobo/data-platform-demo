@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { cloudV3CheckpointCase } from "./cloud-v3-case-selection.mjs";
 import { readCheckpoint, stop, uuid } from "./live-lifecycle-checkpoint.mjs";
-import { publicationConsumptionProtocol, validPublicationObservedCall } from "./publication-history-export.mjs";
+import { publicationConsumptionProtocol, publicationHistoryExport, validPublicationObservedCall } from "./publication-history-export.mjs";
+import { publicationHistoryDownloadPath } from "./publication-request.mjs";
 
 const id = value => typeof value === "string" && uuid.test(value);
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -52,12 +54,21 @@ export function comparePublicationHistoryFile(checkpointPath, historyPath) {
   let file;
   try { file = readCheckpoint(historyPath); }
   catch { stop("请选择可读取的原发布监控 JSON 附件"); }
-  const { release, runs, alerts, events, monitoringVerified, consumption } = file.state ?? {};
   const source = { id: publication.id, sourceAgentTaskId: item.taskId, sourceRevisionId: item.code.revisionId,
     sourceCodeHash: item.code.revisionHash, packageId: publication.packageId, packageDigest: publication.packageDigest,
     reviewDigest: publication.reviewDigest, sourceRunId: publication.sourceRunId, verificationId: publication.verificationId,
     scope: "PRIVATE_CLOUD_TEST", sourceKind: "AGENT", runCount: 2 };
-  if (file.state?.readMode !== "SAVED_HISTORY" || !releaseStatuses.has(release?.status) ||
+  return {
+    scope: "OFFLINE_ATTACHMENT_COMPARISON",
+    attachmentSha256: createHash("sha256").update(file.text).digest("hex"),
+    ...compareHistory(file.state,source,publication,item.consumption,invalid),
+    authenticatedReadbackRequired: true,
+  };
+}
+
+function compareHistory(value, source, publication, savedConsumption, invalid) {
+  const { release, runs, alerts, events, monitoringVerified, consumption } = value ?? {};
+  if (value?.readMode !== "SAVED_HISTORY" || !releaseStatuses.has(release?.status) ||
       Object.entries(source).some(([key, value]) => release[key] !== value) ||
       (monitoringVerified !== undefined && typeof monitoringVerified !== "boolean") ||
       !Array.isArray(runs) || runs.length !== 2 || !Array.isArray(events) || !Array.isArray(alerts)) invalid();
@@ -65,7 +76,7 @@ export function comparePublicationHistoryFile(checkpointPath, historyPath) {
   const ordered = publication.batchIds.map((batchId, index) => {
     const run = runs.find(row => row?.id === batchId && row.sequence === index + 1);
     const previous = publication.monitoringObservation?.batches?.find(row => row.id === batchId);
-    if (!run || run.releaseId !== release.id || bindings.some(key => run[key] !== source[key]) ||
+    if (!run || run.releaseId !== release.id || bindings.some(key => run[key] !== release[key]) ||
         !batchStatuses.has(run.status) || typeof run.schedulerTriggered !== "boolean" ||
         (run.status === "SCHEDULED" && run.schedulerTriggered) ||
         (["RUNNING", "SUCCEEDED"].includes(run.status) && !run.schedulerTriggered) ||
@@ -96,14 +107,53 @@ export function comparePublicationHistoryFile(checkpointPath, historyPath) {
         })))) invalid();
   } else if (publication.monitoring) invalid();
   if (consumption !== undefined && monitoringVerified !== true) invalid();
-  const consumptionBatches = consumption === undefined ? undefined : compareConsumption(consumption,ordered,item.consumption,invalid);
+  const consumptionBatches = consumption === undefined ? undefined : compareConsumption(consumption,ordered,savedConsumption,invalid);
 
   return {
-    scope: "OFFLINE_ATTACHMENT_COMPARISON", attachmentSha256: createHash("sha256").update(file.text).digest("hex"),
     releaseStatus: release.status,
     monitoring: monitoringVerified === true ? "MATCHED" : openAlerts || ordered.some(run => run.status === "FAILED") ? "NEEDS_ATTENTION" : "UNCONFIRMED",
     batches: ordered.map(({sequence,status,schedulerTriggered}) => ({sequence,status,schedulerTriggered})),
     ...(consumptionBatches ? {consumption:{scope:"OFFLINE_PLATFORM_OBSERVATION",batches:consumptionBatches}} : {}),
-    openAlerts, authenticatedReadbackRequired: true,
+    openAlerts,
   };
+}
+
+const optional = (value, check) => value === undefined || check(value);
+const boolean = value => typeof value === "boolean";
+const date = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(time(value)) &&
+  new Date(value).toISOString().slice(0,10) === value;
+const instant = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value) &&
+  Number.isFinite(time(value));
+const passed = value => value !== null && typeof value === "object" && optional(value.passed,boolean);
+const malformedAttachment = () => stop("服务端附件与所选发布、批次或导出格式不一致");
+
+export async function readPublicationHistoryAttachment(client, taskId, selector) {
+  const path = publicationHistoryDownloadPath(taskId,selector);
+  if (![taskId,selector.sourceRunId,selector.verificationId,selector.releaseId].every(id))
+    stop("下载原附件需要确切任务、运行、演练及发布编号");
+  const bytes = await client.request(path,{attachmentFilename:`shuduo-publication-${selector.releaseId}.json`});
+  let attachment;
+  try { attachment = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)); }
+  catch { malformedAttachment(); }
+  const {release,runs,alerts,events,consumption} = attachment ?? {};
+  if (![release?.packageId,release?.sourceRevisionId].every(id) ||
+      ![release.reviewDigest,release.sourceCodeHash].every(digest) ||
+      !["PENDING","OBSERVING","HEALTHY","CRITICAL","RECOVERED_WITH_FAILURE","STOPPED"].includes(release.health) ||
+      !optional(release.fundBusinessDate,date) || !Array.isArray(runs) || runs.length !== 2 ||
+      !runs.every(run => id(run?.id) && optional(run.durationMs,n=>Number.isSafeInteger(n)&&n>=0) &&
+        optional(run.triggeredAt,instant) && optional(run.finishedAt,instant) &&
+        optional(run.engine,engine=>engine==="Apache Spark") && optional(run.mainSqlExecuted,boolean) &&
+        optional(run.testSqlValidation,passed) && optional(run.validation,passed)) ||
+      runs[0].id === runs[1].id || !Array.isArray(alerts) || !alerts.every(alert=>alert && optional(alert.recoveryRunId,id)) ||
+      !Array.isArray(events) || !events.every(event=>id(event?.id) && event.releaseId===selector.releaseId &&
+        ["BATCH_SUCCEEDED","BATCH_FAILED"].includes(event.type) && event.type === "BATCH_"+event.status &&
+        runs.some(run=>run.id===event.releaseRunId) && event.packageDigest===selector.packageDigest && instant(event.observedAt)))
+    malformedAttachment();
+  const source = { id:selector.releaseId,sourceAgentTaskId:taskId,sourceKind:"AGENT",scope:"PRIVATE_CLOUD_TEST",
+    sourceRunId:selector.sourceRunId,packageDigest:selector.packageDigest,verificationId:selector.verificationId,runCount:2 };
+  const batchIds = runs.map(run=>run.id);
+  compareHistory(attachment,source,{batchIds},undefined,malformedAttachment);
+  if (!isDeepStrictEqual(attachment,JSON.parse(JSON.stringify(publicationHistoryExport(attachment,consumption)))))
+    malformedAttachment();
+  return {bytes,attachment,sha256:createHash("sha256").update(bytes).digest("hex")};
 }

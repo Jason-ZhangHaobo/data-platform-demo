@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { V2Client, V2_OPERATIONS } from "../src/v2/client.mjs";
-import { comparePublicationHistoryFile } from "../src/v2/publication-history-file.mjs";
+import { comparePublicationHistoryFile, readPublicationHistoryAttachment } from "../src/v2/publication-history-file.mjs";
 import{readSqlRunComparison,readRunComparisonCandidates}from'../src/v2/run-comparison-client.mjs';
 import {readSyncSqlOutputSchema,readSyncedPositions,readSyncReviewEvidence} from "../src/v2/sync-sql-output-schema-client.mjs";
 import {submitPublishedReport,lookupPublishedReport,resumePublishedReport,readPublishedReportResult,readPublishedReportEvidence,readPublishedReportDevelopment,readPublishedReportConsumption} from '../src/v2/published-report-client.mjs';
@@ -189,6 +189,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent publication --id AGENT_TASK_ID [--source-kind AGENT|MANUAL --source-run-id RUN_ID --package-digest SHA256 --verification-id ID --release-id ID]
   shuduo agent publication-preflight --id AGENT_TASK_ID --source-kind AGENT --source-run-id RUN_ID --package-digest SHA256 --verification-id ID
   shuduo agent publication-history --id AGENT_TASK_ID --source-kind AGENT --source-run-id RUN_ID --package-digest SHA256 --verification-id ID [--release-id RELEASE_ID]
+  shuduo agent publication-history --id AGENT_TASK_ID --source-kind AGENT --source-run-id RUN_ID --package-digest SHA256 --verification-id ID --release-id RELEASE_ID --out-file NEW_FILE
   shuduo agent publish --id AGENT_TASK_ID --file REVIEW_JSON [--source-kind MANUAL --source-run-id RUN_ID --package-digest SHA256 --verification-id ID --request-id ORIGINAL_REQUEST_ID]
   shuduo agent publish --id AGENT_TASK_ID --file EXACT_REVIEW_JSON --request-id ORIGINAL_REQUEST_ID --approve-only
   shuduo agent publish --id AGENT_TASK_ID --file EXACT_REVIEW_JSON --request-id ORIGINAL_REQUEST_ID --approval-id ORIGINAL_APPROVAL_ID [--dispatch-in-background]
@@ -431,7 +432,7 @@ const jsonObject = (value, name) => {
 const publicationCliFields={source_kind:"sourceKind",source_run_id:"sourceRunId",package_digest:"packageDigest",verification_id:"verificationId",release_id:"releaseId"};
 function publicationCliOptions(argv,options,action){
   const actionFlags=action==="publish"?["file","request_id","approve_only","approval_id","dispatch_in_background"]:
-    action==="publication-request"?["request_id"]:[];
+    action==="publication-request"?["request_id"]:action==="publication-history"?["out_file"]:[];
   const allowed=new Set(["id","base_url","help",...Object.keys(publicationCliFields),...actionFlags]),seen=new Set();
   for(const token of argv.filter(value=>value.startsWith("--"))){
     const key=token.slice(2).replaceAll("-","_");
@@ -988,7 +989,18 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
     else if (resource === "agent" && ["publication","publication-history","publication-preflight","publication-request","publish","stop-publication"].includes(action)) {
       const flags=publicationCliOptions(argv,parsed.options,action),taskId=required(parsed.options,"id");
       if(action==="publication")result=await client.request(publicationReadPath(taskId,publicationSelectorInput(flags)));
-      else if(action==="publication-history")result=await client.request(publicationHistoryPath(taskId,flags));
+      else if(action==="publication-history"){
+        if(parsed.options.out_file===undefined)result=await client.request(publicationHistoryPath(taskId,flags));
+        else {
+          if(parsed.positionals.length!==2)throw Error("下载原附件只接受已列出的参数");
+          const outFile=required(parsed.options,"out_file");
+          if(lstatSync(outFile,{throwIfNoEntry:false}))throw Error("目标文件已存在，原文件未覆盖");
+          const {bytes,attachment,sha256}=await readPublicationHistoryAttachment(client,taskId,flags);
+          saveNewAttachment(outFile,bytes);
+          result={saved:true,releaseId:flags.releaseId,batches:attachment.runs.length,
+            monitoringVerified:attachment.monitoringVerified===true,sha256};
+        }
+      }
       else if(action==="publication-preflight")result=await client.request(publicationPreflightPath(taskId,publicationSelectorInput(flags)));
       else if(action==="publication-request"){
         if(Object.keys(flags).length)throw Error("回执读取只接受原任务和原请求编号");

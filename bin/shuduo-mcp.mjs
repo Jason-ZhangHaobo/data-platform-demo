@@ -54,6 +54,7 @@ import {callServicePlan} from '../src/v2/service-plan-client.mjs';
 import {readServiceAgentContext} from '../src/v2/service-agent-context-client.mjs';
 import {agentConsumptionPath,agentConsumptionReceiptPath,readAgentConsumption} from '../src/v2/agent-consumption-request.mjs';
 import {agentReviewEvidencePath,publicationApprovalStep,publicationSelectorInput,publicationPreflightPath,publicationHistoryPath,publicationReadPath,publicationRequestReceiptPath} from "../src/v2/publication-request.mjs";
+import {readPublicationHistoryAttachment} from "../src/v2/publication-history-file.mjs";
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
@@ -87,8 +88,9 @@ const tools = [
   {name:'data_service_batch_openapi',description:'取得原受邀任务指定发布批次、指定在服 DAPI 或 XAPI 版本的 OpenAPI 3.1 文档。只读已有记录。',inputSchema:{type:'object',additionalProperties:false,
     properties:{taskId:{type:'string',format:'uuid'},packageDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},releaseId:{type:'string',format:'uuid'},batchId:{type:'string',format:'uuid'},
       serviceId:{type:'string',format:'uuid'},versionId:{type:'string',format:'uuid'}},required:['taskId','packageDigest','releaseId','batchId','serviceId','versionId']},annotations:{readOnlyHint:true}},
-  {name:"agent_publication_history",description:"创建者读取确切交付包已登记的测试发布、批次和监控记录。可按已知发布编号进一步核对。",inputSchema:{
-    type:"object",additionalProperties:false,properties:{taskId:publicationIdSchema,...publicationProperties,sourceKind:{const:"AGENT"}},
+  {name:"agent_publication_history",description:"创建者读取确切交付包已登记的测试发布、批次和监控记录。指定原发布编号并设 attachment 为 true 时，只读取得监控和已保存授权调用的附件。",inputSchema:{
+    type:"object",additionalProperties:false,properties:{taskId:publicationIdSchema,...publicationProperties,sourceKind:{const:"AGENT"},attachment:{const:true}},
+    dependentRequired:{attachment:["releaseId"]},
     required:["taskId","sourceKind","sourceRunId","packageDigest","verificationId"]},annotations:{readOnlyHint:true}},
   {name:"agent_invited_task_delivery",description:"受邀创建者按自己的任务、SQL 版本和原运行读取已保存的交付文件与演练记录，逐文件核对摘要。",inputSchema:{
     type:"object",additionalProperties:false,properties:{taskId:publicationIdSchema,revisionId:publicationIdSchema,
@@ -595,7 +597,11 @@ async function callTool(name, args = {}, client=defaultClient) {
     return client.request(`/agent/tasks/${encodeURIComponent(args.taskId)}/background/cancel`,{method:"POST",body:{}});
   }
   if(name==="agent_publication_history"){
-    const {taskId,...selector}=args;
+    const {taskId,attachment,...selector}=args;
+    if(attachment!==undefined){
+      if(attachment!==true)throw Error("附件读取标记须为 true");
+      return (await readPublicationHistoryAttachment(client,taskId,selector)).attachment;
+    }
     return client.request(publicationHistoryPath(taskId,selector));
   }
   if(name==="agent_publication_request"){
