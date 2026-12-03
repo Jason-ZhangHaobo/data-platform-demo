@@ -1,7 +1,7 @@
 import {privateReleasePendingLabel} from "../../src/v2/private-release-stage.mjs";
 import {serviceHandoffLocation, serviceSourceFromLocation} from "./service-source-binding.ts";
 import {serviceBatchFromLocation} from "./service-batch-scope.ts";
-import {publicationHistoryPath} from "../../src/v2/publication-request.mjs";
+import {publicationHistoryDownloadPath, publicationHistoryPath} from "../../src/v2/publication-request.mjs";
 import {checkedAgentPublication} from "./agent-delivery-evidence-read.ts";
 
 type MonitorTarget = {
@@ -48,6 +48,14 @@ export function publicationMonitorHref(target:MonitorTarget, agent = false) {
   for (const field of fields) query.set(field,target[field]);
   if (target.source) for (const field of sourceFields) query.set(field,target.source[field]);
   return "/v2/?" + query + (agent ? "#agent-publication-history" : "#ops-exact-publication");
+}
+
+export function publicationHistoryExportHref(target:MonitorTarget) {
+  if (typeof document !== "undefined" && document.querySelector('meta[name="shuduo-private-preview"][content="true"]')) return;
+  const {source} = target;
+  if (!valid(target) || !source || !uuid(source.runId) || !uuid(source.verificationId) || !hash(source.packageDigest)) return;
+  return "/api/v2" + publicationHistoryDownloadPath(target.taskId, {sourceKind:"AGENT", releaseId:target.releaseId,
+    sourceRunId:source.runId, packageDigest:source.packageDigest, verificationId:source.verificationId});
 }
 
 export function publicationBatchReportHref(target:MonitorTarget, batchId:string) {

@@ -58,6 +58,7 @@ import { createCloudPublication, createStandaloneManualPublication, validatePubl
 import { exactPublicationReceipt, projectCloudReleaseBatchStage } from "./cloud-release-evidence.mjs";
 import{standaloneManualPublicationSource}from"./standalone-manual-publication-source.mjs";
 import { parseAgentReviewEvidencePath, publicationSelectorFromUrl } from "./publication-request.mjs";
+import { publicationHistoryExport } from "./publication-history-export.mjs";
 import { localTaskPublication } from "./local-task-publication.mjs";
 import { localTaskConsumption } from "./local-task-consumption.mjs";
 import { readChatBatchConsumption } from "./chat-batch-consumption.mjs";
@@ -6971,19 +6972,27 @@ export function createV2Server(options = {}) {
             { available: requestedMissing ? false : agent.syncInput ? false : agent.fundPreparation ? (local ? localClassicSpark && releaseSchedulerMode === "LOCAL_TIMER" : fundPublicationAvailable) : (!getContext(agent.contextId)?.outputContractId||local&&releaseSchedulerMode==="LOCAL_TIMER") && !source.retainedFailure && (Boolean(privatePublicationConfig) || (local && releaseSchedulerMode === "LOCAL_TIMER")), scope: local ? "LOCAL_TEST_RELEASE" : "PRIVATE_CLOUD_TEST", reason: requestedMissing ? "原日历请求暂无回执，未采用其他交付作为结果。" : agent.syncInput ? "冻结持仓已接入本机文件演练与审阅。" : agent.fundPreparation ? (local ? "审阅文件后，确认同一冻结业务日的两批本机测试。发布后按原版本查看批次。" : (fundPublicationAvailable ? "审阅同一基金交付与签名演练后，可提交两个冻结业务日批次。" : "可核对原基金交付、演练与历史。提交发布需使用确切版本的独立发布窗口。")) : getContext(agent.contextId)?.outputContractId ? "仅本机测试：须明确批准此包与两个冻结虚构证券批次，不调用模型，不是公网或生产上线。" : source.retainedFailure ? "原失败记录仅供诊断；当前修正没有新的计算结果或可发布交付。" : local ? "审阅后可发布本机测试任务并观察实际计时批次。" : privatePublicationConfig ? "审阅此版本后创建两个云端测试批次，由受控定时器触发；使用冻结证券样例，运行与告警留在此页。" : "云端定时驱动未配置；交付演练通过后保留为待发布。" },
         });
       }
-      const privatePublication = path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9-]+)\/publication(?:\/(cancel|history|preflight|requests\/([A-Za-z0-9_-]{1,100})))?$/);
+      const privatePublication = path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9-]+)\/publication(?:\/(cancel|history(?:\/download)?|preflight|requests\/([A-Za-z0-9_-]{1,100})))?$/);
       if (privatePublication) {
         const agent = get("agent", privatePublication[1]); requireDurableAgentOwner(agent,req);
         const actorId = auth.sessionFromHeaders(req.headers)?.user.id;
-        if (method === "GET" && privatePublication[2] === "history") {
+        const historyDownload = privatePublication[2] === "history/download";
+        if (method === "GET" && (historyDownload || privatePublication[2] === "history")) {
           if (local || agent.executionMode !== durableSqlAgentMode || !actorId || agent.submittedBy !== actorId)
             throw fail(403, "原发布历史仅供任务所属人核验");
           const selector = validatePublicationSelector(publicationSelectorFromUrl(url), actorId);
           if (selector.sourceKind !== "AGENT" || !selector.packageDigest ||
               (!selector.releaseId && !(selector.sourceRunId && selector.verificationId)))
             throw fail(422, "请指定原发布与包摘要，或确切的开发批次、交付包和演练");
-          return json(res, 200, cloudPublicationHistory.savedDetail(agent.id, selector));
+          if (historyDownload && (!selector.releaseId || !selector.sourceRunId || !selector.verificationId))
+            throw fail(422, "请指定原发布、开发批次、交付包和演练");
+          const history = cloudPublicationHistory.savedDetail(agent.id, selector);
+          if (!historyDownload) return json(res, 200, history);
+          return json(res, 200, publicationHistoryExport(history), {
+            "Content-Disposition": `attachment; filename="shuduo-publication-${selector.releaseId}.json"`,
+          });
         }
+        if (historyDownload) throw fail(405, "原发布回执仅支持下载");
         const isolatedFund = !local && Boolean(agent.fundPreparation);
         if (isolatedFund && (method === "POST" || privatePublication[2] === "preflight") && !fundPublicationWindow(agent.id))
           throw fail(403,"基金发布须使用确切版本的独立发布窗口");

@@ -46,6 +46,11 @@ export function publicationHistoryPath(taskId, selector) {
     .replace("/publication?","/publication/history?");
 }
 
+export function publicationHistoryDownloadPath(taskId, selector) {
+  if (!publicationSelectorInput(selector).releaseId) throw invalid();
+  return publicationHistoryPath(taskId, selector).replace("/publication/history?", "/publication/history/download?");
+}
+
 export function publicationRequestReceiptPath(taskId, requestId) {
   if (!safeId(taskId) || !safeId(requestId)) throw invalid();
   return `/agent/tasks/${taskId}/publication/requests/${requestId}`;

@@ -33,7 +33,7 @@ import { sqlRequirementBasis } from '../../src/v2/sql-requirements.mjs';
 import { sqlLineageSchemaHash } from '../../src/v2/sql-column-lineage.mjs';
 import { compileHoldingsRows, holdingsSqlStagesProtocol } from '../../src/v2/holdings-sql-stages.mjs';
 import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
-import { agentReviewEvidencePath, publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from '../../src/v2/publication-request.mjs';
+import { agentReviewEvidencePath, publicationHistoryDownloadPath, publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from '../../src/v2/publication-request.mjs';
 import { validatePrivateApplicationRequest } from '../../src/v2/private-application.mjs';
 import { signSchedulerTick } from '../../src/v2/scheduler-tick.mjs';
 import { runConsumerAcceptance } from '../../scripts/verify-service-consumer.mjs';
@@ -311,8 +311,11 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     const port=stableOrigin && base ? Number(new URL(base).port) : 0;
     await new Promise(r => app.server.listen(port, '127.0.0.1', r)); base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
   };
-  const call = async (path, body, key = 'original-pilot-task', {signal} = {}) => {
-    const r = await fetch(base + path, { signal, method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', origin: env.V2_PUBLIC_ORIGIN, 'idempotency-key': key, ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? { cookie, 'x-csrf-token': csrf } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const call = async (path, body, key = 'original-pilot-task', {signal, nativeDownload = false} = {}) => {
+    const r = await fetch(base + path, { signal, method: body === undefined ? 'GET' : 'POST', headers: {
+      ...(nativeDownload ? {} : { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', origin: env.V2_PUBLIC_ORIGIN, 'idempotency-key': key }),
+      ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? {cookie, ...(nativeDownload ? {} : {'x-csrf-token': csrf})} : {}),
+    }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: r.status, body: await r.json(), cookies: r.headers.getSetCookie(), headers: r.headers };
   };
   const fixtureSparkResult = payload => ({
@@ -1886,6 +1889,19 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal(savedHistory.body.release.id,accepted.body.release.id);
   assert.equal(savedHistory.body.monitoringVerified,false);
   assert.deepEqual(f.queueCounts(),queueBeforeHistory);
+  const historyDownloadPath = publicationHistoryDownloadPath(created.body.id, {
+    sourceKind:'AGENT', sourceRunId:current.runId, packageDigest:bundle.digest, verificationId, releaseId:initialRelease.id,
+  });
+  const waitingDownload = await f.call(historyDownloadPath);
+  assert.equal(waitingDownload.headers.get('content-disposition'),`attachment; filename="shuduo-publication-${initialRelease.id}.json"`);
+  assert.equal(waitingDownload.body.monitoringVerified,false);
+  assert.deepEqual(waitingDownload.body.runs.map(run=>[run.id,run.status,run.schedulerTriggered]),
+    accepted.body.runs.map(run=>[run.id,'SCHEDULED',false]));
+  const deniedDownload = await fetch(f.base+historyDownloadPath);
+  assert.ok([401,403].includes(deniedDownload.status));
+  assert.equal(deniedDownload.headers.has('content-disposition'),false);
+  assert.notEqual((await f.call(historyDownloadPath.replace(current.runId,randomUUID()))).status,200);
+  assert.deepEqual(f.queueCounts(),queueBeforeHistory);
   const original=await f.call(publicationRequestReceiptPath(created.body.id,request.idempotencyKey));
   assert.deepEqual(original.body,accepted.body);
   const aliasKey=randomUUID();
@@ -2043,6 +2059,19 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal(completedHistory.status,200,completedHistory.body.message);
     assert.equal(completedHistory.body.monitoringVerified,true);
     assert.deepEqual(completedHistory.body.runs.map(run=>run.id),batchIds);
+    const download = await f.call(historyDownloadPath,undefined,undefined,{nativeDownload:true});
+    assert.equal(download.status,200,download.body.message);
+    assert.equal(download.headers.get('cache-control'),'no-store');
+    const exported = checkedAgentPublication(download.body,{...lineageSelection,requireRelease:true,
+      selector:{sourceKind:'AGENT',sourceRunId:current.runId,packageDigest:bundle.digest,verificationId}});
+    assert.equal(exported.readMode,'SAVED_HISTORY');
+    assert.equal(exported.monitoringVerified,true);
+    assert.equal(exported.release.sourceRevisionId,current.revisionId);
+    assert.equal(exported.release.reviewDigest,traced.release.reviewDigest);
+    assert.deepEqual(exported.runs.map(run=>[run.id,run.status,run.schedulerTriggered,run.testSqlValidation.passed]),
+      batchIds.map(id=>[id,'SUCCEEDED',true,true]));
+    assert.deepEqual(exported.events.filter(event=>event.type==='BATCH_SUCCEEDED').map(event=>event.releaseRunId).sort(),[...batchIds].sort());
+    assert.ok(exported.runs.every(run=>!['rows','log','fieldLineage','remoteSubmission','workerResultDigest'].some(key=>key in run)));
     assert.deepEqual(f.queueCounts(),completedHistoryQueue);
     for(const [kind,id] of [['release_approval',initialRelease.approvalId],['release',releaseId]]){
       assert.deepEqual(f.store.list(kind,PROJECT).map(item=>item.id),[id]);
