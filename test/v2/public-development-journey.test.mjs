@@ -1887,9 +1887,15 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.equal((await f.privateCall(event)).status,500);
     assert.equal(f.store.list('release',PROJECT).length,1);
     assert.equal(f.store.list('release_run',PROJECT).length,2);
-    assert.equal(f.store.get('publication_wake',wakeId,PROJECT).state,'DELIVERY_UNKNOWN');
+    const storedRelease=f.store.list('release',PROJECT)[0];
+    const storedWake=f.store.get('publication_wake',wakeId,PROJECT);
+    assert.equal(storedWake.state,'RELEASED');
+    assert.equal(storedWake.releaseId,storedRelease.id);
     await f.restart();
-    assert.deepEqual((await f.privateCall(event)).body,{protocol:'shuduo-publication-wake/v1',state:'RELEASED'});
+    const reopened=await f.call(originalPublicationPath);
+    assert.equal(reopened.status,200);
+    assert.equal(reopened.body.release.id,storedRelease.id);
+    assert.equal(f.store.get('publication_wake',wakeId,PROJECT).state,'RELEASED');
     assert.deepEqual((await f.privateCall(event)).body,{protocol:'shuduo-publication-wake/v1',state:'REPLAYED'});
     assert.deepEqual(f.counts(),counts);
     assert.equal(f.store.list('publication_wake',PROJECT).length,1);

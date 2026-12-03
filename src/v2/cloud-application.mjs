@@ -25,6 +25,7 @@ export async function createCloudV2Application(env = process.env, {
   createDataBackend = config => new OssDataStateBackend(ossDataStateConfigFromEnvironment(config)),
   createArtifactStore = config => new OssImmutableArtifactStore(ossArtifactConfigFromEnvironment(config)),
   createRunner = createRemoteSparkRunner,
+  agentWakeTransport,
   root,
   httpServer,
   now = Date.now,
@@ -99,6 +100,7 @@ export async function createCloudV2Application(env = process.env, {
       runner: execution.runner,
       runnerDescriptor: execution.descriptor,
       readPendingSparkResult: execution.readPendingSparkResult,
+      agentWakeTransport,
       resultEventConfig: execution.readPendingSparkResult && env.V2_PROVISIONING_ONLY==="true" &&
         env.V2_PRIVATE_SMOKE_ENABLED==="true" ? agentEventConfigFromEnvironment(env) : undefined,
       env: execution.env,

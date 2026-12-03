@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalArtifactStore } from "../src/v2/artifact-store.mjs";
+import { AGENT_WAKE_PREFIX } from "../src/v2/agent-event-driver.mjs";
 import { AuthManager } from "../src/v2/auth.mjs";
 import { startCloudV2Listener } from "../src/v2/cloud-server.mjs";
 import { contextIds, getContext, referenceSql, validationContractId } from "../src/v2/context.mjs";
@@ -47,15 +48,22 @@ function queueFile(directory, key) {
   return join(directory,prefix.replaceAll("/","-")+"-"+file);
 }
 
-function fixtureQueueTransport(directory) {
+function wakeFile(directory,key) {
+  assert.ok(key.startsWith(AGENT_WAKE_PREFIX+"/"));
+  const file=key.slice(AGENT_WAKE_PREFIX.length+1);
+  assert.match(file,/^[a-f0-9-]{36}\.json$/);
+  return join(directory,file);
+}
+
+function fixtureQueueTransport(directory, fileForKey=queueFile) {
   return {
     config:{bucket:eventBucket},
     read:async key=>{
-      try{return await readFile(queueFile(directory,key),"utf8");}
+      try{return await readFile(fileForKey(directory,key),"utf8");}
       catch(error){if(error.code==="ENOENT")return;throw error;}
     },
     create:async(key,contents)=>{
-      const file=queueFile(directory,key);
+      const file=fileForKey(directory,key);
       try{await writeFile(file,contents,{flag:"wx",mode:0o600});return {created:true};}
       catch(error){
         if(error.code!=="EEXIST")throw error;
@@ -281,7 +289,7 @@ export async function verifyMysqlAgentPublication() {
   let instance,inspector,abruptRestarts=0;
   const pids=new Set();
   try{
-    await Promise.all([mkdir(objects),mkdir(queueDirectory)]);
+    await Promise.all([mkdir(join(objects,"publication-wakes"),{recursive:true}),mkdir(queueDirectory)]);
     const target=await seedReviewSource(database,new LocalArtifactStore(artifacts),queueDirectory,initial);
     inspector=await MySqlMetadataBackend.open(database);
     const [[{version}]]=await inspector.pool.query("SELECT VERSION() AS version");
@@ -328,6 +336,7 @@ export async function verifyMysqlAgentPublication() {
     const path="/agent/tasks/"+taskId+"/publication";
     const preflight=await read(publicationPreflightPath(taskId,selector));
     assert.equal(preflight.schedulerAvailable,true);
+    assert.equal(preflight.backgroundPublicationSupported,true);
     assert.equal(preflight.basis.plannedBatchCount,2);
     const requestId=preflight.approvalRequestId;
     assert.match(requestId,/^approval-[a-f0-9]{64}$/);
@@ -348,17 +357,32 @@ export async function verifyMysqlAgentPublication() {
     assert.equal(approved.status,"APPROVED");
     assert.equal(approved.approvalId,approvedState.release_approval[0].id);
     assert.equal(approved.reviewDigest,preflight.reviewDigest);
-    await postWithLostResponse(instance.port,path,owner,{...body,approvalId:approved.approvalId},requestId,202);
-    const accepted=await records("release","release_run");
+    await postWithLostResponse(instance.port,path,owner,{...body,approvalId:approved.approvalId,dispatchInBackground:true},requestId,202);
+    const queued=await read(original);
+    assert.equal(queued.approvalId,approved.approvalId);
+    assert.equal(queued.background.state,"QUEUED");
+    assert.equal((await records("release")).release.length,0);
+    const wakeEvent=queueEvent(AGENT_WAKE_PREFIX+"/"+queued.background.wakeId+".json",initial+1000);
+    const internalHeaders={"Content-Type":"application/octet-stream","X-Fc-Control-Path":"/invoke"};
+    await postWithLostResponse(instance.port,"/invoke",internalHeaders,wakeEvent,undefined,200);
+    const accepted=await records("release","release_run","publication_wake");
     assert.equal(accepted.release.length,1);
     const release=accepted.release[0], batchIds=accepted.release_run.sort((a,b)=>a.sequence-b.sequence).map(item=>item.id);
     assert.equal(release.approvalId,approved.approvalId);
     assert.equal(release.reviewDigest,preflight.reviewDigest);
     assert.equal(batchIds.length,2);assert.equal(new Set(batchIds).size,2);
+    assert.equal(accepted.publication_wake.length,1);
+    assert.equal(accepted.publication_wake[0].id,queued.background.wakeId);
+    assert.equal(accepted.publication_wake[0].state,"RELEASED");
+    assert.equal(accepted.publication_wake[0].releaseId,release.id);
     await boot(initial+2000);
     const released=await read(original);
     assert.equal(released.release.id,release.id);
     assert.deepEqual(released.runs.map(item=>item.id),batchIds);
+    assert.equal(released.release.initiationEvidence?.trigger,"SIGNED_PUBLICATION_WAKE");
+    const revisionBeforeWakeReplay=(await inspector.load(PROJECT)).revision;
+    assert.equal((await call("/invoke",200,{body:wakeEvent,headers:internalHeaders})).value.state,"REPLAYED");
+    assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeWakeReplay);
     await read(original,403,other);
     await read(original,401,{});
     const invoke=(event,status=200,controlPath="/invoke")=>call("/invoke",status,
@@ -420,7 +444,7 @@ export async function verifyMysqlAgentPublication() {
     const savedHistory=await read(historyPath);
     assert.deepEqual(savedHistory.events.map(item=>item.releaseRunId).sort(),[...batchIds].sort());
     assert.equal(savedHistory.alerts.length,0);
-    const kinds=["agent","run","delivery_verification","delivery_review","release_approval","release","release_run","monitor_event"];
+    const kinds=["agent","run","delivery_verification","delivery_review","release_approval","release","release_run","publication_wake","monitor_event"];
     const committed=await records(...kinds);
     assert.equal(committed.agent.length,1);assert.equal(committed.run.length,1);assert.equal(committed.delivery_verification.length,1);
     assert.equal(committed.release.length,1);assert.equal(committed.delivery_review.length,1);
@@ -475,7 +499,7 @@ export async function verifyMysqlAgentPublication() {
     assert.deepEqual(mcp.result.structuredContent,final);
     assert.deepEqual(await records(...kinds),committed);
     return {mysqlAgentPublicationRecovery:true,mysqlVersion:version,cloudRuntimeProcesses:pids.size,abruptRestarts,
-      lostApprovalResponseRecovered:true,lostReleaseResponseRecovered:true,readyBatches:batchIds.length,
+      lostApprovalResponseRecovered:true,lostReleaseResponseRecovered:true,wakeCommittedWithRelease:true,wakeReplayDidNotWrite:true,readyBatches:batchIds.length,
       originalReviewCount:1,originalReleaseCount:1,monitorEvents:2,queueJobs:2,readOnlyOwnerReceipt:true,
       cliMcpReceiptMatch:true,lateWorkerResultSettled:true,expiredWorkerReadinessVerified:true,
       wrongBatchResultRejected:true,duplicateResultNoWrite:true,schedulingClosedDuringSettlement:true,
@@ -517,17 +541,34 @@ if(process.argv[1]===entryPoint){
       return queue.readPreparedResult(job,opts);
     }};
   }
+  const checkPublicationCommit=async env=>{
+    const backend=await MySqlMetadataBackend.open(env),compareAndSwap=backend.compareAndSwap.bind(backend);
+    backend.compareAndSwap=async (project,revision,payload)=>{
+      const readKind=kind=>payload.documents.filter(item=>item.kind===kind).map(item=>JSON.parse(item.data));
+      for(const initiation of readKind("release_initiation").filter(item=>item.trigger==="SIGNED_PUBLICATION_WAKE")){
+        const release=readKind("release").find(item=>item.initiationId===initiation.id);
+        const wake=readKind("publication_wake").find(item=>item.id===initiation.wakeId);
+        assert.ok(release && wake);
+        assert.equal(wake.state,"RELEASED","The first snapshot containing the release must settle its original wake");
+        assert.equal(wake.releaseId,release.id);
+        assert.equal(readKind("release_run").filter(item=>item.releaseId===release.id).length,2);
+      }
+      return compareAndSwap(project,revision,payload);
+    };
+    return backend;
+  };
   const listener=startCloudV2Listener({...process.env,V2_FC_PUBLIC_READ_ONLY:String(readOnly),
     V2_DURABLE_SQL_AGENT_ENABLED:String(!readOnly&&!servicePlan),V2_PRIVATE_RELEASE_ENABLED:String(!readOnly&&!servicePlan),
     ...(servicePlan?{V2_FC_PUBLIC_WRITE_SCOPE:"SERVICE_CONSUMPTION_ONLY",V2_PRIVATE_DATA_SERVICES_ENABLED:"true",
       V2_PUBLIC_SERVICE_PLAN:JSON.stringify(servicePlan),V2_PUBLIC_SERVICE_STARTS_AT:new Date(at-1000).toISOString(),
       V2_PUBLIC_SERVICE_EXPIRES_AT:new Date(at+65000).toISOString()}:
       !readOnly||expiredWorker?{V2_FC_PUBLIC_WRITE_SCOPE:"PUBLICATION_ONLY"}:{}),
-    ...(expiredWorker?{V2_AGENT_DRIVER_MODE:"OSS_EVENTS",OSS_BUCKET:eventBucket,V2_AGENT_EVENT_ACCOUNT_ID:eventAccount,
-      V2_SPARK_EXECUTOR_SECRET:queueConfig.sharedSecret}:{})},{
+    ...((!readOnly&&!servicePlan)||expiredWorker?{V2_AGENT_DRIVER_MODE:"OSS_EVENTS",OSS_BUCKET:eventBucket,V2_AGENT_EVENT_ACCOUNT_ID:eventAccount,
+      V2_SPARK_EXECUTOR_SECRET:queueConfig.sharedSecret,V2_SPARK_EXECUTOR_TRANSPORT:"OSS_QUEUE"}:{})},{
     host:"127.0.0.1",port:0,root:instanceRoot,now,createRunner:()=>!readOnly&&!servicePlan||expiredWorker?runner:undefined,
     createArtifactStore:()=>new LocalArtifactStore(artifacts),createDataBackend:()=>fileObjects(objects),
-    openMetadataBackend:MySqlMetadataBackend.open,
+    agentWakeTransport:fixtureQueueTransport(join(objects,"publication-wakes"),wakeFile),
+    openMetadataBackend:checkPublicationCommit,
   });
   const stop=()=>void listener.close().then(()=>process.exit(0),()=>process.exit(1));
   process.once("SIGTERM",stop);process.once("disconnect",stop);
