@@ -1460,7 +1460,9 @@ LIMIT :limit OFFSET :offset`}</pre>
                   {consumptionScope?appAlreadyExists?"本次应用已发行，不再补发":"创建唯一测试凭证":retryOriginalGrant?"用原请求号签发":"创建调用凭证"}
                 </button>
               </div>
-              {consumptionScope&&<p>三项接口均发布后，仅发放1个测试应用：直接查询持仓DAPI和XAPI组合资产；现金DAPI未单独授权，用于检验越权拒绝。到期或撤销后不能再补发。</p>}
+              {consumptionScope&&<p>{scopePlan?.outputContractId===fundContractId
+                ?"三项接口发布后可签发一个测试应用，授权金额 DAPI 和组合 XAPI。占比 DAPI 仅在组合接口中使用。应用到期或撤销后无法补发。"
+                :"三项接口均发布后，仅发放1个测试应用：直接查询持仓DAPI和XAPI组合资产；现金DAPI未单独授权，用于检验越权拒绝。到期或撤销后不能再补发。"}</p>}
               <section className="service-definition" aria-label="版本治理">
                 <header><h4>版本历史与受控切换</h4>{!consumptionScope&&<button className="button" disabled={!canWrite||!!busy} onClick={()=>setShowVersionEditor(!showVersionEditor)}>新建版本</button>}</header>
                 {consumptionScope&&<small>本次只使用计划内首次发布的固定版本；新建版本与切换入口关闭。</small>}

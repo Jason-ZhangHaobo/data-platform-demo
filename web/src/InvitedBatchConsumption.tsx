@@ -106,7 +106,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
       const originals=invitedConsumptionRequests(raw.agentConsumptionRequests??[],source,batchId);
       const applications=checkedInvitedApplications(raw.applications??[],proof.services.map(s=>s.serviceId),proof.truncated);
       let catalog:Catalog|undefined;
-      if(!fund&&raw.agentConsumptionRequests!==undefined&&matches){
+      if(raw.agentConsumptionRequests!==undefined&&matches){
         try{catalog=await readInvitedServiceCatalog(api,scope,source,batchId);}
         catch(cause){if(current())setError('已保存的消费记录可查看。当前操作范围暂未核实。'+(cause as Error).message);}
       }
@@ -129,7 +129,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
         await issueInvitedApplication(api,scope,source,batchId,assertOpen);
         if(mounted.current)setNotice('测试应用已签发，可以委托 Agent 读取固定版本。');
       }else if(action==='pages'){
-        if(!confirmPages)return;
+        if(fund||!confirmPages)return;
         const rows=await runInvitedConsumptionPages(api,scope,source,batchId,assertOpen,
           key=>history.replaceState(history.state,'',pinInvitedBatch(location.href,source.releaseId,batchIds,batchId,key)),
           message=>{if(mounted.current)setNotice(message);});
@@ -189,7 +189,8 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
         {!versionsReady?<><h5>准备冻结计划中的接口</h5><p>{scope.plan.dapis.map(s=>s.name).join('、')} 和 {scope.plan.xapi.name}。查询测试通过后发布固定版本。</p>
         <button type="button" className="button" disabled={!mayAct} onClick={()=>void mutate('prepare')}>准备本批接口</button></>:<>
           <h5>测试应用 · {scope.plan.applicationName}</h5>
-          {pages&&[scope.plan.dapis[0],scope.plan.xapi].every(s=>s.rateLimitPerMinute>=pages.totalPages+1)?<>
+          {fund?<p>可委托 Agent 查询同一交易日的基金敞口，核对结果后撤销测试应用。</p>:
+          pages&&[scope.plan.dapis[0],scope.plan.xapi].every(s=>s.rateLimitPerMinute>=pages.totalPages+1)?<>
             <p>Agent 将读取两个接口各一次。随后使用同一应用查询全部 {pages.total} 行，每个接口 {pages.totalPages} 页，每页上限 {pages.pageSize} 行，并用旧凭证验证撤销结果。</p>
             <label><input type="checkbox" disabled={!mayAct} checked={confirmPages} onChange={event=>setConfirmPages(event.target.checked)}/>同意签发一次、委托 Agent 查询，并在分页核验后撤销授权。</label>
             <button type="button" className="button primary" disabled={!mayAct||!confirmPages} onClick={()=>void mutate('pages')}>用短期测试应用验证{pages.totalPages===2?'两页':'一页'}并撤销</button>

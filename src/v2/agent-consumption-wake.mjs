@@ -3,6 +3,7 @@ import {createSignedTaskWakeDriver,signedTaskWakeView} from './signed-task-wake.
 import {agentConsumptionQuery, readAgentConsumption} from './agent-consumption-request.mjs';
 import {consumerDigest,consumerParametersDigest,consumerWireQueryDigest} from './consumer-source.mjs';
 import {serviceHash} from './data-services.mjs';
+import {fundDapiContract} from './fund-dapi-contract.mjs';
 
 const protocol='shuduo-agent-consumption-wake/v1',kind='agent_consumption_wake';
 const fail=(status,code,message)=>Object.assign(Error(message),{status,code});
@@ -60,8 +61,11 @@ export function readAgentConsumptionReceipt(store,project,actorId,requestId) {
   const {sourceBinding,applicationId,dapiVersionId,xapiVersionId}=wake.binding;
   const calls=types.flatMap(type=>{
     const call=storedAgentConsumptionCall(store,project,wake.binding,wake.id,type);
+    const version=call&&store.get('data_service_version',call.serviceVersionId,project);
     return call?[{type,serviceId:call.serviceId,versionId:call.serviceVersionId,callIdDigest:consumerDigest(call.id),
-      rowsDigest:call.resultHash,paginationDigest:call.invocationEvidence.paginationDigest,rowCount:call.rowCount}]:[];
+      rowsDigest:call.resultHash,paginationDigest:call.invocationEvidence.paginationDigest,rowCount:call.rowCount,
+      ...(version?.outputContractId===fundDapiContract.id
+        ?{paginationUnit:type==='DAPI'?'FUND_EXPOSURE_ROWS':'PORTFOLIO_DATE_GROUPS'}:{})}]:[];
   });
   if(wake.state==='COMPLETED'&&calls.length!==types.length)
     throw fail(409,'AGENT_CONSUMPTION_RECEIPT_MISMATCH','原委托的双接口回执不全');

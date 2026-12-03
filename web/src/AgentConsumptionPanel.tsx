@@ -83,7 +83,8 @@ export default function AgentConsumptionPanel({api,target,readOnlySelection,canA
     {requestId===null&&<p role="alert">回执地址中的请求编号无效。</p>}
     {busy?<p role="status">正在核对原委托…</p>:error?<p role="alert">{error}</p>:receipt?<p role="status">{messages[receipt.state]}</p>:null}
     {receipt?.calls.length? <ul className="agent-dev-attempts">{receipt.calls.map(call=><li key={call.callIdDigest}>
-      <strong>{call.type} · {call.rowCount} 行</strong><code>调用摘要 {call.callIdDigest}</code>
+      <strong>{call.type} · {call.rowCount} {call.paginationUnit==='PORTFOLIO_DATE_GROUPS'?'个组合日期组':call.paginationUnit==='FUND_EXPOSURE_ROWS'?'条敞口':'行'}</strong>
+      <code>调用摘要 {call.callIdDigest}</code>
     </li>)}</ul>:null}
     {target&&(requestId===undefined||inChat&&(missing||receipt?.state==='DELIVERY_UNKNOWN'))&&<>
       <label><input type="checkbox" disabled={!canAct||busy} checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/>

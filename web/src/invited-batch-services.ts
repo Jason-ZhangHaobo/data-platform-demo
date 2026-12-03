@@ -18,7 +18,7 @@ function applicationWindowMatches(app:Application,scope:Scope){
 const bad=()=>Error('接口、测试应用或批次与本次冻结计划不符，请核对原记录。');
 const uuid=(value:string)=>/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 export function matchesInvitedConsumption(scope:ConsumptionScope|undefined,binding:Source,batch:string):scope is Scope{
-  return consumptionPlanAvailable(scope)&&!scope.plan.outputContractId&&scope.plan.agentConsumptionAvailable===true&&
+  return consumptionPlanAvailable(scope)&&scope.plan.agentConsumptionAvailable===true&&
     scope.taskId===binding.taskId&&scope.plan.packageDigest===binding.packageDigest&&scope.plan.sourceReleaseRunId===batch;
 }
 export function invitedConsumptionWritable(scope:ConsumptionScope|undefined,binding:Source,batch:string,access:{canConsume?:boolean;sessionExpiresAt?:string},now=Date.now()){
