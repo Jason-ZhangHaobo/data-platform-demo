@@ -873,7 +873,8 @@ export class DataServiceManager {
     const access = application?.customerAccess === undefined ? undefined : normalizeCustomerAccess(application.customerAccess);
     if (call.customerAccessHash !== (access && serviceHash(access)) ||
         access && application.versionGrants?.[service.id] !== version.id) throw unavailable();
-    const historical = pinnedVersionId !== undefined || isSync(version) || Boolean(access);
+    const historical = pinnedVersionId !== undefined || isSync(version) || Boolean(access) ||
+      application?.reviewedVersionGrants === true || application?.versionGrants !== undefined;
     const children = historical ? this.#assertHistoricalCall(service, version, call) : [];
     const query = queryFor(version.outputContractId, call.parameters);
     const result = await this.#execute(version, access ? customerQuery(query, access) : query,
@@ -906,6 +907,7 @@ export class DataServiceManager {
         !wasPublished(version) || !(startedAt <= Date.parse(call.finishedAt)) ||
         (version.status === "RETIRED" && !(startedAt <= Date.parse(version.retiredAt))) ||
         app.scope !== this.scope || !app.serviceIds?.includes(service.id) || !["ACTIVE", "EXPIRED", "REVOKED"].includes(app.status) ||
+        ((app.reviewedVersionGrants === true || app.versionGrants !== undefined) && app.versionGrants?.[service.id] !== version.id) ||
         !(Date.parse(app.createdAt) <= startedAt) || (app.expiresAt !== undefined && !(startedAt < Date.parse(app.expiresAt))) ||
         (app.status === "REVOKED" && !(startedAt <= Date.parse(app.revokedAt)))) throw invalid();
     if (version.serviceType !== "XAPI") return [];
