@@ -102,6 +102,13 @@ export function createAgentConsumptionWake({store,project,manager,authorize,...o
               if(!same({data:result.data,pagination:result.pagination},expected[type]))
                 throw fail(409,assertionFailed,'原批次结果与登记的虚构证券预期不一致');
             },
+            ...(type==='XAPI'?{onSuccessfulCall:()=>{
+              const wake=originalWake(store,project,binding.actorId,binding.requestId);
+              if(wake.id!==wakeId||!same(wake.binding,binding)||!['QUEUED','DELIVERY_UNKNOWN'].includes(wake.state)||
+                 !types.every(serviceType=>storedAgentConsumptionCall(store,project,binding,wakeId,serviceType)))
+                throw fail(409,'AGENT_CONSUMPTION_RECEIPT_MISMATCH','原委托的双接口回执未能结算');
+              store.update(kind,wakeId,project,{state:'COMPLETED'},{expectedVersion:wake.version});
+            }}:{}),
           });
         } catch(error) {
           if(error.code===assertionFailed){
