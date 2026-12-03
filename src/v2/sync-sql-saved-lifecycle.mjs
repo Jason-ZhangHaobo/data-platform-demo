@@ -1,13 +1,12 @@
 import { isDeepStrictEqual as same } from "node:util";
 import { DataServiceManager } from "./data-services.mjs";
 import { sha256, validateDeliveryPackage } from "./delivery.mjs";
-import { checkedFrozenAssetQuality, frozenQualityRules } from "./frozen-asset-quality-client.mjs";
-import { frozenAssetQuality } from "./frozen-asset-quality.mjs";
+import { checkedFrozenAssetQuality } from "./frozen-asset-quality-client.mjs";
+import { frozenAssetQuality, frozenQualityOutcomeFields } from "./frozen-asset-quality.mjs";
 import { inferCsvSchema, LandingStore, parseCsv } from "./ingestion.mjs";
 import { checkedSyncReportLineage } from "./published-report-client.mjs";
 import { publishedReportHash, resolvePublishedReportSource } from "./published-report-source.mjs";
 import { publishedReportRequestKey } from "./published-report-workflow.mjs";
-import { QualityManager } from "./quality.mjs";
 import { checkedPublishedReportArtifacts } from "./report-provenance.mjs";
 import { publishedSqlColumnLineage } from "./sql-column-lineage.mjs";
 import { syncReportAsset, syncReportLineage, syncReportFields } from "./sync-sql-report.mjs";
@@ -180,7 +179,9 @@ export function verifySavedFrozenAssetQuality({ store, project, batch, proof, do
   let saved;
   try {
     saved = checkedFrozenAssetQuality(frozenAssetQuality({ store, project, batch, asset, source }), expected);
-  } catch {
+  } catch(error) {
+    if (error.code==='FROZEN_ASSET_QUALITY_CHRONOLOGY_CHANGED') requireEvidence(false,"QUALITY_CHRONOLOGY_CHANGED");
+    if (error.code==='FROZEN_ASSET_QUALITY_OUTCOME_CHANGED') requireEvidence(false,"QUALITY_OUTCOME_CHANGED");
     requireEvidence(false, "QUALITY_RECORD_CHANGED");
   }
   if (download !== undefined) {
@@ -191,14 +192,7 @@ export function verifySavedFrozenAssetQuality({ store, project, batch, proof, do
   }
   const basis = { ...expected, ruleSet: saved.ruleSet, basisDigest: saved.basisDigest, status: saved.status };
   if (saved.status === "PENDING") return basis;
-  requireEvidence(chronological(batch.finishedAt, saved.checkedAt), "QUALITY_CHRONOLOGY_CHANGED");
-  const verifier = new QualityManager({ store, project });
-  const fields = ["status", "evaluatedCount", "passedCount", "failedCount", "passRate"];
-  const checks = frozenQualityRules().map((rule, index) => {
-    const actual = verifier.evaluateRows(rule, batch.rows), original = saved.checks[index];
-    requireEvidence(fields.every(key => actual[key] === original[key]), "QUALITY_OUTCOME_CHANGED");
-    return { id: rule.id, ...Object.fromEntries(fields.map(key => [key, actual[key]])) };
-  });
+  const checks = saved.checks.map(({id,...outcome})=>({id,...Object.fromEntries(frozenQualityOutcomeFields.map(key=>[key,outcome[key]]))}));
   return { ...basis, checkId: saved.checkId, receiptDigest: saved.receiptDigest, checkedAt: saved.checkedAt, checks };
 }
 

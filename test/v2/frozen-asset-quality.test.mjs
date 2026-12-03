@@ -23,6 +23,9 @@ test("a failed frozen quality check remains failed on recheck, without running t
   assert.equal(verifySavedFrozenAssetQuality(offline).status,"PENDING");
   assert.equal(passes,0);
   const run={...input,confirmation:{confirm:true,basisDigest:pending.basisDigest}};
+  assert.throws(()=>frozenAssetQuality({...run,now:()=>Date.parse(batch.finishedAt)-1}),
+    {code:"FROZEN_ASSET_QUALITY_CHRONOLOGY_CHANGED"});
+  assert.equal(frozenAssetQuality(input).status,"PENDING");
   const settled=frozenAssetQuality(run);
   assert.equal(settled.status,"FAILED");
   assert.deepEqual(settled.checks.map(check=>check.status),["PASSED","FAILED","FAILED"]);
@@ -46,8 +49,13 @@ test("a failed frozen quality check remains failed on recheck, without running t
   const forgedChecks=record.receipt.checks.map(check=>({...check,status:"PASSED",passedCount:2,failedCount:0,passRate:1}));
   const forged={...record.receipt,status:"PASSED",checks:forgedChecks};
   store.update("quality_frozen_asset_check",record.id,project,{receipt:forged,receiptDigest:publishedReportHash(forged)});
-  assert.equal(frozenAssetQuality(input).status,"PASSED");
+  assert.throws(()=>frozenAssetQuality(input),{code:"FROZEN_ASSET_QUALITY_OUTCOME_CHANGED"});
+  assert.throws(()=>frozenAssetQuality(run),{code:"FROZEN_ASSET_QUALITY_OUTCOME_CHANGED"});
   assert.throws(()=>verifySavedFrozenAssetQuality(offline),{code:"SYNC_SAVED_QUALITY_OUTCOME_CHANGED"});
+  const early={...record.receipt,checkedAt:"2026-09-10T07:59:59.999Z"};
+  store.update("quality_frozen_asset_check",record.id,project,{receipt:early,receiptDigest:publishedReportHash(early)});
+  assert.throws(()=>frozenAssetQuality(input),{code:"FROZEN_ASSET_QUALITY_CHRONOLOGY_CHANGED"});
+  assert.throws(()=>verifySavedFrozenAssetQuality(offline),{code:"SYNC_SAVED_QUALITY_CHRONOLOGY_CHANGED"});
   store.update("quality_frozen_asset_check",record.id,project,{receipt:{...record.receipt,status:"PASSED"}});
   assert.throws(()=>frozenAssetQuality(input),{code:"FROZEN_ASSET_QUALITY_UNPROVEN"});
   assert.equal(passes,3);
