@@ -353,6 +353,52 @@ test("revocation during durable admission stops the scheduled lookup before it r
   assert.equal(fixture.manager.listCalls(service.id).length, 1);
 });
 
+for(const type of ["DAPI","XAPI"])test(`an in-flight ${type} discards its result after the application grant changes`, async t => {
+  const started=Promise.withResolvers(), complete=Promise.withResolvers();
+  let now=Date.now(), wait=false;
+  const fixture=setup({
+    now:()=>now,
+    executeDapi:async (version,query)=>{
+      if(wait){started.resolve();await complete.promise;}
+      return fixture.businessStore.queryAssets(version.snapshotId,query,version.fields);
+    },
+  });
+  t.after(()=>{fixture.close();rmSync(fixture.root,{recursive:true,force:true});});
+  const holdings=await publishedDapi(fixture.manager,fixture.releaseRun,{
+    name:"虚构持仓",slug:"holdings-delayed",fields:["client_id","holding_market_value"],
+  });
+  let service=holdings;
+  if(type==="XAPI"){
+    const cash=await publishedDapi(fixture.manager,fixture.releaseRun,{
+      name:"虚构现金",slug:"cash-delayed",fields:["client_id","available_cash"],
+    });
+    const draft=fixture.manager.createXapi({name:"虚构资产组合",slug:"portfolio-delayed",steps:[
+      {alias:"holdings",dapiId:holdings.id},{alias:"cash",dapiId:cash.id},
+    ]});
+    assert.equal((await fixture.manager.test(draft.id)).test.status,"PASSED");
+    service=fixture.manager.publish(draft.id).service;
+  }
+  const {application,token}=fixture.manager.createApplication({
+    name:"虚构在途调用",serviceIds:[service.id],ttlSeconds:1,
+  });
+  wait=true;
+  const pending=fixture.manager.invoke(type,service.slug,"Bearer "+token,{clientId:"CLIENT-001"});
+  await started.promise;
+  const [admitted]=fixture.manager.listCalls(service.id);
+  assert.equal(admitted.outcome,"PENDING");
+  if(type==="DAPI")fixture.manager.revokeApplication(application.id);
+  else now=Date.parse(application.expiresAt);
+  complete.resolve();
+  const code=type==="DAPI"?"TOKEN_INVALID":"TOKEN_EXPIRED";
+  await assert.rejects(pending,{status:401,code});
+  const [settled]=fixture.manager.listCalls(service.id);
+  assert.equal(settled.id,admitted.id);
+  assert.equal(settled.outcome,"FAILED");
+  assert.equal(settled.rowCount,0);
+  assert.equal(settled.resultHash,undefined);
+  assert.equal(fixture.manager.listCalls(service.id).length,1);
+});
+
 test("XAPI pins published DAPI versions and composes holdings with cash", async () => {
   const app = setup();
   try {

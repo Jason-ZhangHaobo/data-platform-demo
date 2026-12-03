@@ -1072,6 +1072,16 @@ export class DataServiceManager {
       throw fail(429, "请求超过当前服务版本的每分钟限流", "RATE_LIMITED");
     }
     const started = this.now();
+    const assertCurrentGrant = () => {
+      const currentApp = this.#checkApplication(this.store.get("service_app", app.id, this.project), service.id);
+      const currentService = this.#service(service.id);
+      const currentVersion = this.#version(version.id);
+      if (currentApp.version !== app.version || currentService.status !== "PUBLISHED" ||
+          currentService.publishedVersionId !== version.id || currentVersion.serviceId !== service.id ||
+          currentVersion.status !== "PUBLISHED" || currentVersion.configHash !== version.configHash)
+        throw fail(403, "原授权应用或发布版本已变化", "SERVICE_VERSION_FORBIDDEN");
+      assertAccess?.({service:currentService,application:currentApp,version:currentVersion});
+    };
     let admitted;
     try {
       assertAccess?.({service,application:app,version});
@@ -1084,13 +1094,12 @@ export class DataServiceManager {
         catch {
           throw fail(503, "调用额度记录尚未确认，未开始读取结果", "SERVICE_CALL_ADMISSION_UNCONFIRMED");
         }
-        const currentApp = this.#checkApplication(this.store.get("service_app", app.id, this.project), service.id);
-        const currentService = this.#service(service.id);
-        if (currentApp.version !== app.version || currentService.status !== "PUBLISHED" ||
-            currentService.publishedVersionId !== version.id)
-          throw fail(403, "原授权应用或发布版本已变化", "SERVICE_VERSION_FORBIDDEN");
+        assertCurrentGrant();
       }
       const result = await this.#execute(version, query);
+      // Unless the original grant still applies, the computed rows cannot be
+      // delivered or recorded as a successful authorized call.
+      assertCurrentGrant();
       const response = access ? customerResponse(version, result, access) : result;
       if (assertResult) assertResult(response);
       const call = this.#callLog(service, version, app, query, started, {
