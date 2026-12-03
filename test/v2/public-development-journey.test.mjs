@@ -784,7 +784,13 @@ async function consumeOriginalBatch(f,cli,{taskId,releaseId,packageDigest,batchI
   const xapiSpec={name:'虚构资产组合原批次 '+sequence,slug:'verified-assets-'+sequence,timeoutMs:3000,rateLimitPerMinute:6,
     steps:[{alias:'holdings',dapiSlug:holdingsSpec.slug},{alias:'cash',dapiSlug:cashSpec.slug}]};
   const applicationName='原批次独立验收应用 '+sequence;
-  f.alignWallClock();
+  const alignBatchClock=()=>{
+    f.alignWallClock();
+    if(!withAgentEvidence)return;
+    const finishedAt=Date.parse(f.store.get('release_run',batchId,PROJECT).finishedAt);
+    if(f.now()<finishedAt)f.later(finishedAt-f.now());
+  };
+  alignBatchClock();
   Object.assign(f.env,{V2_PRIVATE_DATA_SERVICES_ENABLED:'true',V2_FC_PUBLIC_WRITE_SCOPE:'SERVICE_CONSUMPTION_ONLY',
     V2_PUBLIC_SERVICE_STARTS_AT:new Date(f.now()-1000).toISOString(),V2_PUBLIC_SERVICE_EXPIRES_AT:new Date(f.now()+(withAgentEvidence?180000:60000)).toISOString(),
     V2_PUBLIC_SERVICE_PLAN:JSON.stringify({taskId,packageDigest,sourceReleaseRunId:batchId,dapis:[holdingsSpec,cashSpec],xapi:xapiSpec,applicationName})});
@@ -815,7 +821,7 @@ async function consumeOriginalBatch(f,cli,{taskId,releaseId,packageDigest,batchI
   let agentRequestId;
   if(agentConsumption||withAgentEvidence){
     assert.equal((await f.call('/auth/session')).body.consumptionPlan.agentConsumptionAvailable,true);
-    f.alignWallClock();
+    alignBatchClock();
     const exactHistory='/data-services/task-evidence?'+new URLSearchParams({agent_task_id:taskId,package_digest:packageDigest,
       release_id:releaseId,release_batch_id:batchId});
     const initialBatch=await f.call(exactHistory);
@@ -927,7 +933,7 @@ async function consumeOriginalBatch(f,cli,{taskId,releaseId,packageDigest,batchI
   }
   // Store creation timestamps use wall time. The fixture's fixed invocation
   // clock must start after the application grant it is testing.
-  if(!withAgentEvidence)f.alignWallClock();
+  if(!withAgentEvidence)alignBatchClock();
   const tokenFile=join(f.directory,'consumer-token-'+sequence),planFile=join(f.directory,'consumer-plan-'+sequence+'.json');
   const reportFile=join(f.directory,'consumer-report-'+sequence+'.json');
   writeFileSync(tokenFile,app.body.token,{mode:0o600});
@@ -2083,8 +2089,10 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
       assert.equal(readFileSync(savedAttachment,'utf8'),bytes);
       return result;
     };
-    assert.deepEqual(await compareAttachment(exported),{
-      scope:'OFFLINE_ATTACHMENT_COMPARISON',attachmentSha256:sha256(JSON.stringify(exported)),
+    const {consumption,...monitoringOnly}=exported;
+    assert.deepEqual(consumption?.batches,batchIds.map((batchId,index)=>({batchId,sequence:index+1,status:'READ',calls:[]})));
+    assert.deepEqual(await compareAttachment(monitoringOnly),{
+      scope:'OFFLINE_ATTACHMENT_COMPARISON',attachmentSha256:sha256(JSON.stringify(monitoringOnly)),
       releaseStatus:'COMPLETED_CLOUD_TEST',monitoring:'MATCHED',
       batches:[1,2].map(sequence=>({sequence,status:'SUCCEEDED',schedulerTriggered:true})),
       openAlerts:0,authenticatedReadbackRequired:true,
@@ -2093,7 +2101,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     const olderHistory = {...traced};
     delete olderHistory.monitoringVerified;
     assert.equal((await compareAttachment(olderHistory)).monitoring,'UNCONFIRMED');
-    const partialHistory=structuredClone(exported);
+    const partialHistory=structuredClone(monitoringOnly);
     partialHistory.monitoringVerified=false;
     partialHistory.release.status='ACTIVE_CLOUD_TEST';
     partialHistory.events=partialHistory.events.filter(event=>event.releaseRunId!==batchIds[1]);
@@ -2293,6 +2301,64 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.equal((await f.call(sourcesPath)).status,409);
   f.store.update('monitor_event',recordedEvent.id,PROJECT,{observedAt:recordedEvent.observedAt});
   assert.equal((await f.call('/data-services/dapis')).status,503);
+  if(cashChange){
+    const checkpointBefore=readFileSync(checkpoint,'utf8');
+    const counters=f.counts(), queue=f.queueCounts();
+    const download=await f.call(historyDownloadPath,undefined,undefined,{nativeDownload:true});
+    assert.equal(download.status,200,download.body.message);
+    assert.equal(download.headers.get('cache-control'),'no-store');
+    assert.match(download.headers.get('content-disposition'),/^attachment;/);
+    const observation=download.body.consumption;
+    assert.equal(observation.protocol,'shuduo-publication-consumption-observation/v1');
+    assert.deepEqual(observation.batches.map(batch=>batch.batchId),batchIds);
+    for (const [index,batch] of observation.batches.entries()) {
+      assert.equal(batch.status,'READ');
+      assert.equal(batch.sequence,index+1);
+      assert.deepEqual(batch.calls.map(call=>call.type).sort(),['DAPI','XAPI']);
+      assert.ok(batch.calls.every(call=>call.applicationStatus==='REVOKED'&&call.paginationComplete));
+      for (const call of batch.calls) {
+        const key=call.type.toLowerCase(), proof=consumed[index].bound.consumption;
+        assert.equal(call.sourceDigest,proof.sourceDigest);
+        assert.equal(call.callIdDigest,proof[key+'CallIdDigest']);
+        assert.equal(call.rowsDigest,proof[key+'RowsDigest']);
+      }
+    }
+    const attachment=join(f.directory,'publication-and-consumption.json');
+    const check=async(value,exit=0)=>{
+      const bytes=JSON.stringify(value);
+      writeFileSync(attachment,bytes,{mode:0o600});
+      const result=await cli('v3-check-monitoring-file',['--file',attachment],exit);
+      assert.deepEqual(requests,[]);
+      assert.equal(readFileSync(attachment,'utf8'),bytes);
+      assert.equal(readFileSync(checkpoint,'utf8'),checkpointBefore);
+      return result;
+    };
+    const exported=JSON.stringify(download.body);
+    assert.doesNotMatch(exported,/"(?:token|tokenHash|parameters|resultRows|rows|credentialProofDigest|client_id|callId)"/);
+    assert.equal((await fetch(f.base+historyDownloadPath,{headers:{cookie:otherCookie}})).status,403);
+    const comparison=await check(download.body);
+    assert.equal(comparison.authenticatedReadbackRequired,true);
+    assert.deepEqual(comparison.consumption.batches,[1,2].map(sequence=>({sequence,status:'READ',
+      services:['DAPI','XAPI'].map(type=>({type,observedCalls:1,revokedCalls:1,completePaginationCalls:1,savedCall:'MATCHED'}))})));
+    const wrongCall=structuredClone(download.body);
+    wrongCall.consumption.batches[0].calls[0].rowsDigest='e'.repeat(64);
+    const mismatch=await check(wrongCall);
+    assert.equal(mismatch.consumption.batches[0].services.find(service=>service.type===wrongCall.consumption.batches[0].calls[0].type).savedCall,'NOT_OBSERVED');
+    for (const mutate of [
+      value=>value.consumption.batches.reverse(),
+      value=>{value.consumption.batches[1].calls[0].callIdDigest=value.consumption.batches[0].calls[0].callIdDigest;},
+      value=>{value.consumption.batches[0].calls[0].finishedAt='2000-01-01T00:00:00Z';},
+      value=>{value.consumption.batches[0].calls[0].parameters={page:1};},
+    ]) {
+      const modified=structuredClone(download.body);
+      mutate(modified);
+      await check(modified,1);
+    }
+    assert.deepEqual(f.counts(),counters);
+    assert.deepEqual(f.queueCounts(),queue);
+    assert.deepEqual(f.store.list('service_call',PROJECT),savedCalls);
+    assert.deepEqual(f.store.list('service_app',PROJECT),savedApplications);
+  }
   if(withAgentEvidence){
     for (const [index,batchId] of batchIds.entries()) {
       const history=await f.call(batchEvidence(batchId));
