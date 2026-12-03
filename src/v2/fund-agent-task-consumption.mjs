@@ -84,7 +84,9 @@ export async function fundAgentTaskConsumption({ store, project, agent, packageD
         if (!proof.verified || !proof.independentResultVerified) throw invalid();
         const app = manager.application(call.applicationId);
         entry.checkedCalls.push({ ...proof, applicationId: app.id, applicationStatus: app.status, finishedAt: call.finishedAt,
-          page: call.parameters.page, pageSize: call.parameters.pageSize });
+          page: call.parameters.page, pageSize: call.parameters.pageSize,
+          ...(privateSources && ["SIGNED_AGENT_CONSUMPTION","BEARER_HTTP"].includes(call.invocationEvidence?.channel)
+            ? {invocationChannel:call.invocationEvidence.channel} : {}) });
       }
       entry.call = entry.checkedCalls.find(call => call.rowCount > 0);
       if (entry.call) {

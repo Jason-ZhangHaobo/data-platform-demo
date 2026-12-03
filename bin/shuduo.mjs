@@ -996,10 +996,10 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
           if(parsed.positionals.length!==2)throw Error("下载原附件只接受已列出的参数");
           const outFile=required(parsed.options,"out_file");
           if(lstatSync(outFile,{throwIfNoEntry:false}))throw Error("目标文件已存在，原文件未覆盖");
-          const {bytes,attachment,sha256}=await readPublicationHistoryAttachment(client,taskId,flags);
+          const {bytes,attachment,sha256,agentConsumption}=await readPublicationHistoryAttachment(client,taskId,flags);
           saveNewAttachment(outFile,bytes);
           result={saved:true,releaseId:flags.releaseId,batches:attachment.runs.length,
-            monitoringVerified:attachment.monitoringVerified===true,sha256};
+            monitoringVerified:attachment.monitoringVerified===true,sha256,...(agentConsumption?{agentConsumption}:{})};
         }
       }
       else if(action==="publication-preflight")result=await client.request(publicationPreflightPath(taskId,publicationSelectorInput(flags)));

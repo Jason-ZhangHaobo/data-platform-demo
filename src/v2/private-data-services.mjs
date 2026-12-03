@@ -284,7 +284,10 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
             const verified=source(run.id);sourceOwner(a,verified);
             return {id:verified.id,sourceEvidence:verified.fundSource?.evidence};
           })});
-      return batchId&&!callIdDigest ? withBatchDelegation(report) : report;
+      if (!batchId || callIdDigest) return report;
+      const observed=withBatchDelegation(report);
+      return publicationAttachment ? {...observed,agentReceipts:observed.agentConsumptionRequests
+        .map(({requestId})=>readAgentConsumptionReceipt(store,project,owner,requestId))} : observed;
     }
     const report=await privateTaskConsumption({ taskId, manualDeliveryTaskId, packageDigest, releaseId, callIdDigest, batchId,
       includeRetiredBatchVersions:publicationAttachment,

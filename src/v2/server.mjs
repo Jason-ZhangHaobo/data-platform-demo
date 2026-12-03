@@ -6992,11 +6992,11 @@ export function createV2Server(options = {}) {
             throw fail(422, "请指定原发布、开发批次、交付包和演练");
           const history = cloudPublicationHistory.savedDetail(agent.id, selector);
           if (!historyDownload) return json(res, 200, history);
-          const consumption = savedServiceEvidenceEnabled
+          const observation = savedServiceEvidenceEnabled
             ? await publicationConsumptionObservation(history, batchId => privateServiceRoutes.readTaskEvidence(req, new URLSearchParams({
               agent_task_id:agent.id,release_id:selector.releaseId,package_digest:selector.packageDigest,release_batch_id:batchId,
             }), undefined, {publicationAttachment:true})) : undefined;
-          return json(res, 200, publicationHistoryExport(history, consumption), {
+          return json(res, 200, publicationHistoryExport(history, observation?.consumption, observation?.agentConsumption), {
             "Content-Disposition": `attachment; filename="shuduo-publication-${selector.releaseId}.json"`,
           });
         }
