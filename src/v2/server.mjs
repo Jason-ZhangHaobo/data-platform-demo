@@ -6991,7 +6991,7 @@ export function createV2Server(options = {}) {
           const consumption = savedServiceEvidenceEnabled && !agent.fundPreparation
             ? await publicationConsumptionObservation(history, batchId => privateServiceRoutes.readTaskEvidence(req, new URLSearchParams({
               agent_task_id:agent.id,release_id:selector.releaseId,package_digest:selector.packageDigest,release_batch_id:batchId,
-            }), undefined, {includeSavedPageCall:true})) : undefined;
+            }), undefined, {publicationAttachment:true})) : undefined;
           return json(res, 200, publicationHistoryExport(history, consumption), {
             "Content-Disposition": `attachment; filename="shuduo-publication-${selector.releaseId}.json"`,
           });

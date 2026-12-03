@@ -12,7 +12,8 @@ export async function privateTaskConsumption({ taskId, manualDeliveryTaskId, pac
   if(manualDeliveryTaskId&&(taskId!==undefined||!releaseId||scope!=='PRIVATE_CLOUD_TEST'))throw Error('Invalid manual consumption identity');
   if (callIdDigest !== undefined && (!releaseId || typeof callIdDigest !== "string" || !/^[a-f0-9]{64}$/.test(callIdDigest)))
     throw Error("Invalid exact consumption call");
-  if (includeRetiredBatchVersions && (scope !== "LOCAL_TEST_ONLY" || !batchId || !releaseId))
+  if (includeRetiredBatchVersions && (!batchId || !releaseId ||
+      scope === "PRIVATE_CLOUD_TEST" && (!taskId || callIdDigest !== undefined || registeredBatchCatalog)))
     throw Error("Invalid frozen batch version history");
   if (registeredBatchCatalog && !includeRetiredBatchVersions) throw Error("Exact batch history is required");
   const selectedRelease=releaseId===undefined?undefined:getRelease(releaseId);
