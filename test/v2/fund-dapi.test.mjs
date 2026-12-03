@@ -58,7 +58,16 @@ test("fund XAPI joins exact amount and ratio snapshots and retains complete port
     engine: "Apache Spark", engineVersion: "3.5.9", status: "SUCCEEDED", published: true, schedulerTriggered: true,
     publicDeployed: false, mainSqlExecuted: true, testSqlValidation: { passed: true }, validation: { passed: true } };
   const runs = [run, { ...run, id: "other-batch" }];
-  let sourceChanged = false;
+  let sourceChanged = false, changeGrantDuringRead;
+  const queryAssets = businessStore.queryAssets.bind(businessStore);
+  businessStore.queryAssets = async (...args) => {
+    if (changeGrantDuringRead) {
+      const change = changeGrantDuringRead;
+      changeGrantDuringRead = undefined;
+      await change();
+    }
+    return queryAssets(...args);
+  };
   const manager = new DataServiceManager({ project, store, businessStore, releaseRunFor: id => runs.find(record => record.id === id),
     fundSourceFor: record => ({ rows, evidence: { eligibleForService: true, batchId: record.id, changed: sourceChanged } }) });
   const create = async (slug, field, batch = run.id) => {
@@ -82,7 +91,8 @@ test("fund XAPI joins exact amount and ratio snapshots and retains complete port
   await manager.test(xapi.id);
   const published = manager.publish(xapi.id);
   assert.deepEqual(published.version.parameterSchema.trade_date, { type: "string", format: "date" });
-  const { token, application } = manager.createApplication({ name: "组合授权", serviceIds: [xapi.id] });
+  const versionGrants = { [xapi.id]: published.version.id };
+  const { token, application } = manager.createApplication({ name: "组合授权", serviceIds: [xapi.id], expectedVersionGrants: versionGrants });
   const bearer = "Bearer " + token;
   await assert.rejects(manager.invoke("DAPI", "test-fund-amount", bearer), { status: 403 });
   const invoke = query => manager.invoke("XAPI", input.slug, bearer, query);
@@ -104,6 +114,9 @@ test("fund XAPI joins exact amount and ratio snapshots and retains complete port
   assert.equal((await manager.recheckCall(xapi.id, first.callId)).verified, true);
   const schema = manager.openApi(xapi.id).paths["/api/v2/open/xapis/test-fund-composite"].get.responses[200].content["application/json"].schema;
   assert.equal(schema.properties.data.items.properties.exposures.items.properties.ratio.properties.exposure_ratio.type, "string");
+  store.update("service_app", application.id, project, { versionGrants: undefined });
+  await assert.rejects(invoke({}), { code: "SERVICE_VERSION_FORBIDDEN" });
+  store.update("service_app", application.id, project, { versionGrants });
   sourceChanged = true;
   await assert.rejects(invoke({}), { code: "FUND_SNAPSHOT_SOURCE_CHANGED" });
   manager.revokeApplication(application.id);
@@ -113,6 +126,15 @@ test("fund XAPI joins exact amount and ratio snapshots and retains complete port
   assert.equal(replay.verified && replay.independentResultVerified, true);
   assert.equal(replay.paginationUnit, "PORTFOLIO_DATE_GROUPS");
   const count = manager.listCalls(xapi.id).length;
+  for (const grants of [{ [xapi.id]: amount.version.id }, undefined]) {
+    store.update("service_app", application.id, project, { versionGrants: grants });
+    await assert.rejects(manager.recheckFundCall(xapi.id, first.callId), { code: "FUND_CALL_EVIDENCE_UNCONFIRMED" });
+  }
+  store.update("service_app", application.id, project, { versionGrants });
+  changeGrantDuringRead = () => store.update("service_app", application.id, project, { versionGrants: {} });
+  await assert.rejects(manager.recheckFundCall(xapi.id, first.callId), { code: "FUND_CALL_EVIDENCE_UNCONFIRMED" });
+  store.update("service_app", application.id, project, { versionGrants });
+  assert.equal((await manager.recheckFundCall(xapi.id, first.callId)).independentResultVerified, true);
   store.update("service_call", first.callId, project, { resultHash: "0".repeat(64) });
   assert.equal((await manager.recheckFundCall(xapi.id, first.callId)).independentResultVerified, false);
   assert.equal(manager.listCalls(xapi.id).length, count);

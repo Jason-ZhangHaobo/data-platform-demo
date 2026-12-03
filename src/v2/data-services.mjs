@@ -158,6 +158,10 @@ const publicApp = (app, now = Date.now()) => {
       (!Number.isFinite(Date.parse(safe.expiresAt)) || now >= Date.parse(safe.expiresAt))) safe.status = "EXPIRED";
   return safe;
 };
+const pinnedGrantMatches = (app, serviceId, versionId, required = false) =>
+  required || app.reviewedVersionGrants === true || app.versionGrants !== undefined
+    ? app.versionGrants?.[serviceId] === versionId
+    : true;
 
 export function normalizedServiceSourceRows(rows) {
     if (!Array.isArray(rows) || !rows.length || rows.length > 1000)
@@ -907,7 +911,7 @@ export class DataServiceManager {
         !wasPublished(version) || !(startedAt <= Date.parse(call.finishedAt)) ||
         (version.status === "RETIRED" && !(startedAt <= Date.parse(version.retiredAt))) ||
         app.scope !== this.scope || !app.serviceIds?.includes(service.id) || !["ACTIVE", "EXPIRED", "REVOKED"].includes(app.status) ||
-        ((app.reviewedVersionGrants === true || app.versionGrants !== undefined) && app.versionGrants?.[service.id] !== version.id) ||
+        !pinnedGrantMatches(app, service.id, version.id) ||
         !(Date.parse(app.createdAt) <= startedAt) || (app.expiresAt !== undefined && !(startedAt < Date.parse(app.expiresAt))) ||
         (app.status === "REVOKED" && !(startedAt <= Date.parse(app.revokedAt)))) throw invalid();
     if (version.serviceType !== "XAPI") return [];
@@ -925,17 +929,22 @@ export class DataServiceManager {
     if (call?.serviceId !== service.id || call.outcome !== "SUCCEEDED" ||
         call.statusCode !== 200 || !call.parameters || typeof call.parameters !== "object" || Array.isArray(call.parameters) ||
         !Number.isSafeInteger(call.rowCount) || call.rowCount < 0 || !/^[a-f0-9]{64}$/.test(call.resultHash ?? "")) throw invalid();
-    const version = this.#version(call.serviceVersionId), app = this.application(call.applicationId);
+    const version = this.#version(call.serviceVersionId);
     const startedAt = Date.parse(call.startedAt);
     if (version.serviceId !== service.id || version.serviceType !== service.serviceType || call.serviceType !== version.serviceType ||
         version.outputContractId !== fundDapiContract.id || version.scope !== this.scope ||
         !["PUBLISHED", "RETIRED"].includes(version.status) || !serviceVersionConfigValid(version) ||
-        !Number.isFinite(startedAt) || !(Date.parse(version.publishedAt) <= startedAt && startedAt <= Date.parse(call.finishedAt)) ||
-        app.scope !== this.scope || !app.serviceIds.includes(service.id) ||
-        this.scope==="PRIVATE_CLOUD_TEST" && app.versionGrants?.[service.id]!==version.id ||
-        !(Date.parse(app.createdAt) <= startedAt) ||
-        app.expiresAt !== undefined && !(startedAt < Date.parse(app.expiresAt)) ||
-        app.status === "REVOKED" && !(startedAt <= Date.parse(app.revokedAt))) throw invalid();
+        !Number.isFinite(startedAt) || !(Date.parse(version.publishedAt) <= startedAt && startedAt <= Date.parse(call.finishedAt))) throw invalid();
+    const checkGrant = () => {
+      const app = this.application(call.applicationId);
+      if (app.scope !== this.scope || !app.serviceIds?.includes(service.id) ||
+          !["ACTIVE", "EXPIRED", "REVOKED"].includes(app.status) ||
+          !pinnedGrantMatches(app, service.id, version.id, this.scope === "PRIVATE_CLOUD_TEST") ||
+          !(Date.parse(app.createdAt) <= startedAt) ||
+          (app.expiresAt !== undefined && !(startedAt < Date.parse(app.expiresAt))) ||
+          (app.status === "REVOKED" && !(startedAt <= Date.parse(app.revokedAt)))) throw invalid();
+    };
+    checkGrant();
     if (version.serviceType === "XAPI" && (!Array.isArray(version.steps) || version.steps.length < 2)) throw invalid();
     const children = version.serviceType === "DAPI" ? [version] : version.steps.map(step => this.#version(step.dapiVersionId));
     const certify = () => {
@@ -956,6 +965,7 @@ export class DataServiceManager {
     const savedCall = this.store.get("service_call", call.id, this.project), savedVersion = this.#version(version.id);
     if (!savedCall || serviceHash(savedCall) !== serviceHash(call) ||
         savedVersion.configHash !== version.configHash || !serviceVersionConfigValid(savedVersion)) throw invalid();
+    checkGrant();
     const invocation = call.invocationEvidence;
     const verifiedFullPage = publicationAttachment && this.scope === "PRIVATE_CLOUD_TEST" &&
       invocation?.channel === "BEARER_HTTP" &&
@@ -1063,7 +1073,7 @@ export class DataServiceManager {
           call.outcome !== "RATE_LIMITED" &&
           Date.parse(call.startedAt) >= windowStart,
       ).length;
-    if ((isSync(version) || app.versionGrants) && app.versionGrants?.[service.id] !== version.id)
+    if (!pinnedGrantMatches(app, service.id, version.id, isSync(version)))
       throw fail(403, "应用只获原接口版本授权，请重新核对授权", "SERVICE_VERSION_FORBIDDEN");
     if (used >= version.rateLimitPerMinute) {
       this.#callLog(service, version, app, query, this.now(), {
