@@ -9,6 +9,8 @@ import { privateServiceRecovery } from "./private-service-recovery.mjs";
 import { publishServiceReviewed, activateServiceReviewed, readReviewedServiceSwitch } from "./service-version-governance.mjs";
 import { matchServiceSwitchRequest, parseServiceSwitchRequest } from "./service-switch-request.mjs";
 import { fundDapiContract } from "./fund-dapi-contract.mjs";
+import { expectedFundCallPage } from "./fund-call-result.mjs";
+import { fundContext } from "./fund-lookthrough.mjs";
 import { fundAgentTaskConsumption } from "./fund-agent-task-consumption.mjs";
 import { privateTaskConsumption } from "./private-task-consumption.mjs";
 import { createServicePilotGuard, assertServiceMutation } from "./public-service-access.mjs";
@@ -196,6 +198,21 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
         throw fail(403,'原应用未授权确切 DAPI 及 XAPI 版本','AGENT_CONSUMPTION_GRANT_INVALID');
       assertApplicationVersion({service:item,application:app,version});
     }
+    if (batch.fundSource) {
+      const contextId=batch.source?.contextId;
+      const context=typeof contextId==='string' && fundContext(contextId);
+      if (!context || context.outputContractId!==pilotConfig.plan.outputContractId ||
+          context.businessDate!==batch.fundSource.evidence.businessDate || !context.expected.length || context.expected.length>100 ||
+          Object.values(targets).some(version=>version.outputContractId!==context.outputContractId))
+        throw fail(409,'原基金交易日、固定接口版本或独立预期未确认','AGENT_CONSUMPTION_ASSERTION_UNAVAILABLE');
+      const children=targets.XAPI.steps.map(step=>get('data_service_version',step.dapiVersionId));
+      const page={page:1,pageSize:100};
+      const fundResult=(version,selected)=>{
+        const {rows,pagination}=expectedFundCallPage(version,selected,page,context);
+        return {data:rows,pagination};
+      };
+      return {targets,expected:{DAPI:fundResult(targets.DAPI,[targets.DAPI]),XAPI:fundResult(targets.XAPI,children)}};
+    }
     const fixture=getContext(get('delivery_package',batch.packageId).manifest.source.contextId).expected;
     if(!Array.isArray(fixture)||fixture.length<1||fixture.length>100)throw fail(409,'原业务口径缺少登记预期','AGENT_CONSUMPTION_ASSERTION_UNAVAILABLE');
     const rows=[...fixture].sort((left,right)=>left.client_id.localeCompare(right.client_id));
@@ -206,7 +223,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
         step.alias,projectRow(row,get('data_service_version',step.dapiVersionId).fields.filter(name=>name!=='client_id'))]))})),pagination}};
     return {targets,expected};
   };
-  const consumptionWake=consumptionTransport&&pilotConfig?.sourceKind==='AGENT_TASK'&&!pilotConfig.plan.outputContractId
+  const consumptionWake=consumptionTransport&&pilotConfig?.sourceKind==='AGENT_TASK'
     ? createAgentConsumptionWake({...consumptionTransport,store,project,manager,authorize:authorizeConsumption,persist}):undefined;
   const readConsumptionJob=(req,requestId)=>readAgentConsumptionReceipt(store,project,actor(req).user.id,requestId);
   const assertPlanVersions=(actorId,binding,refs,current)=>{
@@ -257,14 +274,17 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       if (releases.length !== 1) throw fail(409, "原发布与所选消费来源不一致", "CONSUMPTION_PUBLICATION_UNCONFIRMED");
       verifySavedRelease(taskId, releases[0], owner);
     }
+    const withBatchDelegation=report=>({...report,...invitedBatchApplications({store,project,manager,report,owner,batchId}),
+      ...savedBatchConsumptionRequests(store,project,owner,{taskId,packageDigest,releaseId,sourceReleaseRunId:batchId})});
     if (task.fundPreparation) {
       if (!releaseId || releases.length!==1) throw fail(409,"基金消费须选择原发布和包","FUND_AGENT_CONSUMPTION_UNCONFIRMED");
-      return fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,publicationAttachment,
+      const report=await fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,publicationAttachment,
         canReadService:item=>owned(a,item),privateSources:()=>store.list("release_run",project)
           .filter(run=>run.releaseId===releaseId).sort((a,b)=>a.sequence-b.sequence).map(run=>{
             const verified=source(run.id);sourceOwner(a,verified);
             return {id:verified.id,sourceEvidence:verified.fundSource?.evidence};
           })});
+      return batchId&&!callIdDigest ? withBatchDelegation(report) : report;
     }
     const report=await privateTaskConsumption({ taskId, manualDeliveryTaskId, packageDigest, releaseId, callIdDigest, batchId,
       includeRetiredBatchVersions:publicationAttachment,
@@ -289,8 +309,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       const pages=await invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall:publicationAttachment});
       if (pages) Object.assign(entry,pages);
     }
-    return {...report,...invitedBatchApplications({store,project,manager,report,owner,batchId}),
-      ...savedBatchConsumptionRequests(store,project,owner,{taskId,packageDigest,releaseId,sourceReleaseRunId:batchId})};
+    return withBatchDelegation(report);
   }
   function readReleaseSources(req, params, verifySavedRelease) {
     const a=actor(req),selection=privateServiceSourceSelection(params);

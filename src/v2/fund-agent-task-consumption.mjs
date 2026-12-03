@@ -69,7 +69,8 @@ export async function fundAgentTaskConsumption({ store, project, agent, packageD
         Object.fromEntries(["sourceEvidence", "outputContractId", "composition", "groupKeys", "joinKeys"].map(key => [key, version[key]])))) throw invalid();
       entry.sourceRunIds = [batchId];
       entry.source = { revisionId: evidence.revisionId, developmentRunId: evidence.developmentRunId,
-        modelMode: evidence.modelMode, engineClassification: evidence.engineClassification, resultDigest: evidence.resultDigest };
+        modelMode: evidence.modelMode, engineClassification: evidence.engineClassification, resultDigest: evidence.resultDigest,
+        ...(privateSources ? {sourceReleaseRunId:batchId} : {}) };
       entry.sourceVersions = children.map(child => ({ serviceId: child.serviceId, versionId: child.id,
         configHash: child.configHash, snapshotHash: child.snapshotHash, fields: child.fields }));
       entry.fundExposureComposition = version.serviceType === "XAPI" &&

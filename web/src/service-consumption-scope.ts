@@ -13,7 +13,7 @@ export function confirmedApplicationClosed(apps:{id:string;status:string;service
   return apps.some(app=>app.id===appId&&app.serviceIds.length===1&&app.serviceIds[0]===serviceId&&
     (app.status==='EXPIRED'||app.status==='REVOKED'));
 }
-type Version = { id: string; sourceReleaseRunId?: string; sourcePackageDigest?: string; fields?: string[];
+type Version = { id: string; sourceReleaseRunId?: string; sourcePackageDigest?: string; outputContractId?:string; fields?: string[];
   timeoutMs: number; rateLimitPerMinute: number; steps?: { alias: string; dapiId: string; dapiVersionId: string }[] };
 type Service = { id: string; name: string; slug: string; serviceType: string; status: string; pilotId?: string; currentVersion?: Version; publishedVersion?: Version };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -26,12 +26,12 @@ export function consumptionServices<T extends Service>(services:T[],scope?:Consu
   const dapis=services.filter(s=>{
     const definition=p.dapis.find(d=>d.slug===s.slug),v=s.currentVersion;
     return s.pilotId===scope.pilotId&&s.serviceType==='DAPI'&&definition&&s.name===definition.name&&v&&
-      v.sourceReleaseRunId===p.sourceReleaseRunId&&v.sourcePackageDigest===p.packageDigest&&same(v.fields,definition.fields)&&
+      v.sourceReleaseRunId===p.sourceReleaseRunId&&v.sourcePackageDigest===p.packageDigest&&v.outputContractId===p.outputContractId&&same(v.fields,definition.fields)&&
       v.timeoutMs===definition.timeoutMs&&v.rateLimitPerMinute===definition.rateLimitPerMinute&&(!s.publishedVersion||s.publishedVersion.id===v.id);
   });
   const xapis=services.filter(s=>{
     const v=s.currentVersion;
-    if(s.pilotId!==scope.pilotId||s.serviceType!=='XAPI'||s.slug!==p.xapi.slug||s.name!==p.xapi.name||!v||v.timeoutMs!==p.xapi.timeoutMs||v.rateLimitPerMinute!==p.xapi.rateLimitPerMinute||!v.steps||v.steps.length!==2||s.publishedVersion&&s.publishedVersion.id!==v.id)return false;
+    if(s.pilotId!==scope.pilotId||s.serviceType!=='XAPI'||s.slug!==p.xapi.slug||s.name!==p.xapi.name||!v||v.outputContractId!==p.outputContractId||v.timeoutMs!==p.xapi.timeoutMs||v.rateLimitPerMinute!==p.xapi.rateLimitPerMinute||!v.steps||v.steps.length!==2||s.publishedVersion&&s.publishedVersion.id!==v.id)return false;
     return p.xapi.steps.every((step,index)=>{
       const child=dapis.find(d=>d.slug===step.dapiSlug&&d.status==='PUBLISHED'),actual=v.steps![index];
       return child?.publishedVersion&&actual.alias===step.alias&&actual.dapiId===child.id&&actual.dapiVersionId===child.publishedVersion.id;

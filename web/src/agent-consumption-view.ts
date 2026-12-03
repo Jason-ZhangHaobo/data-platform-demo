@@ -61,8 +61,9 @@ export function checkedAgentConsumptionReceipt(value:unknown,requestId:string,ca
     const type=index===0?'DAPI':'XAPI',versionId=type==='DAPI'?selection.dapiVersionId:selection.xapiVersionId;
     if(!record(call)||call.type!==type||!id(call.serviceId)||call.versionId!==versionId||!digest(call.callIdDigest)||
       !digest(call.rowsDigest)||!digest(call.paginationDigest)||typeof call.rowCount!=='number'||!Number.isSafeInteger(call.rowCount)||
-      call.rowCount<1||call.rowCount>100)throw bad();
-    return {type,versionId,serviceId:call.serviceId,rowsDigest:call.rowsDigest,callIdDigest:call.callIdDigest,rowCount:call.rowCount};
+      call.rowCount<1||call.rowCount>100||call.paginationUnit!==undefined&&call.paginationUnit!==(type==='DAPI'?'FUND_EXPOSURE_ROWS':'PORTFOLIO_DATE_GROUPS'))throw bad();
+    return {type,versionId,serviceId:call.serviceId,rowsDigest:call.rowsDigest,callIdDigest:call.callIdDigest,rowCount:call.rowCount,
+      ...(call.paginationUnit!==undefined?{paginationUnit:call.paginationUnit}:{})};
   });
   if(new Set(calls.map(call=>call.callIdDigest)).size!==calls.length)throw bad();
   return {...selection,requestId,wakeId:value.wakeId,state:value.state as typeof states[number],calls};
@@ -71,7 +72,7 @@ export function checkedAgentConsumptionReceipt(value:unknown,requestId:string,ca
 export function agentConsumptionTarget(scope:ConsumptionScope|undefined,
   batch:{id:string;releaseId:string;sourceAgentTaskId?:string;packageDigest?:string}|undefined, services:Parameters<typeof consumptionServices>[0],
   applications:{id:string;name:string;status:string;pilotId?:string;expiresAt?:string;scope:string;serviceIds:string[];customerAccess?:unknown}[]) {
-  if(!consumptionPlanAvailable(scope)||scope.plan.agentConsumptionAvailable!==true||scope.plan.outputContractId||!scope.plan.taskId||
+  if(!consumptionPlanAvailable(scope)||scope.plan.agentConsumptionAvailable!==true||!scope.plan.taskId||
     !batch||batch.id!==scope.plan.sourceReleaseRunId||batch.packageDigest!==scope.plan.packageDigest||batch.sourceAgentTaskId!==scope.plan.taskId||
     applications.length!==1)return;
   const app=applications[0],scoped=consumptionServices(services,scope);

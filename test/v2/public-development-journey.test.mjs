@@ -15,7 +15,7 @@ import { createCloudV2Application } from '../../src/v2/cloud-server.mjs';
 import { MemorySnapshotBackend } from '../../src/v2/metadata-replica.mjs';
 import { MemoryDataStateBackend } from '../../src/v2/data-state-replica.mjs';
 import { LocalArtifactStore } from '../../src/v2/artifact-store.mjs';
-import { BusinessQueryStore, DataServiceManager } from '../../src/v2/data-services.mjs';
+import { BusinessQueryStore, DataServiceManager, serviceHash } from '../../src/v2/data-services.mjs';
 import { readPrivateReleaseBatch } from '../../src/v2/private-release-source.mjs';
 import { createFcIngress } from '../../src/v2/fc-ingress.mjs';
 import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult, verifyQueuedSparkResult } from '../../src/v2/remote-spark-queue.mjs';
@@ -4424,9 +4424,10 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.deepEqual(beforeConsumption.body.consumption.batches,ids.map((batchId,index)=>({batchId,sequence:index+1,status:'READ',calls:[]})));
   delete f.env.V2_FC_PUBLIC_READ_ONLY;
   const alignConsumptionClock=()=>{
+    const previous=f.now();
     f.alignWallClock();
-    const finishedAt=Date.parse(f.store.get('release_run',ids[1],PROJECT).finishedAt);
-    if(f.now()<finishedAt)f.later(finishedAt-f.now());
+    const latest=Math.max(previous,Date.parse(f.store.get('release_run',ids[1],PROJECT).finishedAt));
+    if(f.now()<latest)f.later(latest-f.now());
   };
   alignConsumptionClock();
   const reports=[];
@@ -4483,6 +4484,29 @@ test('invited fund consumption serves both original batches with pinned and revo
       if(!byPortfolio.has(row.portfolio_id))byPortfolio.set(row.portfolio_id,{portfolio_id:row.portfolio_id,trade_date:row.trade_date,exposures:[]});
       byPortfolio.get(row.portfolio_id).exposures.push({asset_class:row.asset_class,amount:{exposure_amount:row.exposure_amount},ratio:{exposure_ratio:row.exposure_ratio}});
     }
+    assert.equal((await f.call('/auth/session')).body.consumptionPlan.agentConsumptionAvailable,true);
+    const signedPath='/data-services/agent/consumption-jobs',requestId=randomUUID();
+    const signedInput={sourceBinding:{taskId:created.id,releaseId,packageDigest:pack.digest,sourceReleaseRunId:batchId},
+      applicationId:app.id,dapiVersionId:a.publishedVersionId,xapiVersionId:x.publishedVersionId};
+    assert.equal((await f.call(signedPath,{...signedInput,dapiVersionId:b.publishedVersionId},requestId)).status,403);
+    assert.equal((await f.call(signedPath,{...signedInput,sourceBinding:{...signedInput.sourceBinding,sourceReleaseRunId:ids[1-index]}},requestId)).status,403);
+    const signed=await f.call(signedPath,signedInput,requestId);
+    assert.equal(signed.status,202,signed.body.message);
+    assert.equal(signed.body.state,'QUEUED');
+    const wake=f.wakes.at(-1),consumeEvent=await f.privateCall(wake);
+    assert.equal(consumeEvent.status,200,consumeEvent.body.message);
+    assert.equal(consumeEvent.body.state,'COMPLETED');
+    assert.equal((await f.privateCall(wake)).body.state,'REPLAYED');
+    const signedReceipt=(await f.call(signedPath+'/'+requestId)).body;
+    assert.equal(signedReceipt.agentInitiated,true);
+    assert.equal(signedReceipt.externalSystemVerified,false);
+    assert.deepEqual(signedReceipt.calls.map(call=>call.paginationUnit),['FUND_EXPOSURE_ROWS','PORTFOLIO_DATE_GROUPS']);
+    assert.deepEqual(signedReceipt.calls.map(({type,versionId,rowCount,rowsDigest})=>({type,versionId,rowCount,rowsDigest})),[
+      {type:'DAPI',versionId:a.publishedVersionId,rowCount:rows.length,rowsDigest:serviceHash(rows.map(({exposure_ratio,...record})=>record))},
+      {type:'XAPI',versionId:x.publishedVersionId,rowCount:byPortfolio.size,rowsDigest:serviceHash([...byPortfolio.values()])},
+    ]);
+    assert.deepEqual((await f.call(evidencePath+'&release_batch_id='+batchId)).body.agentConsumptionRequests,[{requestId,...signedInput}]);
+    f.later(60_001);
     const queries={trade_date:context.businessDate,pageSize:2};
     const calls=[];
     const exposures=[];
@@ -4527,9 +4551,10 @@ test('invited fund consumption serves both original batches with pinned and revo
       entry.call.applicationStatus==='REVOKED'&&entry.call.independentResultVerified&&entry.sourceRunIds[0]===batchId));
     assert.equal(f.store.list('service_call',PROJECT).length,logsBefore);
     assert.ok(!JSON.stringify(result.body).includes(token));
+    assert.deepEqual(result.body.agentConsumptionRequests,[{requestId,...signedInput}]);
     assert.equal((await f.call(evidencePath)).body.status,index===0?'PENDING':'VERIFIED');
     reports.push({batch:batchId,versions:{amount:a.publishedVersionId,ratio:b.publishedVersionId,composition:x.publishedVersionId},
-      successfulCallIds:calls,verifiedCalls:calls.length,revoked:true,exposures,portfolios});
+      successfulCallIds:calls,verifiedCalls:calls.length,revoked:true,exposures,portfolios,signedRequestId:requestId,signedReceipt});
   }
   f.env.V2_FC_PUBLIC_READ_ONLY='true';
   f.env.V2_PRIVATE_DATA_SERVICES_ENABLED='false';
@@ -4539,6 +4564,8 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.equal(history.status,200,history.body.message);
   assert.equal(history.body.status,'VERIFIED');
   assert.deepEqual([...new Set(history.body.services.filter(x=>x.status==='VERIFIED').flatMap(x=>x.sourceRunIds))].sort(),[...ids].sort());
+  for(const entry of reports)
+    assert.deepEqual((await f.call('/data-services/agent/consumption-jobs/'+entry.signedRequestId)).body,entry.signedReceipt);
   assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:4});
   const callsBefore=f.store.list('service_call',PROJECT), appsBefore=f.store.list('service_app',PROJECT), queueBefore=f.queueCounts();
   const saved=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
