@@ -20,12 +20,16 @@ test("frozen holdings repair gives Spark's observed precision and requires final
   const grouping = syncSqlRepairMessage({ status: "FAILED", error: "[MISSING_AGGREGATION] DO_NOT_SEND_SPARK_LOG" });
   assert.match(grouping, /Spark MISSING_AGGREGATION.*现金单独按客户汇总/);
   assert.doesNotMatch(grouping, /DO_NOT_SEND_SPARK_LOG/);
-  let prompt;
+  let prompt, system;
   await generateSql({ ...input, error, outputColumns: syncSqlOutputColumns }, env, async (_url, options) => {
-    prompt = JSON.parse(JSON.parse(options.body).messages.at(-1).content);
+    const { messages } = JSON.parse(options.body);
+    system = messages[0].content;
+    prompt = JSON.parse(messages.at(-1).content);
     return Response.json({ choices: [{ message: { content: JSON.stringify({ sql: referenceSql }) } }] });
   });
   assert.equal(prompt.error,error);
+  assert.match(system, /先判断最新需求.*没有历史行情.*CLARIFICATION_REQUIRED/);
+  assert.match(prompt.checkRequestedScopeFirst, /已有澄清答复.*最新范围/);
   assert.match(prompt.context.resultColumnsRule, /所有聚合与加法完成后.*CAST/);
   assert.doesNotMatch(JSON.stringify(prompt), /DO_NOT_SEND_SYNTHETIC_ROW/);
 });
