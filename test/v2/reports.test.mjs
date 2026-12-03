@@ -12,7 +12,7 @@ import {
 import { StreamStateStore } from "../../src/v2/realtime.mjs";
 import { BusinessQueryStore, DataServiceManager } from "../../src/v2/data-services.mjs";
 import { AssetCatalogManager } from "../../src/v2/assets.mjs";
-import { ReportDataStore, ReportManager } from "../../src/v2/reports.mjs";
+import { executeWidget, ReportDataStore, ReportManager } from "../../src/v2/reports.mjs";
 import { generateReportPlan } from "../../src/v2/model.mjs";
 import { PROJECT } from "../../src/v2/server.mjs";
 
@@ -23,7 +23,7 @@ const csv =
   "POS-003,CLIENT-002,SEC-DEMO-003,基金,多元金融,750.00,2026-09-10\n" +
   "POS-004,CLIENT-003,SEC-DEMO-004,股票,信息技术,9000.00,2026-09-10\n";
 
-function setup() {
+function setup(sourceCsv = csv) {
   const root = mkdtempSync(join(tmpdir(), "shuduo-reports-")),
     fixtureRoot = join(root, "sources"),
     store = new MetadataStore(join(root, "platform.sqlite")),
@@ -32,7 +32,7 @@ function setup() {
     reportStore = new ReportDataStore(join(root, "reports.sqlite")),
     businessStore = new BusinessQueryStore(":memory:");
   mkdirSync(fixtureRoot, { recursive: true });
-  writeFileSync(join(fixtureRoot, "positions.csv"), csv);
+  writeFileSync(join(fixtureRoot, "positions.csv"), sourceCsv);
   const ingestion = new IngestionManager({
       store,
       landingStore,
@@ -249,6 +249,64 @@ test("identifier dimensions are masked before report results and export", () => 
     ]);
     assert.doesNotMatch(JSON.stringify(executed.run), /CLIENT-00/);
     assert.doesNotMatch(exported.content, /CLIENT-00/);
+  } finally {
+    app.close();
+  }
+});
+
+test("customers with the same masked label keep separate amounts in saved reports and CSV", () => {
+  const first = "CLI-ACCOUNT-A-001", second = "CLI-ACCOUNT-B-001";
+  const app = setup(csv.replaceAll("CLIENT-001", first).replaceAll("CLIENT-002", second));
+  try {
+    const dataset = app.reports.createDataset({
+      name: "同掩码客户持仓",
+      code: "masked_customer_collision",
+      assetId: "landing:report_positions",
+      fields: ["client_id", "market_value"],
+    });
+    app.reports.refreshDataset(dataset.id);
+    const widget = {
+      id: "client_distribution",
+      type: "BAR",
+      title: "客户持仓分布",
+      aggregation: "SUM",
+      field: "market_value",
+      dimension: "client_id",
+    };
+    const report = app.reports.createReport({
+      name: "不同客户持仓",
+      code: "distinct_masked_customers",
+      datasetId: dataset.id,
+      description: "按实际客户分组，展示去标识化金额",
+      widgets: [widget],
+    });
+    const { run } = app.reports.runReport(report.id);
+    const readback = app.reports.reportDetail(report.id).runs.find(item => item.id === run.id);
+    const expected = [
+      { group: "CLI***001（1）", value: "1500.00" },
+      { group: "CLI***001（2）", value: "750.00" },
+      { group: "CLI***003", value: "9000.00" },
+    ];
+    assert.deepEqual(run.widgets[0].series, expected);
+    assert.deepEqual(readback.widgets[0].series, expected);
+    assert.equal(readback.displayResultHash, run.resultHash);
+    const exported = app.reports.exportReport(report.id, run.id);
+    assert.match(exported.content, /CLI\*\*\*001（1）,1500\.00/);
+    assert.match(exported.content, /CLI\*\*\*001（2）,750\.00/);
+    for (const id of [first, second]) {
+      assert.equal(JSON.stringify(run).includes(id), false);
+      assert.equal(JSON.stringify(readback).includes(id), false);
+      assert.equal(exported.content.includes(id), false);
+    }
+
+    const snapshotRows = [
+      { client_id: second, market_value: "750.00" },
+      { client_id: first, market_value: "500.00" },
+      { client_id: "CLIENT-003", market_value: "9000.00" },
+      { client_id: first, market_value: "1000.00" },
+    ];
+    assert.deepEqual(executeWidget(widget, snapshotRows).series, expected);
+    assert.deepEqual(executeWidget(widget, snapshotRows.reverse()).series, expected);
   } finally {
     app.close();
   }

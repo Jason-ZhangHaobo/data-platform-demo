@@ -1,4 +1,5 @@
 import {encodeReportCsv} from './report-csv.mjs';
+import { displayReportDimension, groupReportRows } from "./report-dimensions.mjs";
 import {fundReportContractId} from "./distribution-report-contract.mjs";
 import {normalizeDistributionReportWidgets,executeDistributionReport} from './distribution-reports.mjs';
 import {distributionMetadataById} from './output-contract-metadata.mjs';
@@ -454,6 +455,8 @@ export class ReportManager {
         datasetContentHash: snapshot.contentHash,
         status: "SUCCEEDED",
         widgets,
+        ...(!distribution && version.widgets.some(widget => widget.dimension === "client_id")
+          ? { numberedCustomers: true } : {}),
         ...(distribution?{outputContractId:version.outputContractId,distributionValidation:distribution.distributionValidation,sourceEvidence:distribution.sourceEvidence}:{}),
         ...(isSyncReportEvidence(syncEvidence)?{sourceEvidence:syncEvidence}:{}),
         resultHash: stableHash(widgets),
@@ -635,31 +638,12 @@ export function executeWidget(widget, rows) {
       value: aggregate(widget, rows),
       evaluatedCount: rows.length,
     };
-  const groups = new Map();
-  for (const row of rows) {
-    const key = displayDimension(
-      widget.dimension,
-      String(row[widget.dimension] ?? "NULL"),
-    );
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(row);
-  }
   return {
     ...widget,
-    series: [...groups.entries()]
-      .map(([group, items]) => ({ group, value: aggregate(widget, items) }))
-      .sort((a, b) => a.group.localeCompare(b.group, "zh-CN")),
+    series: groupReportRows(widget.dimension, rows)
+      .map(([group, items]) => ({ group, value: aggregate(widget, items) })),
     evaluatedCount: rows.length,
   };
-}
-
-function displayDimension(field, value) {
-  if (field === "position_id") return "******";
-  if (field === "client_id") {
-    if (value.length <= 4) return "****";
-    return `${value.slice(0, 3)}***${value.slice(-3)}`;
-  }
-  return value;
 }
 
 function publicReportRun(run) {
@@ -669,7 +653,9 @@ function publicReportRun(run) {
         ? {
             series: widget.series.map((item) => ({
               ...item,
-              group: displayDimension(widget.dimension, String(item.group)),
+              group: displayReportDimension(widget.dimension, String(item.group), {
+                numberedCustomers: run.numberedCustomers === true,
+              }),
             })),
           }
         : {}),
