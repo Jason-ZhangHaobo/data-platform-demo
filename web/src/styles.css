@@ -8275,6 +8275,36 @@ kbd {
 .ops-live-table-v2 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
 .ops-live-table-v2 td, .ops-live-table-v2 th { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .ops-live-table-v2 small { display: block; margin-top: 3px; font-weight: 400; }
+.ops-publication-batches { container-type: inline-size; min-width: 0; max-height: none; overflow: visible; }
+.ops-publication-batches caption { text-align: left; padding: 8px 0 12px; color: var(--muted); }
+.ops-publication-batches caption span { display: inline-block; margin: 0 14px 4px 0; }
+.ops-publication-batches code { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.ops-publication-batch-id code { display: block; margin-top: 4px; font-weight: 400; }
+.ops-publication-batches .ops-publication-batch-actions { width: 36%; }
+.ops-publication-batch-controls { display: flex; flex-wrap: wrap; gap: 5px; }
+.ops-publication-batch-controls .button { min-height: 36px; padding-inline: 8px; font-size: 13px; white-space: nowrap; }
+.ops-publication-batches .status-pill { max-width: 100%; color: var(--ink); font-size: 13px; white-space: normal; }
+.ops-publication-cell-label { display: none; }
+@container (max-width: 42rem) {
+  .ops-publication-batches :is(table, tbody, caption) { display: block; }
+  .ops-publication-batches caption span { display: block; margin-right: 0; }
+  .ops-publication-batches thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ops-publication-batches tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 8px;
+    padding: 13px;
+    margin-bottom: 10px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--panel, #fff);
+  }
+  .ops-publication-batches :is(td, th) { min-width: 0; padding: 0; border: 0; }
+  .ops-publication-batches :is(.ops-publication-batch-id, .ops-publication-batch-actions) { grid-column: 1 / -1; width: auto; }
+  .ops-publication-batch-id { font-size: 14px; }
+  .ops-publication-cell-label { display: block; margin-bottom: 4px; color: var(--muted); }
+  .ops-publication-batches .ops-publication-batch-actions { border-top: 1px solid var(--border); padding-top: 10px; }
+}
 .ops-batch-lineage-v2 .asset-column-lineage-v2 > header { justify-content: flex-start; align-items: center; }
 @media (max-width: 700px) {
   .ops-batch-lineage-v2 .column-lineage-table-v2 :is(table,tbody) { display: block; }
