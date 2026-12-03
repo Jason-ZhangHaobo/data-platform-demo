@@ -258,6 +258,11 @@ test("Python model adapter sends schema but never independent expected rows", as
   assert.match(JSON.stringify(request), /Decimal已由运行时预置/);
   assert.match(JSON.stringify(request), /禁止类型注解/);
   assert.match(JSON.stringify(request), /bucket\[key\]/);
+  const { executionContract } = JSON.parse(request.messages[1].content);
+  assert.match(executionContract.calculation[0], /params\['advisor_id'\]/);
+  assert.match(executionContract.calculation[1], /params\['business_date'\]/);
+  assert.match(executionContract.calculation[3], /security_code种数/);
+  assert.match(executionContract.positionDedupExample, /row\['position_id'\][\s\S]*continue[\s\S]*seen_positions\.add/);
 });
 
 test("Python Agent retries a malformed model envelope only when usage is known", async () => {

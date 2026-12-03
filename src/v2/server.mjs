@@ -2613,7 +2613,7 @@ export function createV2Server(options = {}) {
             openService[2],
             req.headers.authorization,
             Object.fromEntries(url.searchParams),
-            { assertAccess: ({version}) => {
+            { ingress: "HTTP", assertAccess: ({version}) => {
               if (version.sourceEvidence?.protocol === syncServiceProtocol) requireSyncSqlLocal(req);
             } },
           ),

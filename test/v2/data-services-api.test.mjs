@@ -200,6 +200,7 @@ test("V2 API exposes versioned DAPI/XAPI to an authorized external caller", asyn
       new Set(calls.body.map((item) => item.outcome)),
       new Set(["SUCCEEDED"]),
     );
+    assert.ok(calls.body.every(item => item.invocationEvidence?.channel === "BEARER_HTTP"));
     const spec = await request(
       server.base,
       `/api/v2/data-services/xapis/${xapi.body.id}/openapi`,
