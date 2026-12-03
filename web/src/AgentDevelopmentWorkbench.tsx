@@ -43,7 +43,7 @@ import type {SyncSqlOutputSchema,SyncedPositionsOffer} from "../../src/v2/sync-s
 import type {ValidationDetailsReport} from "./validation-details";
 import type {ServiceSourceBinding} from "./service-source-binding";
 import {validServiceSourceBinding,sourceBindingEnvironmentMatches,agentReturnSourceMatches,serviceSourcesPath,currentAgentTaskLocation} from "./service-source-binding";
-import {agentResumeDecision,modelRecoveryNeedsAction,pauseModelRecovery,submitAgentResume} from "./agent-model-recovery";
+import {agentResumeDecision,modelRecoveryNeedsAction,pauseModelRecovery,shouldReadAdvanceRecord,submitAgentResume} from "./agent-model-recovery";
 import {AgentExecutionWait} from "./AgentExecutionWait";
 import {observesModelStart} from "./agent-task-progress";
 import {clearAgentArchivePin} from "./agent-archive-location";
@@ -606,7 +606,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     if (readOnly || !originalCanWrite) return;
     if (publicationTarget || !mayEditScopedTask(taskOnly,targetTaskId,start.id,undefined)) return;
     const token = ++epoch.current; setAutomatic(true); setError("");
-    let current = start, started = Date.now();
+    let current = start, currentRun = run, started = Date.now();
     let explicitNotSentRetry = manualTakeover && start.stage === "MODEL_NOT_SENT";
     try {
       for (let step = 0; step < 40 && token === epoch.current; step++) {
@@ -614,6 +614,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
         if (agentTaskFinished(current.status)) break;
         if(current.background && !["ACTIVE","COMPLETED"].includes(current.background.status) && !manualTakeover){setNotice("云后台已暂停，检查点保留；请核对原因后明确选择人工继续。");break;}
         if (pauseModelRecovery(current.stage,{explicitNotSentRetry,confirmModelRetry:confirmRetry})) break;
+        let advanceReadback = false;
         if (current.executionMode === "DURABLE_SQL_AGENT_V1") {
           if(current.background?.status==="ACTIVE"){
             if(current.background.delivery==="UNCONFIRMED"){setNotice("后台唤醒投递未确认；请刷新原任务后重试同一投递，不重新提交需求。");break;}
@@ -625,17 +626,35 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
             current = await api<Task>(`/agent/tasks/${current.id}`);
           } else {
             explicitNotSentRetry = false;
-            current = await api<Task>(`/agent/tasks/${current.id}/advance`, { expectedVersion: current.version, ...(confirmRetry ? { confirmModelRetry: true } : {}) });
+            const original = current;
+            const path = `/agent/tasks/${original.id}`;
+            let value: unknown;
+            try {
+              value = await api(path + "/advance", { expectedVersion: original.version, ...(confirmRetry ? { confirmModelRetry: true } : {}) });
+            } catch (error) {
+              if (!alive.current || token !== epoch.current || !shouldReadAdvanceRecord(error)) throw error;
+              value = await api(path);
+              advanceReadback = true;
+            }
+            current = checkedAgentTask<Task>(value, original.id);
+            if (current.contextId !== original.contextId || current.version < original.version)
+              throw Error("回执与原任务版本或口径不一致，请刷新原任务。");
             confirmRetry = false;
           }
         } else { await pause(2000); if (token !== epoch.current) break; current = await api<Task>(`/agent/tasks/${current.id}`); }
         if (token !== epoch.current) break;
         accept(current);
         if (current.sql) { setDraft(current.sql); setBaseline(current.sql); setBaselineRevisionId(current.revisionId); }
-        if (current.runId) {
-          const actual = await api<Run>(`/runs/${current.runId}`);
+        if (advanceReadback && (currentRun?.id !== current.runId || currentRun?.revisionId !== current.revisionId)) setRun(undefined);
+        if (current.runId && (!advanceReadback || agentTaskFinished(current.status))) {
+          const actual = checkedAgentRun<Run>(await api<unknown>(`/runs/${current.runId}`), current);
           if (token !== epoch.current) break;
+          currentRun = actual;
           setRun(actual);
+        }
+        if (advanceReadback) {
+          setNotice("已核对原任务状态。需要继续时，请先审阅当前保存记录。");
+          break;
         }
         if (agentTaskFinished(current.status) || modelRecoveryNeedsAction(current.stage)) break;
         await pause(current.stage === "WAITING_FOR_RUN" ? 5000 : 800);

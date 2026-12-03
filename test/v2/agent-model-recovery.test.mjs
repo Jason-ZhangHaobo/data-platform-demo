@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {agentResumeDecision,modelRecoveryNeedsAction,pauseModelRecovery,submitAgentResume} from '../../web/src/agent-model-recovery.ts';
+import {agentResumeDecision,modelRecoveryNeedsAction,pauseModelRecovery,shouldReadAdvanceRecord,submitAgentResume} from '../../web/src/agent-model-recovery.ts';
 import {agentWaitProgress,observesModelStart} from '../../web/src/agent-task-progress.ts';
 
 let source=ts.transpileModule(readFileSync('web/src/AgentModelRecovery.tsx','utf8'),{
@@ -16,6 +16,14 @@ const input=(stage='MODEL_NOT_SENT')=>({
   task:{id:'original-task',status:'INTERRUPTED',stage,version:7,usedTokens:24000,
     attempts:[{status:'MODEL_OUTCOME_UNKNOWN',usageEstimated:true},{status:'MODEL_NOT_SENT',usageEstimated:true}]},
   canWrite:true,working:false,dirty:false,pendingResult:false,retryConsent:false,
+});
+
+test('advance conflicts and uncertain responses allow readback, not general permission or input errors',()=>{
+  for(const code of ['AGENT_STEP_BUSY','STALE_AGENT_VERSION','REQUEST_LANE_BUSY','REQUEST_OUTCOME_UNCONFIRMED'])
+    assert.equal(shouldReadAdvanceRecord({code}),true);
+  for(const code of ['AUTHENTICATION_REQUIRED','PUBLIC_DEVELOPMENT_CLOSED','WORKBENCH_SESSION_CHANGED','AGENT_RETRY_LIMIT'])
+    assert.equal(shouldReadAdvanceRecord({code}),false);
+  assert.equal(shouldReadAdvanceRecord(new Error('unclassified')),false);
 });
 
 test('waiting feedback uses the stored attempt start and stops reporting elapsed time at the lease boundary',()=>{
@@ -123,7 +131,9 @@ test('actual workspace wires the explicit resume guard and stops its loop at bot
   const ui=readFileSync('web/src/AgentDevelopmentWorkbench.tsx','utf8');
   assert.match(ui,/explicitNotSentRetry = manualTakeover && start\.stage === "MODEL_NOT_SENT"/);
   assert.match(ui,/pauseModelRecovery\(current\.stage,\{explicitNotSentRetry,confirmModelRetry:confirmRetry\}\)/);
-  assert.match(ui,/explicitNotSentRetry = false;\s*current = await api<Task>\(`\/agent\/tasks\/\$\{current\.id\}\/advance`/);
+  assert.match(ui,/explicitNotSentRetry = false;\s*const original = current;\s*const path = `\/agent\/tasks\/\$\{original\.id\}`/);
+  assert.match(ui,/api\(path \+ "\/advance", \{ expectedVersion: original\.version/);
+  assert.match(ui,/shouldReadAdvanceRecord\(error\)\) throw error;\s*value = await api\(path\);\s*advanceReadback = true;/);
   assert.match(ui,/agentTaskFinished\(current\.status\) \|\| modelRecoveryNeedsAction\(current\.stage\)/);
   assert.equal((ui.match(/submitAgentResume\(resumeInput/g)||[]).length,1);
   assert.equal((ui.match(/submitAgentResume\(backgroundResumeInput/g)||[]).length,1);
