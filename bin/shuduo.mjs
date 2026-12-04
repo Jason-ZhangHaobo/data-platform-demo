@@ -165,7 +165,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent continue-version --id TASK_ID --message "基于成功版本继续修改" --request-id UUID --confirm
   shuduo agent repair-basis --source-run-id FAILED_RUN_ID --baseline-run-id SUCCEEDED_RUN_ID
   shuduo agent repair-compare --source-run-id FAILED_RUN_ID --baseline-run-id SUCCEEDED_RUN_ID --message "参考基线修正" --request-id UUID --confirm
-  shuduo agent derive --task-id TASK_ID --revision-id REVISION_ID --run-id RUN_ID --revision-hash SHA256 --context stock-cash-t1 --message "改为股票持仓和现金口径" --request-id UUID --confirm
+  shuduo agent derive --task-id TASK_ID --revision-id REVISION_ID --run-id RUN_ID --revision-hash SHA256 --context stock-cash-t1 --message "改为股票持仓和现金口径" --request-id UUID --confirm [--rehearse-files]
   shuduo agent compare-derived --id DERIVED_TASK_ID
     从原成功版本创建独立任务，可能执行模型与Spark；原批准不继承。未知结果先用 agent request 查询，不换请求编号重试。
   shuduo services task-evidence [--task-id AGENT_TASK_ID | --manual-delivery-task-id MANUAL_DELIVERY_ID] --package-digest SHA256 [--release-id RELEASE_ID [--batch-id BATCH_ID] [--call-id-digest SHA256]]
@@ -970,11 +970,12 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       result=await readDerivedComparison(client,{taskId:required(parsed.options,'id')});
     }
     else if(resource==='agent'&&action==='derive'){
-      const allowed=new Set(['task_id','revision_id','run_id','revision_hash','context','message','request_id','confirm','base_url','help']),seen=new Set();
+      const allowed=new Set(['task_id','revision_id','run_id','revision_hash','context','message','request_id','confirm','rehearse_files','base_url','help']),seen=new Set();
       if(parsed.positionals.length!==2)throw Error('口径变更命令包含额外参数');
       for(const token of argv.filter(value=>value.startsWith('--'))){const key=token.slice(2).replaceAll('-','_');if(!allowed.has(key)||seen.has(key))throw Error('口径变更命令包含未知或重复参数');seen.add(key);}
       result=await createContextDerivedTask(client,{derivation:{kind:'REGISTERED_CONTEXT_CHANGE',taskId:required(parsed.options,'task_id'),revisionId:required(parsed.options,'revision_id'),runId:required(parsed.options,'run_id'),revisionHash:required(parsed.options,'revision_hash')},
-        contextId:required(parsed.options,'context'),message:required(parsed.options,'message'),requestId:required(parsed.options,'request_id'),confirm:parsed.options.confirm});
+        contextId:required(parsed.options,'context'),message:required(parsed.options,'message'),requestId:required(parsed.options,'request_id'),confirm:parsed.options.confirm,
+        ...(parsed.options.rehearse_files===undefined?{}:{rehearseFiles:parsed.options.rehearse_files})});
     }
     else if(resource==='agent'&&action==='prepare-calendar'){
       const allowed=new Set(['id','source_file','calendar_id','calendar_digest','request_id','confirm','base_url','help']),seen=new Set();

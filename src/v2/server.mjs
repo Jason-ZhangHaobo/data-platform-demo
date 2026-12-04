@@ -8010,8 +8010,10 @@ export function createV2Server(options = {}) {
         if(body.background!==undefined && typeof body.background!=="boolean")throw fail(422,"后台选项必须为布尔值");
         if(body.background && (!agentEventDriver || language!=="SPARK_SQL"))throw Object.assign(fail(503,"此环境未启用Spark SQL事件后台"),{code:"AGENT_EVENT_DRIVER_DISABLED"});
         const rehearsalRequested=body.rehearseFiles===true;
+        const rehearsalFields=["message","sql","contextId","background","rehearseFiles"];
+        if(body.derivation!==undefined)rehearsalFields.push("derivation","language");
         if(body.rehearseFiles!==undefined && (!rehearsalRequested||body.background!==true||
-          Object.keys(body).some(key=>!["message","sql","contextId","background","rehearseFiles"].includes(key))))
+          Object.keys(body).some(key=>!rehearsalFields.includes(key))))
           throw fail(422,"文件演练只接受普通原生 SQL 后台开发的原交付包");
         if(rehearsalRequested&&(!dispatchBackgroundRehearsal||ingressChannel!=="HTTP"||executionUnavailable()))
           throw fail(503,"当前开发窗口未启用后台文件演练");

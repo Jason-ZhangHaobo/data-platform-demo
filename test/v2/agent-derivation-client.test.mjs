@@ -10,12 +10,13 @@ const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`,sql='SELECT 
 const derivation={kind:'REGISTERED_CONTEXT_CHANGE',taskId:id(1),revisionId:id(2),runId:id(3),revisionHash:createHash('sha256').update(sql).digest('hex')};
 const input={derivation,contextId:'stock-cash-t1',message:'改为股票持仓加可用现金，并保留仅有现金客户',requestId:id(4),confirm:true};
 const flags=['--task-id',id(1),'--revision-id',id(2),'--run-id',id(3),'--revision-hash',derivation.revisionHash,'--context',input.contextId,'--message',input.message,'--request-id',id(4),'--confirm'];
-function transport({kind='cli',patch={},failure,receipt}={}){
+function transport({kind='cli',patch={},failure,receipt,rehearsal=false}={}){
  const seen=[],revision={id:id(2),hash:derivation.revisionHash,sql,contextId:'holdings-t1',...patch};
  const client=new V2Client({client:kind,baseUrl:'https://synthetic.invalid/api/v2',fetchImpl:async(url,options)=>{
   seen.push({url,method:options.method,headers:options.headers,body:options.body&&JSON.parse(options.body)});
   if(failure===options.method)throw Error('synthetic transport outcome unknown');
   return new Response(JSON.stringify(options.method==='GET'?revision:receipt??{id:id(5),status:'QUEUED',version:1,message:input.message,initialSql:sql,attempts:[],language:'SPARK_SQL',contextId:input.contextId,
+   ...(rehearsal?{rehearsalRequested:true}:{}),
    derivedFrom:{...derivation,contextId:'holdings-t1',validationContractId:'securities-assets-five-fixtures-2026-09-14'}}),{status:200,headers:{'content-type':'application/json'}});
  }});return {client,seen};
 }
@@ -41,6 +42,23 @@ test('derivation clients reject malformed source, missing intent, actor injectio
  for(const args of [['agent','derive',...flags,'--confirm'],['agent','derive',...flags,'--actor-id','another-user'],['agent','derive',...flags.slice(0,-1)],
   ['agent','derive',...flags,'--source-run-id',id(8)],['agent','derive','extra',...flags]])assert.equal(await cli(f,args),1);
  assert.equal(f.seen.length,0);
+});
+
+test('derived CLI and MCP bind rehearsal consent to the new request without another write',async()=>{
+ for(const kind of ['cli','mcp']){
+  const f=transport({kind,rehearsal:true});
+  if(kind==='cli')assert.equal(await cli(f,['agent','derive',...flags,'--rehearse-files']),0);
+  else assert.equal((await mcp(f,{...input,rehearseFiles:true})).error,undefined);
+  assert.deepEqual(f.seen.map(action=>action.method),['GET','POST']);
+  assert.deepEqual(f.seen[1].body,{message:input.message,sql,contextId:input.contextId,language:'SPARK_SQL',derivation,
+    background:true,rehearseFiles:true});
+ }
+ const missing=transport();
+ await assert.rejects(createContextDerivedTask(missing.client,{...input,rehearseFiles:true}),/原请求编号/);
+ assert.deepEqual(missing.seen.map(action=>action.method),['GET','POST']);
+ const invalid=transport();
+ await assert.rejects(createContextDerivedTask(invalid.client,{...input,rehearseFiles:false}));
+ assert.equal(invalid.seen.length,0);
 });
 
 test('immutable code mismatch or same target prevents POST; unknown read/write outcomes are not retried',async()=>{
