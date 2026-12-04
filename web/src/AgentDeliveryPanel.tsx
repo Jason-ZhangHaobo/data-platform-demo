@@ -42,6 +42,7 @@ const InputEvidencePanel = lazy(async () => ({default:(await import("./InputEvid
 const FrozenSchedulePanel = lazy(async () => ({default:(await import("./FrozenSchedulePanel")).FrozenSchedulePanel}));
 const AgentReportPanel = lazy(async () => ({ default: (await import("./AgentReportPanel")).AgentReportPanel }));
 const AgentBatchArchivePanel = lazy(async () => ({default:(await import("./AgentBatchArchivePanel")).AgentBatchArchivePanel}));
+const FundPublicationPagination = lazy(async () => ({default:(await import('./FundPublicationPagination')).FundPublicationPagination}));
 type Api = <T>(path: string, body?: unknown, options?: { idempotencyKey?: string }) => Promise<T>;
 type FundPreflight = { protocol:string;scope:string;ready:boolean;digest:string;taskId:string;sourceRunId:string;revisionId:string;
   packageId:string;packageDigest:string;verificationId:string;businessDate:string;modelMode:string;reviewId:string;rehearsalDigest?:string;
@@ -214,6 +215,11 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
     (!fund||journey.steps.some(step=>step.id==="monitoring"&&step.state==="DONE"))&&
     (!cloud||selector&&publicationReleaseMatches(release,taskId,selector))?{taskId,packageDigest:workflow.package.digest,releaseId:release.id,sourceKind:manual?"MANUAL":"AGENT",scope:cloud?"PRIVATE_CLOUD_TEST":"LOCAL_TEST_ONLY",revisionId,runId}:undefined;
   const serviceHandoff=validServiceSourceBinding(handoffCandidate)?handoffCandidate:undefined,serviceHandoffKey=serviceSourceKey(serviceHandoff);
+  const fundConsumptionTarget=fund&&cloud&&serviceHandoff&&pair&&publication?.monitoringVerified===true&&revisionId&&runId&&
+    release?.fundBusinessDate&&release.reviewDigest&&release.verificationId&&workflow?.package&&workflow.report.revisionHash ?
+    {taskId,releaseId:release.id,revisionId,revisionHash:workflow.report.revisionHash,sourceRunId:runId,packageId:workflow.package.id,
+      packageDigest:serviceHandoff.packageDigest,verificationId:release.verificationId,reviewDigest:release.reviewDigest,
+      businessDate:release.fundBusinessDate,batchIds:[pair.firstBatchId,pair.secondBatchId] as const}:undefined;
   const reportBatchIds=batches.filter(batch=>batch.status==="SUCCEEDED"&&batch.schedulerTriggered===true).map(batch=>batch.id);
   const reportSource:PublishedReportSource|undefined=!cloud&&publicationReady&&journey.publicationCurrent&&release&&workflow?.package&&revisionId&&runId&&
     (fund?reportBatchIds.length===2:reportBatchIds.length>0)?
@@ -604,6 +610,8 @@ export function AgentDeliveryPanel({ api, taskId, contextId, revisionId, runId, 
     </Suspense>}
     {workflow && <div id="agent-service-handoff" className="agent-publication-card"><div className="agent-workflow-title"><Package size={16}/><h3>发布结果 → DAPI / XAPI</h3></div><p>继续同一个任务、交付包和发布版本的接口开发、测试与授权。选择实际成功发布批次后核对返回值和调用日志；打开模块不会自动创建凭证或调用接口。</p>
         {fund&&<p>基金接口使用同一批次的组合敞口。授权调用按固定版本和独立基金预期核对。</p>}
+        {fundConsumptionTarget&&<Suspense fallback={null}><FundPublicationPagination key={JSON.stringify(fundConsumptionTarget)}
+          api={api} target={fundConsumptionTarget} disabled={working}/></Suspense>}
         {distributionMetadataForContext(contextId)&&<p role="status">分布按客户＋交易日＋分类独立核对，保留完整分类数组。上游模型归因保留，本机旅程通过不计真实模型完整自主E2E。</p>}
         {manual&&<p role="status">人工发布结果消费 · 保留开发历史及人工辅助归因，不计为 Agent 自主完成。</p>}
         {!serviceHandoff&&<p role="status">请先核对当前包的确切发布记录；未确认来源时不跳转到全项目或原 Agent 的其他结果。</p>}

@@ -10,6 +10,7 @@ import {V2Client} from '../../src/v2/client.mjs';
 import {publicationSelectorInput,publicationReadPath,publicationHistoryPath,publicationHistoryDownloadPath,publicationSelectorFromUrl,privatePublicationReadRoute} from '../../src/v2/publication-request.mjs';
 import {publicationHistoryExport,publicationConsumptionProtocol} from '../../src/v2/publication-history-export.mjs';
 import {readPublicationHistoryAttachment} from '../../src/v2/publication-history-file.mjs';
+import {fundPublicationPairStatus,publicationAgentConsumptionProtocol} from '../../src/v2/publication-consumption-check.mjs';
 
 const taskId='00000000-0000-4000-8000-000000000001',runId='00000000-0000-4000-8000-000000000002',verificationId='00000000-0000-4000-8000-000000000003',releaseId='00000000-0000-4000-8000-000000000004';
 const manual={sourceKind:'MANUAL',sourceRunId:runId,packageDigest:'a'.repeat(64),verificationId};
@@ -50,6 +51,37 @@ function attachmentFixture({fund = false, waiting = false} = {}) {
       rowCount:2,finishedAt:run.finishedAt,paginationComplete:true}]}))};
   return JSON.parse(JSON.stringify(publicationHistoryExport({release,runs,events,alerts:[],monitoringVerified:!waiting},consumption)));
 }
+
+test('fund batch pagination requires the original application, both versions, full independent pages and revocation',()=>{
+  const {runs,consumption}=attachmentFixture({fund:true});
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const agent={protocol:publicationAgentConsumptionProtocol,batches:consumption.batches.map((batch,index)=>{
+    const [dapi]=batch.calls;
+    const xapi={...dapi,type:'XAPI',versionId:fixtureId(23+index),callIdDigest:hash('bearer-xapi-'+index)};
+    batch.calls.push(xapi);
+    const calls=batch.calls.map(({applicationId,paginationComplete,...call})=>({...call,
+      callIdDigest:hash('agent-'+call.type+index),paginationDigest:hash('pages-'+call.type+index),
+      paginationUnit:call.type==='DAPI'?'FUND_EXPOSURE_ROWS':'PORTFOLIO_DATE_GROUPS'}));
+    return {batchId:batch.batchId,sequence:batch.sequence,status:'READ',delegations:[{
+      requestDigest:hash('request-'+index),applicationId:dapi.applicationId,calls,
+    }]};
+  })};
+  const compare=(external=consumption,delegated=agent)=>fundPublicationPairStatus(external,delegated,runs);
+  assert.deepEqual(compare(),['COMPLETE','COMPLETE']);
+  const firstChanged=patch=>{
+    const changed=structuredClone(consumption);
+    Object.assign(changed.batches[0].calls[0],patch);
+    return changed;
+  };
+  for(const patch of [{paginationComplete:false},{applicationStatus:'ACTIVE'},{versionId:fixtureId(45)},{applicationId:fixtureId(46)},
+    {sourceDigest:hash('different source')}])assert.deepEqual(compare(firstChanged(patch)),['PENDING','COMPLETE']);
+  const truncated=structuredClone(agent);
+  truncated.batches[1].status='TRUNCATED';
+  assert.deepEqual(compare(consumption,truncated),['COMPLETE','UNCONFIRMED']);
+  assert.deepEqual(fundPublicationPairStatus(consumption,undefined,runs),['PENDING','PENDING']);
+  assert.throws(()=>compare(firstChanged({callIdDigest:agent.batches[0].delegations[0].calls[0].callIdDigest})),/未确认/);
+  assert.throws(()=>compare({...consumption,batches:consumption.batches.toReversed()}),/未确认/);
+});
 
 function attachmentClient(body, requests, override={}) {
   return new V2Client({fetchImpl:async(url,options)=>{

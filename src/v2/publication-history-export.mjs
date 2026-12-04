@@ -1,23 +1,12 @@
 import {consumerCanonical,consumerDigest,sourceDigest,validateConsumerSource} from "./consumer-source.mjs";
 import {fundDapiContract} from "./fund-dapi-contract.mjs";
+import { publicationAgentConsumptionProtocol, publicationConsumptionProtocol, validPublicationObservedCall } from "./publication-consumption-check.mjs";
+export { publicationAgentConsumptionProtocol, publicationConsumptionProtocol, validPublicationObservedCall };
 
 const binding = ["packageId", "packageDigest", "reviewDigest", "sourceKind", "sourceAgentTaskId", "sourceRunId"];
 const pick = (row, keys) => Object.fromEntries(keys.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
-export const publicationConsumptionProtocol = "shuduo-publication-consumption-observation/v1";
-export const publicationAgentConsumptionProtocol = "shuduo-publication-agent-consumption-observation/v1";
 const uuid = value => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-
-export function validPublicationObservedCall(call) {
-  const keys = ["type","versionId","applicationId","applicationStatus","callIdDigest","sourceDigest","rowsDigest","rowCount","finishedAt","paginationComplete"];
-  return call && Object.keys(call).length === keys.length && keys.every(key => Object.hasOwn(call,key)) &&
-    ["DAPI","XAPI"].includes(call.type) && [call.versionId,call.applicationId].every(uuid) &&
-    ["ACTIVE","REVOKED","EXPIRED"].includes(call.applicationStatus) &&
-    [call.callIdDigest,call.sourceDigest,call.rowsDigest].every(digest) &&
-    Number.isInteger(call.rowCount) && call.rowCount > 0 && call.rowCount <= 100 &&
-    typeof call.finishedAt === "string" && Number.isFinite(Date.parse(call.finishedAt)) &&
-    typeof call.paginationComplete === "boolean";
-}
 
 function publicationCallSourceDigest(entry, release, batch) {
   if (release.fundBusinessDate) {

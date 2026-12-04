@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { cloudV3CheckpointCase } from "./cloud-v3-case-selection.mjs";
 import { readCheckpoint, stop, uuid } from "./live-lifecycle-checkpoint.mjs";
-import { publicationAgentConsumptionProtocol, publicationConsumptionProtocol, publicationHistoryExport, validPublicationObservedCall } from "./publication-history-export.mjs";
+import { publicationHistoryExport } from "./publication-history-export.mjs";
+import { checkedPublicationConsumptionBatches, compareFundAgentConsumption } from "./publication-consumption-check.mjs";
 import { publicationHistoryDownloadPath } from "./publication-request.mjs";
 
 const id = value => typeof value === "string" && uuid.test(value);
@@ -14,18 +15,8 @@ const batchStatuses = new Set(["SCHEDULED", "QUEUED", "RUNNING", ...terminal]);
 const bindings = ["packageId", "packageDigest", "reviewDigest", "sourceKind", "sourceAgentTaskId", "sourceRunId"];
 
 function compareConsumption(consumption, runs, saved, invalid) {
-  if (consumption?.protocol !== publicationConsumptionProtocol || Object.keys(consumption).length !== 2 ||
-      !Array.isArray(consumption.batches) || consumption.batches.length !== 2) invalid();
-  const seen = new Set();
-  return consumption.batches.map((batch,index) => {
+  return checkedPublicationConsumptionBatches(consumption,runs,invalid).map((batch,index) => {
     const run = runs[index];
-    if (batch?.batchId !== run.id || batch.sequence !== run.sequence || Object.keys(batch).length !== 4 ||
-        !["READ","UNAVAILABLE","TRUNCATED"].includes(batch.status) || !Array.isArray(batch.calls) || batch.calls.length > 20 ||
-        (batch.status === "UNAVAILABLE" && batch.calls.length)) invalid();
-    for (const call of batch.calls) {
-      if (!validPublicationObservedCall(call) || !(time(run.finishedAt) <= time(call.finishedAt)) || seen.has(call.callIdDigest)) invalid();
-      seen.add(call.callIdDigest);
-    }
     const proof = saved?.[run.id];
     const services = ["DAPI","XAPI"].map(type => {
       const observed = batch.calls.filter(call => call.type === type);
@@ -37,43 +28,6 @@ function compareConsumption(consumption, runs, saved, invalid) {
         savedCall:!proof ? "NO_CHECKPOINT_EVIDENCE" : matchesSaved ? "MATCHED" : "NOT_OBSERVED"};
     });
     return {sequence:run.sequence,status:batch.status,services};
-  });
-}
-
-function compareFundAgentConsumption(value,runs,external,invalid) {
-  const exact=(obj,keys)=>obj&&typeof obj==="object"&&Object.keys(obj).length===keys.length&&keys.every(key=>Object.hasOwn(obj,key));
-  if(!exact(value,["protocol","batches"])||value.protocol!==publicationAgentConsumptionProtocol||
-    !Array.isArray(value.batches)||value.batches.length!==2||!external) invalid();
-  const seen=new Set(external.batches.flatMap(batch=>batch.calls.map(call=>call.callIdDigest)));
-  const requests=new Set();
-  return value.batches.map((batch,index)=>{
-    const run=runs[index];
-    if(!exact(batch,["batchId","sequence","status","delegations"])||batch.batchId!==run.id||batch.sequence!==run.sequence||
-      !["READ","UNAVAILABLE","TRUNCATED"].includes(batch.status)||!Array.isArray(batch.delegations)||batch.delegations.length>20||
-      (batch.status==="UNAVAILABLE"&&batch.delegations.length)) invalid();
-    let matchedExternal=0;
-    for (const delegation of batch.delegations) {
-      if(!exact(delegation,["requestDigest","applicationId","calls"])||!digest(delegation.requestDigest)||
-        requests.has(delegation.requestDigest)||!id(delegation.applicationId)||!Array.isArray(delegation.calls)||delegation.calls.length!==2)invalid();
-      requests.add(delegation.requestDigest);
-      const [dapi,xapi]=delegation.calls;
-      for (const [i,call] of delegation.calls.entries()) {
-        if(!exact(call,["type","versionId","applicationStatus","callIdDigest","sourceDigest","rowsDigest","rowCount","paginationUnit","paginationDigest","finishedAt"])||
-          call.type!==(i===0?"DAPI":"XAPI")||call.paginationUnit!==(i===0?"FUND_EXPOSURE_ROWS":"PORTFOLIO_DATE_GROUPS")||
-          !id(call.versionId)||![call.callIdDigest,call.sourceDigest,call.rowsDigest,call.paginationDigest].every(digest)||
-          !["ACTIVE","REVOKED","EXPIRED"].includes(call.applicationStatus)||!Number.isInteger(call.rowCount)||
-          call.rowCount<1||call.rowCount>100||!instant(call.finishedAt)||!(time(run.finishedAt)<=time(call.finishedAt))||seen.has(call.callIdDigest))invalid();
-        seen.add(call.callIdDigest);
-      }
-      if(dapi.versionId===xapi.versionId||dapi.sourceDigest!==xapi.sourceDigest||dapi.applicationStatus!==xapi.applicationStatus||
-        !(time(dapi.finishedAt)<=time(xapi.finishedAt)))invalid();
-      if(batch.status==="READ"&&external.batches[index].status==="READ"&&dapi.applicationStatus==="REVOKED"&&
-        delegation.calls.every(call=>external.batches[index].calls.some(observed=>observed.type===call.type&&
-          observed.applicationId===delegation.applicationId&&observed.versionId===call.versionId&&
-          observed.sourceDigest===call.sourceDigest&&observed.applicationStatus==="REVOKED"&&observed.paginationComplete))) matchedExternal++;
-    }
-    return {sequence:run.sequence,status:batch.status,completedDelegations:batch.delegations.length,
-      sameApplicationAndVersionsWithCompleteExternalPagination:matchedExternal};
   });
 }
 
