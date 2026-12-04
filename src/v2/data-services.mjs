@@ -153,7 +153,7 @@ const queryFor = (contractId, input = {}) => {
 };
 const publicApp = (app, now = Date.now()) => {
   if (!app) return app;
-  const { tokenHash, issuanceEvidence, ...safe } = app;
+  const { tokenHash, issuanceEvidence, reviewedFundDraft, ...safe } = app;
   if (safe.status === "ACTIVE" && Object.hasOwn(safe, "expiresAt") &&
       (!Number.isFinite(Date.parse(safe.expiresAt)) || now >= Date.parse(safe.expiresAt))) safe.status = "EXPIRED";
   return safe;

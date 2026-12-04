@@ -384,9 +384,12 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(!privateServiceRoute(method,url.pathname+url.search,{agentRead:true,agentPlanning:Boolean(agentConfig)}))throw fail(404,"私有数据服务接口未开放");
     const open=path.match(/^\/api\/v2\/open\/(dapis|xapis)\/([a-z][a-z0-9-]{2,47})$/);
     if(open){if(queries>=8)throw fail(429,"私有查询队列已满","PRIVATE_SERVICE_QUEUE_FULL");queries++;const query=queryTail.then(async()=>{try{return {status:200,body:await manager.invoke(open[1]==="dapis"?"DAPI":"XAPI",open[2],req.headers.authorization,Object.fromEntries(url.searchParams),{ingress,assertAccess:input=>{
+      if(input.application.reviewedFundDraft&&!pilot?.reviewedApplicationVersions)
+        throw fail(403,"原基金草稿的授权消费窗口已关闭","PUBLIC_SERVICE_CLOSED");
       pilot?.assertService(input.service);pilot?.assertApplicationGrant(input.application);assertApplicationVersion(input);
     }})};}finally{await persist();}});queryTail=query.catch(()=>{});try{return await query;}finally{queries--;}}
     const a=actor(req),owner=a.user.id;
+    const projectService=item=>pilot?.projectService(item,owner)??item;
     assertServiceMutation(pilotConfig,a,method,path,now?.()??Date.now());
     assertServiceAgentMutation(agentConfig,a,method,path);
     if(method==="POST")auth.requireMutation(req.headers,path);
@@ -423,7 +426,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(draftRequest)return {status:200,body:readDraftRequest(req,draftRequest)};
     const switchRequest=method==="GET" && matchServiceSwitchRequest(path);
     if(switchRequest)return {status:200,body:readSwitchRequest(req,switchRequest,url.searchParams)};
-    if(method==="GET" && /\/data-services\/(dapis|xapis)$/.test(path))return {status:200,body:manager.list(path.endsWith("dapis")?"DAPI":"XAPI").filter(s=>owned(a,s))};
+    if(method==="GET" && /\/data-services\/(dapis|xapis)$/.test(path))return {status:200,body:manager.list(path.endsWith("dapis")?"DAPI":"XAPI").filter(s=>owned(a,s)).map(projectService)};
     if(method==="GET" && path.endsWith("/applications"))return {status:200,body:manager.listApplications().filter(s=>owned(a,s))};
     if(method==="GET" && path.endsWith("/calls") && !path.match(new RegExp(`/${uuid}/calls$`))){const id=url.searchParams.get("service_id");if(id)service(a,id);return {status:200,body:manager.listCalls(id??undefined).filter(c=>owned(a,get("data_service",c.serviceId))&&callOwned(a,c))};}
     const key=req.headers["idempotency-key"];
@@ -447,7 +450,9 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
           throw fail(403,"基金凭证须在确切的消费窗口签发","PUBLIC_SERVICE_TARGET_MISMATCH");
       }
       let issued;const record=dedup("app",b,()=>{
-        pilot?.assertApplicationCreate(b);issued=manager.createApplication(b,{expiresAt:pilot?.applicationTags.expiresAt});
+        pilot?.assertApplicationCreate(b);
+        const versions=pilot?.reviewedApplicationVersions?.(b.serviceIds);
+        issued=manager.createApplication(versions&&!reviewed?{...b,expectedVersionGrants:versions}:b,{expiresAt:pilot?.applicationTags.expiresAt});
         return store.update("service_app",issued.application.id,project,{createdBy:owner,...pilot?.applicationTags,
           ...(ingress==='HTTP'||ingress==='INTERNAL'?{issuanceEvidence:{mode:'AUTHENTICATED_SESSION',requestDigest:consumerDigest(key),
             credentialProofDigest:consumerCredentialProof(consumerDigest(issued.token))}}:{})});
@@ -463,9 +468,9 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     }
     const match=path.match(new RegExp(`^/api/v2/data-services/(dapis|xapis)/(${uuid})(?:/(versions|test|publish|activate|openapi|calls|recovery|history))?$`));
     if(match){const type=match[1]==="dapis"?"DAPI":"XAPI",s=service(a,match[2]),action=match[3];if(s.serviceType!==type)throw fail(404,"服务类型不匹配");
-      if (method!=="GET" && !pilot && s.pilotId && s.currentVersion?.outputContractId===fundDapiContract.id)
+      if (method!=="GET" && !pilot && s.currentVersion?.outputContractId===fundDapiContract.id)
         throw fail(403,"基金接口写入须使用确切的消费窗口","PUBLIC_SERVICE_TARGET_MISMATCH");
-      if(method!=="GET")pilot?.assertService(s);
+      if(method!=="GET")pilot?.assertServiceMutation(s,action);
       if(method==="GET" && action==="history")return {status:200,body:store.list("service_version_switch",project).filter(r=>r.serviceId===s.id)};
       if(method==="GET" && action==="recovery")return {status:200,body:privateServiceRecovery({
         service:s,bootId,businessStore,source,ownedService:id=>service(a,id),
@@ -473,12 +478,15 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
         applications:manager.listApplications().filter(app=>owned(a,app)&&app.serviceIds.includes(s.id)),
         calls:manager.listCalls(s.id).filter(call=>callOwned(a,call)),
       })};
-      if(method==="GET")return {status:200,body:action==="openapi"?manager.openApi(s.id,origin??"/"):action==="calls"?manager.listCalls(s.id).filter(call=>callOwned(a,call)):s};
+      if(method==="GET")return {status:200,body:action==="openapi"?manager.openApi(s.id,origin??"/"):action==="calls"?manager.listCalls(s.id).filter(call=>callOwned(a,call)):projectService(s)};
       const b=await readBody(req);
       assertServiceMutation(pilotConfig,a,method,path,now?.()??Date.now());
       if(action==="versions"){checkInput(a,type,b,true);const d=dedup(`${type}:${s.id}:version`,b,()=>type==="DAPI"?manager.createDapiVersion(s.id,b):manager.createXapiVersion(s.id,b));return {status:d.replayed?200:201,body:get("data_service_version",d.id)};}
       if(action==="test")return {status:200,body:await manager.test(s.id,b)};
-      if(action==="publish")return {status:200,body:publishServiceReviewed(manager,s.id,b)};
+      if(action==="publish"){
+        const result=publishServiceReviewed(manager,s.id,b);
+        return {status:200,body:{...result,service:projectService(result.service)}};
+      }
       if(action==="activate"){
         return {status:200,body:activateServiceReviewed({manager,store,project,serviceId:s.id,actorId:owner,key,body:b})};
       }

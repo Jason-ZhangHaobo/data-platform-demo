@@ -4,6 +4,7 @@ import { serviceHash } from './data-services.mjs';
 import { independentConsumerResponse } from './external-consumption-binding.mjs';
 import { storedServiceCallAttribution } from './service-consumption-attribution.mjs';
 import { getContext } from './context.mjs';
+import { readReviewedFundServiceDraft } from './reviewed-fund-service-draft.mjs';
 
 export async function invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall}) {
   if (entry.status!=='VERIFIED' || !entry.source || !entry.call || entry.call.coverage) return;
@@ -50,9 +51,9 @@ export function invitedBatchApplications({store,project,manager,report,owner,bat
     const version=store.get('data_service_version',entry.versionId,project);
     if (entry.source?.sourceReleaseRunId===batchId && entry.sourceRunIds.length===1 &&
         entry.sourceRunIds[0]===batchId && entry.status!=='NEEDS_ATTENTION' &&
-        service?.createdBy===owner && service.scope==='PRIVATE_CLOUD_TEST' && /^[a-f0-9]{64}$/.test(service.pilotId) &&
-        version?.versionNumber===1 && version.status==='PUBLISHED' && service.publishedVersionId===version.id)
-      services.set(service.id,service.pilotId);
+        service?.createdBy===owner && service.scope==='PRIVATE_CLOUD_TEST' &&
+        version?.status==='PUBLISHED' && service.publishedVersionId===version.id)
+      services.set(service.id,{pilotId:service.pilotId,versionNumber:version.versionNumber,versionId:version.id});
   }
   const applications=[],limit=20;
   if (!services.size) return {applications,applicationsTruncated:report.truncated};
@@ -61,11 +62,21 @@ export function invitedBatchApplications({store,project,manager,report,owner,bat
   const prefix=project+':private-service:'+owner+':app:';
   for (const item of store.list('service_app',project)) {
     if (item.createdBy!==owner || item.scope!=='PRIVATE_CLOUD_TEST' || item.customerAccess!==undefined ||
-        !item.pilotId || !Array.isArray(item.serviceIds) || !item.serviceIds.length || item.serviceIds.length>3 ||
-        new Set(item.serviceIds).size!==item.serviceIds.length || !item.serviceIds.every(id=>services.get(id)===item.pilotId) ||
+        !/^[a-f0-9]{64}$/.test(item.pilotId) || !Array.isArray(item.serviceIds) || !item.serviceIds.length || item.serviceIds.length>3 ||
+        new Set(item.serviceIds).size!==item.serviceIds.length ||
         item.issuanceEvidence?.mode!=='AUTHENTICATED_SESSION') continue;
     const signature=serviceHash({name:item.name,serviceIds:item.serviceIds});
-    const original=ledger.all(item.id).filter(row=>row.signature===signature && row.key.startsWith(prefix) &&
+    let reviewedSignature;
+    if(item.reviewedFundDraft){
+      const draft=readReviewedFundServiceDraft({store,project,selection:item.reviewedFundDraft,owner,sourceBinding:{
+        taskId:report.taskId,packageDigest:report.packageDigest,releaseId:report.releaseId,sourceReleaseRunId:batchId}});
+      const amount=draft?.children.find(version=>item.serviceIds.includes(version.serviceId)&&version.fields.includes('exposure_amount'));
+      if(!amount||item.serviceIds.length!==2||!item.serviceIds.includes(draft.service.id)||!item.reviewedVersionGrants||
+        item.versionGrants?.[amount.serviceId]!==amount.id||item.versionGrants?.[draft.service.id]!==draft.version.id||
+        !item.serviceIds.every(id=>services.get(id)?.versionId===item.versionGrants[id]))continue;
+      reviewedSignature=serviceHash({name:item.name,serviceIds:item.serviceIds,expectedVersionGrants:item.versionGrants});
+    }else if(!item.serviceIds.every(id=>services.get(id)?.pilotId===item.pilotId&&services.get(id)?.versionNumber===1))continue;
+    const original=ledger.all(item.id).filter(row=>(row.signature===signature||row.signature===reviewedSignature) && row.key.startsWith(prefix) &&
       consumerDigest(row.key.slice(prefix.length))===item.issuanceEvidence.requestDigest);
     if (original.length!==1) continue;
     const app=manager.application(item.id);

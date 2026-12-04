@@ -432,10 +432,13 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     await new Promise(resolve=>app.server.listen(port,'127.0.0.1',resolve));
   };
   await open();
-  const login = await call('/auth/login', { email: env.V2_BOOTSTRAP_ADMIN_EMAIL, password: 'SyntheticJourney!2026' });
-  assert.equal(login.status, 200); cookie = login.cookies.map(c => c.split(';')[0]).join('; '); csrf = login.body.csrfToken;
+  const loginOwner=async()=>{
+    const login = await call('/auth/login', { email: env.V2_BOOTSTRAP_ADMIN_EMAIL, password: 'SyntheticJourney!2026' });
+    assert.equal(login.status, 200); cookie = login.cookies.map(c => c.split(';')[0]).join('; '); csrf = login.body.csrfToken;
+  };
+  await loginOwner();
   t.after(async () => { await close(); rmSync(directory, { recursive: true, force: true }); });
-  return { call, complete, executeQueuedWorker, removeResult:prepared=>objects.delete(prepared.resultKey), resultEvent, env, wakes, directory, get base(){return base;}, restart: async () => { await close(); await open(); }, restartWithExpiredReadiness, expire: () => { now = Date.parse(env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT); }, expireWarmWorker:()=>{
+  return { call, complete, executeQueuedWorker, removeResult:prepared=>objects.delete(prepared.resultKey), resultEvent, env, wakes, directory, get base(){return base;}, loginOwner, restart: async () => { await close(); await open(); }, restartWithExpiredReadiness, expire: () => { now = Date.parse(env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT); }, expireWarmWorker:()=>{
     warmWorkerReady=false;
     runner.descriptor.healthVerified=false;
     runner.descriptor.publicWriteEnabled=false;
@@ -4473,7 +4476,83 @@ async function assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,cont
     assert.equal((await call(route+'/'+saved.id+'/apply',{proposalHash:proposal.proposalHash})).value.id,draft.id);
     await call('/data-services/xapis/'+draft.id+'/publish',{configHash:draft.currentVersion.configHash},403);
     assert.equal(modelCalls,1);
+    return {planId:saved.id,proposalHash:proposal.proposalHash,serviceId:draft.id,versionId:draft.currentVersion.id,configHash:draft.currentVersion.configHash};
   }finally{app.server.closeAllConnections();await new Promise(ok=>app.server.close(ok));app.dispose();}
+}
+
+async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,releaseId,batchId,context}){
+  delete f.env.V2_FC_PUBLIC_READ_ONLY;
+  f.env.V2_PRIVATE_DATA_SERVICES_ENABLED='true';
+  await f.restart();
+  await f.loginOwner();
+  const path='/data-services/xapis/'+reviewed.serviceId,contractId=context.outputContractId;
+  assert.equal((await f.call(path+'/test',{})).status,403);
+  const draft=f.store.get('data_service',reviewed.serviceId,PROJECT),version=f.store.get('data_service_version',reviewed.versionId,PROJECT);
+  const children=version.steps.map(step=>f.store.get('data_service_version',step.dapiVersionId,PROJECT));
+  const specs=children.map(child=>{
+    const item=f.store.get('data_service',child.serviceId,PROJECT);
+    return {name:item.name,slug:item.slug,fields:child.fields,timeoutMs:child.timeoutMs,rateLimitPerMinute:child.rateLimitPerMinute};
+  });
+  const plan={taskId:created.id,packageDigest:pack.digest,sourceReleaseRunId:batchId,outputContractId:contractId,
+    reviewedFundDraft:reviewed,dapis:specs,xapi:{name:draft.name,slug:draft.slug,timeoutMs:version.timeoutMs,rateLimitPerMinute:version.rateLimitPerMinute,
+      steps:version.steps.map((step,index)=>({alias:step.alias,dapiSlug:specs[index].slug}))},applicationName:'复用基金草稿验收'};
+  const versions=f.store.list('data_service_version',PROJECT).length,services=f.store.list('data_service',PROJECT).length;
+  Object.assign(f.env,{V2_FC_PUBLIC_WRITE_SCOPE:'SERVICE_CONSUMPTION_ONLY',
+    V2_PUBLIC_SERVICE_STARTS_AT:new Date(f.now()-1000).toISOString(),V2_PUBLIC_SERVICE_EXPIRES_AT:new Date(f.now()+600000).toISOString(),
+    V2_PUBLIC_SERVICE_PLAN:JSON.stringify({...plan,reviewedFundDraft:{...reviewed,proposalHash:'0'.repeat(64)}})});
+  await f.restart();
+  assert.equal((await f.call(path+'/test',{})).status,403);
+  f.env.V2_PUBLIC_SERVICE_PLAN=JSON.stringify(plan);
+  await f.restart();
+  const session=(await f.call('/auth/session')).body,ready=(await f.call(path)).body;
+  assert.equal(ready.authorizedPilotId,session.consumptionPilotId);
+  assert.equal(ready.currentVersion.id,reviewed.versionId);
+  assert.equal((await f.call('/data-services/dapis/'+children[0].serviceId+'/test',{})).status,403);
+  assert.equal((await f.call('/data-services/xapis',{...plan.xapi,steps:version.steps},randomUUID())).status,403);
+  assert.equal((await f.call(path+'/publish',{configHash:reviewed.configHash})).body.code,'SERVICE_TEST_REQUIRED');
+  const tested=await f.call(path+'/test',{trade_date:context.businessDate});
+  assert.equal(tested.status,200,tested.body.message);
+  assert.equal(tested.body.test.versionId,reviewed.versionId);
+  assert.equal(tested.body.response.pagination.total,2);
+  const published=await f.call(path+'/publish',{configHash:reviewed.configHash});
+  assert.equal(published.status,200,published.body.message);
+  assert.equal(published.body.service.id,reviewed.serviceId);
+  assert.equal(published.body.version.id,reviewed.versionId);
+  assert.equal(f.store.list('data_service',PROJECT).length,services);
+  assert.equal(f.store.list('data_service_version',PROJECT).length,versions);
+  const amount=children.find(child=>child.fields.includes('exposure_amount'));
+  const issued=(await f.call('/data-services/applications',{name:plan.applicationName,serviceIds:[amount.serviceId,draft.id]},randomUUID())).body;
+  const applicationId=issued.application.id;
+  assert.deepEqual(issued.application.versionGrants,{[amount.serviceId]:amount.id,[draft.id]:reviewed.versionId});
+  const route='/data-services/agent/consumption-jobs',requestId=randomUUID();
+  const queued=await f.call(route,{sourceBinding:{taskId:created.id,releaseId,packageDigest:pack.digest,sourceReleaseRunId:batchId},
+    applicationId,dapiVersionId:amount.id,xapiVersionId:reviewed.versionId},requestId);
+  assert.equal(queued.status,202,queued.body.message);
+  assert.equal((await f.privateCall(f.wakes.at(-1))).body.state,'COMPLETED');
+  const offered=await fetch(f.base+'/open/xapis/'+draft.slug+'?trade_date='+context.businessDate,{headers:{authorization:'Bearer '+issued.token}});
+  assert.equal(offered.status,200);
+  const data=await offered.json();
+  assert.equal(data.service.versionId,reviewed.versionId);
+  assert.equal(data.pagination.total,2);
+  delete f.env.V2_FC_PUBLIC_WRITE_SCOPE;
+  await f.restart();
+  const closed=await fetch(f.base+'/open/xapis/'+draft.slug,{headers:{authorization:'Bearer '+issued.token}});
+  assert.equal(closed.status,403);
+  assert.equal((await closed.json()).code,'PUBLIC_SERVICE_CLOSED');
+  f.env.V2_FC_PUBLIC_WRITE_SCOPE='SERVICE_CONSUMPTION_ONLY';
+  await f.restart();
+  assert.equal((await f.call('/data-services/applications/'+applicationId+'/revoke',{})).body.status,'REVOKED');
+  const denied=await fetch(f.base+'/open/xapis/'+draft.slug,{headers:{authorization:'Bearer '+issued.token}});
+  assert.equal(denied.status,401);
+  f.env.V2_FC_PUBLIC_READ_ONLY='true';
+  f.env.V2_PRIVATE_DATA_SERVICES_ENABLED='false';
+  delete f.env.V2_FC_PUBLIC_WRITE_SCOPE;
+  await f.restart();
+  const evidence=await f.call('/data-services/task-evidence?'+new URLSearchParams({agent_task_id:created.id,package_digest:pack.digest,
+    release_id:releaseId,release_batch_id:batchId}));
+  assert.equal(evidence.status,200,evidence.body.message);
+  assert.equal(evidence.body.applications.find(app=>app.applicationId===applicationId)?.status,'REVOKED');
+  assert.equal((await f.call(route+'/'+requestId)).body.state,'COMPLETED');
 }
 
 test('invited fund consumption serves both original batches with pinned and revoked grants',async t=>{
@@ -4727,7 +4806,8 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.deepEqual(f.store.list('service_app',PROJECT),appsBefore);
   assert.deepEqual(f.queueCounts(),queueBefore);
   assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:4});
-  await assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,contractId});
+  const reviewed=await assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,contractId});
+  await assertReviewedFundDraftConsumption(f,{reviewed,created,pack,releaseId,batchId:ids[0],context});
   if(reproduction){
     validateDeliveryPackage(pack,pack.digest);
     const save=(name,value)=>writeFileSync(join(reproduction.outputDir,name),JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
