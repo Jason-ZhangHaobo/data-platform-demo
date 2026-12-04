@@ -22,6 +22,7 @@ import {invitedBatchPages,invitedBatchApplications} from './invited-batch-consum
 import {createAgentConsumptionWake,readAgentConsumptionReceipt,savedBatchConsumptionRequests} from './agent-consumption-wake.mjs';
 import {agentConsumptionPath,readAgentConsumption} from './agent-consumption-request.mjs';
 import {bindServicePlanProposal} from './service-plan-proposal.mjs';
+import {reviewedFundDeliveryReceipt} from './reviewed-fund-service-draft.mjs';
 const uuid="[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const fail=(status,message,code="PRIVATE_SERVICE_ACCESS_DENIED")=>Object.assign(new Error(message),{status,code});
 
@@ -36,6 +37,10 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     persistAdmission:persist});
   const pilot = pilotConfig ? createServicePilotGuard({config:pilotConfig,store,project,source,detail:id=>manager.detail(id),now}) : undefined;
   const actor=req=>{const a=auth.sessionFromHeaders(req.headers);if(!a)throw fail(401,"请先登录受邀账号","AUTHENTICATION_REQUIRED");return a;};
+  function readPlan(id,owner){
+    const plan=agentPlanner.read(id,owner),delivery=reviewedFundDeliveryReceipt({store,project,plan,owner});
+    return delivery?{...plan,delivery}:plan;
+  }
   const manualReleaseOwned=(a,release)=>{
     const bundle=get("delivery_package",release?.packageId),origin=bundle?.manifest?.source,attribution=origin?.attribution;
     if(!release||!bundle)return false;
@@ -413,7 +418,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     const planPath=path.match(new RegExp(`^/api/v2/data-services/agent/plans/(${uuid})(?:/(advance|apply|cancel))?$`));
     if(planPath){
       const id=planPath[1],action=planPath[2];
-      if(method==='GET'&&!action)return {status:200,body:agentPlanner.read(id,owner)};
+      if(method==='GET'&&!action)return {status:200,body:readPlan(id,owner)};
       const b=await readBody(req);
       if(action==='advance'){bodyKeys(b,['expectedVersion','confirmModelRetry']);if(agentConfig?.driver==='OSS_EVENTS'&&!dispatchPlan)throw fail(503,'受控事件驱动未就绪');return {status:agentConfig?.driver==='OSS_EVENTS'?202:200,body:await(dispatchPlan?dispatchPlan(id,owner,b):agentPlanner.advance(id,owner,b))};}
       if(action==='apply'){bodyKeys(b,['proposalHash']);return {status:200,body:await agentPlanner.apply(id,owner,b.proposalHash)};}
@@ -493,5 +498,6 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     }
     throw fail(404,"接口不存在");
   }
-  return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob,readDraftRequest,readSwitchRequest};
+  return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob,readDraftRequest,readSwitchRequest,
+    readSavedPlan:(req,id)=>readPlan(id,actor(req).user.id)};
 }

@@ -13,6 +13,8 @@
 
 进入另行获准的基金消费窗口时，配置可用 `reviewedFundDraft` 指定原方案编号与摘要、原服务编号、版本编号和配置摘要。核对通过后，沿两个已发布的固定 DAPI 对原 XAPI 进行测试和发布。短期应用固定授权原金额 DAPI 与同一 XAPI 版本，提前关窗也会拒绝新的调用。撤销和关窗后的只读回执沿原批次保存。
 
+回到原规划链接，所属人可以核对同一基金 XAPI 的交付回执。即使关闭私有数据服务，已启用的只读入口仍按原规划编号读取。回执显示原版本、测试返回组数、结果摘要、发布时间及原版本是否已退役。测试摘要与原版本不一致时显示待核对。这里读回既有测试，刷新不会继续推进规划。
+
 模型结果未知时，记录 `INTERRUPTED / MODEL_OUTCOME_UNKNOWN`，原次数和预留保留。GET、刷新、重复提交和换控制器都不自动再调用。需读取原任务并明确 `confirmModelRetry:true`，且原窗口还有额度，才能再次推进。租约不晚于执行窗口结束；过期响应不恢复执行资格。已过期租约首次推进只标记未知，不顺带重试。
 
 明确发送前失败记录 `MODEL_NOT_SENT`；历史尝试与保守预留仍保留，不把它误称为实际已收费。取消可停止本人原任务的后续推进，不依赖来源健康；取消时已在途的模型可能已收费，其未知预留保留，晚到结果不能覆盖取消或新尝试。来源暂不可用时，本人仍能读取原元数据，`sourceCheck:UNAVAILABLE` 不能用于写入。
@@ -57,7 +59,7 @@
 | 创建 | `POST /data-services/agent/plans`，`{message,sourceBinding}`，UUID `Idempotency-Key` | 只保存待推进任务，同一原请求恢复同一记录 |
 | 查列表 | `GET /data-services/agent/plans`，完整四来源查询 | 仅本人同源持久任务 |
 | 原请求恢复 | `GET /data-services/agent/requests/:requestId` | 只读取，不调用模型 |
-| 查任务 | `GET /data-services/agent/plans/:id` | 状态、尝试、用量、窗口、口径、固定版本与恢复提示；不返回租约令牌 |
+| 查任务 | `GET /data-services/agent/plans/:id` | 状态、尝试、用量、窗口、口径、固定版本与恢复提示。已应用的基金 XAPI 可同时读取原版本交付回执 |
 | 推进 | `POST /data-services/agent/plans/:id/advance`，`{expectedVersion,confirmModelRetry?}` | 一次受控模型边界；陈旧版本、未知结果未确认或额度不足时拒绝 |
 | 应用 | `POST /data-services/agent/plans/:id/apply`，`{proposalHash}` | 只确认该方案摘要对应的原草稿，事务幂等恢复 |
 | 取消 | `POST /data-services/agent/plans/:id/cancel`，空对象或 `sourceBoundOnly:true` | 本人原任务通过串行认证及持久化停止，不删除历史；无需等待模型响应 |
