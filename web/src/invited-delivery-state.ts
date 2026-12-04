@@ -1,4 +1,6 @@
 import {regressionsMatchFamily,validationFamilyForContextId} from './validation-family.ts';
+import {isFundContext} from '../../src/v2/fund-contexts.mjs';
+import {fundContractId} from './service-composition.ts';
 import type {InvitedStartWindow} from './invited-chat-start';
 import type {Workflow} from './agent-workflow-read';
 
@@ -21,7 +23,9 @@ export function invitedRehearsalStatus(workflow:Workflow,requested:boolean){
   const delivery=workflow.delivery, result=workflow.verification;
   if(result?.workerResult==='PENDING')return 'Worker 结果待核对';
   if(delivery?.status==='SUCCEEDED'&&result?.status==='SUCCEEDED'){
-    const family=validationFamilyForContextId(workflow.report.contextId,workflow.report.validationContractId);
+    const {contextId,validationContractId}=workflow.report;
+    const family=contextId&&isFundContext(contextId)&&validationContractId===fundContractId
+      ? {id:fundContractId,contextIds:[contextId]} : validationFamilyForContextId(contextId,validationContractId);
     return workflow.invitedRehearsalEvidence==='VERIFIED' && result.engine==='Apache Spark' && Boolean(result.engineVersion) && result.mainSqlExecuted===true &&
       result.testSqlValidation?.passed && regressionsMatchFamily(result.validation,family)?'演练通过':'演练依据待核对';
   }

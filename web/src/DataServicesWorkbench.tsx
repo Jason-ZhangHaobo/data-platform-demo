@@ -546,12 +546,12 @@ function ActiveDataServicesWorkbench({
     };
     fundPageFlight.current=true;setFundPageConsent(undefined);setBusy('fund-pages');setError('');setNotice('正在核对本批固定接口…');
     try{
-      const {runInvitedFundConsumptionPages}=await import('./invited-consumption-pages');
+      const {runInvitedFundConsumptionPages,fundPaginationNotice}=await import('./invited-consumption-pages');
       assertOpen();
       const result=await runInvitedFundConsumptionPages(api,scope,source,scope.plan.sourceReleaseRunId,assertOpen,
         requestId=>{history.replaceState(history.state,'',agentConsumptionLocation(location.href,requestId));},
         message=>{if(current())setNotice(message);});
-      if(current())setNotice(`分页通过。金额 DAPI ${result.dapiPages} 页、${result.exposures} 条敞口，组合 XAPI ${result.xapiPages} 页、${result.groups} 个组合日期组。应用已撤销，原凭证返回 HTTP 401。`);
+      if(current())setNotice(fundPaginationNotice(result));
     }catch(cause){if(current()){setNotice('');setError(`${(cause as Error).message} 请核对本批原应用和回执。`);}}
     finally{
       fundPageFlight.current=false;

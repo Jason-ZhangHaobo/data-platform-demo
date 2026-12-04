@@ -85,6 +85,8 @@ node bin/shuduo-package.mjs plan delivery-files --digest PACKAGE_SHA256 --schedu
 
 只读模式和受邀开发窗口共用 `GET /api/v2/agent/tasks/:taskId/chat-context`。接口核对当前项目和原创建者，可带 `request_id` 核对原创建请求。CLI 支持 `shuduo agent invited-task-context --id TASK_ID --request-id ORIGINAL_REQUEST_ID`，MCP 工具为 `agent_invited_task_context`。仅有任务编号时可省略请求编号。
 
+对话传入 `include=fund-preparation` 时，已通过核验的原基金任务可返回基金准备请求及四个绑定摘要。浏览器用这份独立来源核对原交付包里的基金归因。省略该参数时沿用原回执格式。
+
 任务状态与独立断言分别展示。任务尚在运行时只显示已经保存的证据。测试执行标明来源；代码摘要、批次或断言无法对应时，界面显示“待核对”。重新读取不提交模型或 Spark 作业，也不推进 Worker。编辑和执行沿用原工作台已有的权限与运行窗口。
 
 ## 有界事件后台：代码开发阶段

@@ -214,7 +214,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     </>}
     {consumptionSource&&access.consumptionSupported&&!readError&&monitor?.complete&&monitor.pair&&<Suspense fallback={<p role="status">正在打开批次接口记录…</p>}>
       <InvitedBatchConsumption key={consumptionSource.releaseId} api={api} source={consumptionSource} access={access}
-        verified={verified&&!reading&&!busy} fund={source.contextId.startsWith('fund-')} batchIds={[monitor.pair.firstBatchId,monitor.pair.secondBatchId]}/>
+        verified={verified&&!reading&&!busy} fund={Boolean(release?.fundBusinessDate)} batchIds={[monitor.pair.firstBatchId,monitor.pair.secondBatchId]}/>
     </Suspense>}
     {review&&!release&&activeWindow()&&review.preflight.approvalRequestId&&<>
       <AgentPublicationReview cloud packageDigest={packageDigest} revisionId={revisionId} runId={runId} verificationId={verificationId}

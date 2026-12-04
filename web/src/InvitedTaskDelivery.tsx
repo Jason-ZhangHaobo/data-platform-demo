@@ -2,6 +2,7 @@ import {lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react
 import {Download,Package,RefreshCw} from 'lucide-react';
 import {invitedTaskDeliveryPath,invitedTaskDeliveryRequestId} from '../../src/v2/invited-task-delivery.mjs';
 import type {CalendarSelection} from '../../src/v2/trading-calendar-client.mjs';
+import type {FundExecutionBinding} from '../../src/v2/fund-preparation-client.mjs';
 import {checkedAgentWorkflow,exactDeliveryAdvance,type Delivery,type Workflow} from './agent-workflow-read';
 import {DeliveryFilePreview} from './DeliveryFilePreview';
 import {requestTextDownload} from './EvidenceDownload';
@@ -14,7 +15,7 @@ const InvitedTaskPublication=lazy(()=>import('./InvitedTaskPublication'));
 
 type Source=InvitedEditorSource & {runId:string};
 type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
-type Props={source:Source;api:Api;verified:boolean;testSource:boolean;access:InvitedStartWindow};
+type Props={source:Source;api:Api;verified:boolean;testSource:boolean;access:InvitedStartWindow;fundPreparation?:FundExecutionBinding};
 type Receipt={workflow:Workflow;requestId:string;requestFound:boolean;calendar?:CalendarSelection};
 const idPattern=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -25,7 +26,7 @@ function deliveryIdFrom(receipt:Delivery,source:Source){
   return receipt.id;
 }
 
-export default function InvitedTaskDelivery({source,api,access,verified,testSource}:Props){
+export default function InvitedTaskDelivery({source,api,access,verified,testSource,fundPreparation}:Props){
   const {taskId,contextId,revisionId,revisionHash,runId}=source;
   const selection=useMemo(()=>({taskId,revisionId,revisionHash,runId}),[taskId,revisionId,revisionHash,runId]);
   const [receipt,setReceipt]=useState<Receipt>(),[error,setError]=useState(''),[working,setWorking]=useState(false);
@@ -59,7 +60,7 @@ export default function InvitedTaskDelivery({source,api,access,verified,testSour
       }
       if(!current())return;
       const raw=await api<unknown>(invitedTaskDeliveryPath({...selection,deliveryId}));
-      const workflow=await checkedAgentWorkflow(raw,{taskId,revisionId,runId,contextId,deliveryId,manual:false});
+      const workflow=await checkedAgentWorkflow(raw,{taskId,revisionId,runId,contextId,deliveryId,manual:false,fundPreparation});
       const report=workflow.report;
       if(workflow.publication.scope!=='PRIVATE_CLOUD_TEST'||report.revisionHash!==revisionHash||
         report.revisionId!==revisionId||report.runId!==runId)throw Error('当前交付与所选 SQL 及批次未能对应。');
@@ -78,7 +79,7 @@ export default function InvitedTaskDelivery({source,api,access,verified,testSour
     }catch(cause){
       if(current()){setReceipt(undefined);setError((cause as Error).message);}
     }finally{if(current())setReading(false);}
-  },[api,selection,taskId,revisionId,revisionHash,runId,contextId]);
+  },[api,selection,taskId,revisionId,revisionHash,runId,contextId,fundPreparation]);
   useEffect(()=>{mounted.current=true;void load();return()=>{mounted.current=false;readEpoch.current++;};},[load]);
 
   const workflow=receipt?.workflow,delivery=workflow?.delivery,bundle=workflow?.package,result=workflow?.verification;

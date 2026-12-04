@@ -10,7 +10,8 @@ import {pinInvitedBatch} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import {checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable,matchesInvitedConsumption,
   issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Original,type Source} from './invited-batch-services';
-import {invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages} from './invited-consumption-pages';
+import {fundPaginationNotice,invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages,runInvitedFundConsumptionPages} from './invited-consumption-pages';
+import {fundContractId} from './service-composition';
 
 type Props={api:Api;source:Source;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean};
 type History=ReturnType<typeof checkedBatchConsumption>;
@@ -132,12 +133,17 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
         await issueInvitedApplication(api,scope,source,batchId,assertOpen);
         if(mounted.current)setNotice('测试应用已签发，可以委托 Agent 读取固定版本。');
       }else if(action==='pages'){
-        if(fund||!confirmPages)return;
-        const rows=await runInvitedConsumptionPages(api,scope,source,batchId,assertOpen,
-          key=>history.replaceState(history.state,'',pinInvitedBatch(location.href,source.releaseId,batchIds,batchId,key)),
-          message=>{if(mounted.current)setNotice(message);});
-        if(mounted.current)setNotice('本次核验通过。DAPI 与 XAPI 各 '+invitedPagePlan(rows.length)?.totalPages+' 页、'+rows.length+' 行，均与原批结果一致。'+
-          rows.slice(0,5).map(row=>row.clientId+(row.assets?' 口径内资产 '+row.assets+' 元':'')).join('，')+(rows.length>5?'（前五行）':'')+'。应用已撤销，旧凭证返回 HTTP 401（TOKEN_INVALID）。');
+        if(!confirmPages)return;
+        const pinRequest=(key:string)=>history.replaceState(history.state,'',pinInvitedBatch(location.href,source.releaseId,batchIds,batchId,key));
+        const showProgress=(message:string)=>{if(mounted.current)setNotice(message);};
+        if(fund){
+          const result=await runInvitedFundConsumptionPages(api,scope,source,batchId,assertOpen,pinRequest,showProgress);
+          showProgress(fundPaginationNotice(result));
+        }else{
+          const rows=await runInvitedConsumptionPages(api,scope,source,batchId,assertOpen,pinRequest,showProgress);
+          showProgress('本次核验通过。DAPI 与 XAPI 各 '+invitedPagePlan(rows.length)?.totalPages+' 页、'+rows.length+' 行，均与原批结果一致。'+
+            rows.slice(0,5).map(row=>row.clientId+(row.assets?' 口径内资产 '+row.assets+' 元':'')).join('，')+(rows.length>5?'（前五行）':'')+'。应用已撤销，旧凭证返回 HTTP 401（TOKEN_INVALID）。');
+        }
       }else{
         const fresh=await readInvitedServiceCatalog(api,scope,source,batchId);
         if(!confirmRevoke||!target||!fresh.grantCurrent||target.application.id!==fresh.target?.application.id||!active(fresh.target))
@@ -150,7 +156,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
   }
   const pin=new URL(location.href).searchParams.get('invited_consume_request')??undefined;
   const currentOriginal=target?record?.originals.find(o=>o.applicationId===target.application.id):undefined;
-  const selectedOriginal=pin?record?.originals.find(o=>o.requestId===pin):currentOriginal??record?.originals[0];
+  const selectedOriginal=pin?record?.originals.find(o=>o.requestId===pin):target?currentOriginal:record?.originals[0];
   const requestId=pin??selectedOriginal?.requestId;
   const {requestId:ignored,...savedInput}=selectedOriginal??{} as Original;
   const sameTarget=!selectedOriginal||target&&target.input.applicationId===selectedOriginal.applicationId&&
@@ -167,6 +173,8 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
   const mayAct=writable&&!reading&&!busy&&!checkingPair;
   const versionsReady=record?.catalog?.services.filter(s=>s.status==='PUBLISHED'&&s.currentVersion?.id===s.publishedVersion?.id).length===3;
   const pages=invitedPagePlan(record?.catalog?.rowCount);
+  const canVerifyPages=pages&&matches&&fund===(scope.plan.outputContractId===fundContractId)&&
+    [scope.plan.dapis[0],scope.plan.xapi].every(service=>service.rateLimitPerMinute>=pages.totalPages+1);
   return <>
     <p className="invited-batch-id">所选批次 <code>{batchId}</code></p>
     <button type="button" className="button" disabled={busy||reading||checkingPair} onClick={refresh}><RefreshCw size={14}/>刷新本批记录</button>
@@ -188,18 +196,19 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
           <p>到期 {new Date(app.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}（北京）{app.revokedAt&&' · 撤销于 '+new Date(app.revokedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京）'}</p></li>)}</ul></>}
       {record.appsTruncated&&<p>已签发应用超过显示上限，以下仅展示已返回的记录。</p>}
       {!writable&&<p>{matches&&!consumptionWindowOpen(scope)?'该批次的消费窗口尚未开放或已到期，可查看已保存记录。':'查看本批历史记录。接口操作需要此批次的有效消费窗口。'}</p>}
-      {matches&&record.catalog&&!target&&writable&&!requestId&&!record.truncated&&<>
+      {matches&&record.catalog&&!target&&writable&&!pin&&!record.truncated&&<>
         {!versionsReady?<><h5>{scope.plan.reviewedFundDraft?'已审阅的基金 XAPI 草稿':'准备冻结计划中的接口'}</h5>
         <p>{scope.plan.reviewedFundDraft?'沿用两个已发布的固定 DAPI。原草稿通过查询测试后发布同一版本。':
           `${scope.plan.dapis.map(s=>s.name).join('、')} 和 ${scope.plan.xapi.name}。查询测试通过后发布固定版本。`}</p>
         <button type="button" className="button" disabled={!mayAct} onClick={()=>void mutate('prepare')}>
           {scope.plan.reviewedFundDraft?'测试并发布原草稿':'准备本批接口'}</button></>:<>
           <h5>测试应用 · {scope.plan.applicationName}</h5>
-          {fund?<p>可委托 Agent 查询同一交易日的基金敞口，核对结果后撤销测试应用。</p>:
-          pages&&[scope.plan.dapis[0],scope.plan.xapi].every(s=>s.rateLimitPerMinute>=pages.totalPages+1)?<>
-            <p>Agent 将读取两个接口各一次。随后使用同一应用查询全部 {pages.total} 行，每个接口 {pages.totalPages} 页，每页上限 {pages.pageSize} 行，并用旧凭证验证撤销结果。</p>
+          {canVerifyPages?<>
+            <p>{fund?'Agent 将按登记交易日查询金额 DAPI 和组合 XAPI。随后以同一应用核对敞口明细和组合日期组的全部分页。':
+              `Agent 将读取两个接口各一次。随后使用同一应用查询全部 ${pages.total} 行，每个接口 ${pages.totalPages} 页，每页上限 ${pages.pageSize} 行，并用旧凭证验证撤销结果。`}</p>
             <label><input type="checkbox" disabled={!mayAct} checked={confirmPages} onChange={event=>setConfirmPages(event.target.checked)}/>同意签发一次、委托 Agent 查询，并在分页核验后撤销授权。</label>
-            <button type="button" className="button primary" disabled={!mayAct||!confirmPages} onClick={()=>void mutate('pages')}>用短期测试应用验证{pages.totalPages===2?'两页':'一页'}并撤销</button>
+            <button type="button" className="button primary" disabled={!mayAct||!confirmPages} onClick={()=>void mutate('pages')}>
+              {fund?'核对基金分页并撤销测试应用':`用短期测试应用验证${pages.totalPages===2?'两页':'一页'}并撤销`}</button>
           </>:<p>分页核验支持 1–100 行，并要求每个接口的限额能覆盖一次签名查询和所有分页请求。</p>}
           <details><summary>仅使用后台委托</summary><p>单独签发后可使用原应用委托 Agent 查询。一次性凭证无法重新领取。</p>
             <button type="button" className="button" disabled={!mayAct} onClick={()=>void mutate('issue')}>仅签发本批测试应用</button></details>

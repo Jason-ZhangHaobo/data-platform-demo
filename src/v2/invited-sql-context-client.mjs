@@ -1,4 +1,5 @@
 import {uuid,digest} from './chat-change-resource.mjs';
+import {isFundContext} from './fund-contexts.mjs';
 
 const requestKey=id=>typeof id==='string' && /^[A-Za-z0-9_-]{1,100}$/.test(id);
 const contextKey=id=>typeof id==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(id);
@@ -8,12 +9,14 @@ const only=(object,fields)=>object!==null && typeof object==='object' && !Array.
   Object.keys(object).every(key=>fields.includes(key));
 const invalid=()=>Error('原任务的身份、代码版本或已存运行回执未能核对，请重新读取该任务。');
 
-export async function readInvitedSqlContext(client,{taskId,requestId}) {
+export async function readInvitedSqlContext(client,{taskId,requestId,includeFundPreparation=false}) {
   if (!uuid(taskId) || (requestId!==undefined && !requestKey(requestId))) throw invalid();
-  const query=requestId===undefined?'':'?'+new URLSearchParams({request_id:requestId});
-  const value=await client.request('/agent/tasks/'+taskId+'/chat-context'+query);
+  const query=new URLSearchParams();
+  if(requestId!==undefined)query.set('request_id',requestId);
+  if(includeFundPreparation)query.set('include','fund-preparation');
+  const value=await client.request('/agent/tasks/'+taskId+'/chat-context'+(query.size?'?'+query:''));
   if (!only(value,['protocol','scope','taskId','contextId','message','taskStatus','taskStage','attemptCount','evidenceState','evidenceSource',
-      'readOnly','fullLifecycleE2E','requestId','revision','run']) ||
+      'readOnly','fullLifecycleE2E','requestId','revision','run','fundPreparation']) ||
       value.protocol!=='shuduo-invited-sql-context/v1' || value.scope!=='INVITED_TASK_READ_ONLY' || value.readOnly!==true ||
       value.fullLifecycleE2E!==false || value.taskId!==taskId || !contextKey(value.contextId) ||
       !text(value.message,2000) || !stage(value.taskStatus) || !stage(value.taskStage) ||
@@ -22,7 +25,11 @@ export async function readInvitedSqlContext(client,{taskId,requestId}) {
       !['STORED_METADATA','TEST_HARNESS','UNCONFIRMED'].includes(value.evidenceSource) ||
       (value.requestId!==undefined && !requestKey(value.requestId)) || (requestId!==undefined && value.requestId!==requestId)) throw invalid();
 
-  const {revision,run}=value;
+  const {revision,run,fundPreparation}=value;
+  const fundDigests=['basisDigest','inputDigest','schemaDigest','assertionDigest'];
+  if(fundPreparation!==undefined && (!includeFundPreparation||!isFundContext(value.contextId)||run?.validation?.state!=='PASSED'||
+    !only(fundPreparation,['requestId',...fundDigests])||!uuid(fundPreparation.requestId)||
+    (value.requestId!==undefined&&value.requestId!==fundPreparation.requestId)||!fundDigests.every(key=>digest(fundPreparation[key]))))throw invalid();
   if (value.evidenceState==='RECORDED' && (!revision || !run || value.evidenceSource==='UNCONFIRMED')) throw invalid();
   if (revision!==undefined) {
     if (!only(revision,['id','hash','sql']) || !uuid(revision.id) || !digest(revision.hash) || !text(revision.sql,20000)) throw invalid();

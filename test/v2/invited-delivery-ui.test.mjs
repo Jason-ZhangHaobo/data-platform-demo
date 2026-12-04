@@ -69,6 +69,16 @@ test('a completed Spark record needs the original signed evidence and the full r
   assert.match(invitedRehearsalStatus({report,verification:{status:'FAILED'}},false),/失败记录待核对/);
 });
 
+test('a fund rehearsal verifies the selected registered case without substituting another trade date',()=>{
+  const contextId='synthetic-fund-lookthrough-next-trading-day',contractId='securities-fund-lookthrough-v1';
+  const workflow={report:{contextId,validationContractId:contractId},delivery:{status:'SUCCEEDED'},invitedRehearsalEvidence:'VERIFIED',
+    verification:{status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,testSqlValidation:{passed:true},
+      validation:{passed:true,contractId,regressions:[{contextId,passed:true}]}}};
+  assert.equal(invitedRehearsalStatus(workflow,false),'演练通过');
+  workflow.verification.validation.regressions[0].contextId='synthetic-fund-lookthrough-t1';
+  assert.equal(invitedRehearsalStatus(workflow,false),'演练依据待核对');
+});
+
 test('a reopened approval keeps its exact version, rehearsal, original window and release through the editor',()=>{
   const webWindow={startsAt:new Date(now-1000).toISOString(),expiresAt:new Date(now+60000).toISOString()};
   const approval={requestId:'approval-'+'b'.repeat(64),reviewDigest:'c'.repeat(64),...webWindow};
