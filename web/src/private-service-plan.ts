@@ -8,12 +8,15 @@ export type ServicePlanningAccess={enabled:boolean;reason?:'BOUNDARY_CHANGED'|'N
 type ServiceBackground={protocol:'shuduo-service-agent-event-driver/v1';taskId:string;status:string;expiresAt?:number;maxEvents?:number;consumedEvents?:number;delivery?:string;state?:string;code?:string;cloudDriverVerified:false;publicationAutomatic?:false;scopeBlocked?:boolean};
 type VersionRef={serviceId:string;versionId:string;configHash:string;fields:string[]};
 type Diagnostic={code:string;phase:string;requestMayHaveBeenSent:boolean;httpStatus?:number;networkCode?:string;elapsedMs:number};
+type FundDelivery={serviceId:string;versionId:string;configHash:string;
+ status:'DRAFT'|'SUPERSEDED'|'TESTED'|'PUBLISHED'|'RETIRED'|'UNVERIFIED';
+ test?:{id:string;groupCount:number;resultHash:string;testedAt:string};publishedAt?:string};
 export type PrivateServicePlan=SourcePlan&{version:number;stage:string;pilotId:string;executionMode:'DURABLE_PRIVATE_SERVICE_AGENT_V1';scope:'PRIVATE_CLOUD_TEST';mode:'LIVE_MODEL';requestId:string;
  sourceBinding:ServicePlanSource;sourceKind:'AGENT'|'MANUAL';sourceAttribution?:'ENGINEER_ASSISTED'|'ENGINEER_AUTHORED';sourceRevisionId:string;sourceRunId:string;
  sourceCheck:'VERIFIED'|'UNAVAILABLE';sourceContext:{id:string;name:string;definition:string;validationContractId:string;metricLabels:Record<string,string>};
  resourceVersions:VersionRef[];selectedVersions?:VersionRef[];proposalHash?:string;requestedModel:string;executionWindow:{startsAt:string;expiresAt:string};maxAttempts:number;requestTokenLimit:number;tokenBudget:number;usedTokens:number;
  attempts:{attempt:number;status:string;model:string;usage:{total_tokens:number;prompt_tokens?:number;completion_tokens?:number};usageEstimated:boolean;startedAt:string;finishedAt?:string;diagnostic?:Diagnostic}[];
- quota:{attemptsUsed:number;attemptLimit:number;usedTokens:number;tokenLimit:number};
+ quota:{attemptsUsed:number;attemptLimit:number;usedTokens:number;tokenLimit:number};delivery?:FundDelivery;
  recovery:{supported:true;driver:'EXPLICIT_ADVANCE'|'OSS_EVENTS';background?:ServiceBackground;backgroundDispatcherVerified:false;confirmationRequired:boolean;modelLeaseExpiresAt?:string;leaseExpired:boolean};};
 const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
 const hash=(v:unknown)=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
@@ -28,10 +31,21 @@ const refValid=(v:unknown,fields:string[]):v is VersionRef=>exact(v,['serviceId'
 const sameRef=(a:VersionRef,b:VersionRef)=>a.serviceId===b.serviceId&&a.versionId===b.versionId&&a.configHash===b.configHash&&JSON.stringify(a.fields)===JSON.stringify(b.fields);
 const allowed=['id','projectId','createdAt','updatedAt','version','message','sourceBinding','sourceContext','sourceKind','sourceAttribution','sourceRevisionId','sourceRunId','resourceVersions','resourcesTruncated','contextHash','requestId','pilotId','executionMode','scope','mode','requestedModel','executionWindow','completionScope','fullLifecycleE2E','agentIndependentE2E','publicDeployed','status','stage','attempts','usedTokens','requestTokenLimit','tokenBudget','maxAttempts','proposal','proposalHash','selectedVersions','explanation','finishedAt','error','errorCode','serviceId','appliedVersionId','appliedConfigHash','sourceCheck','sourceCheckCode','recovery','quota'];
 
+function validFundDelivery(delivery:FundDelivery,plan:PrivateServicePlan) {
+ const published=['PUBLISHED','RETIRED'].includes(delivery?.status),tested=published||delivery?.status==='TESTED';
+ if(plan.sourceContext.validationContractId!==fundServicePlanContractId||plan.status!=='APPLIED'||plan.proposal?.serviceType!=='XAPI'||
+   !exact(delivery,['serviceId','versionId','configHash','status',...(tested?['test']:[]),...(published?['publishedAt']:[])])||
+   !['DRAFT','SUPERSEDED','TESTED','PUBLISHED','RETIRED','UNVERIFIED'].includes(delivery.status)||
+   delivery.serviceId!==plan.serviceId||delivery.versionId!==plan.appliedVersionId||delivery.configHash!==plan.appliedConfigHash)return false;
+ const t=delivery.test;
+ return !tested||Boolean(t&&exact(t,['id','groupCount','resultHash','testedAt'])&&uuid(t.id)&&int(t.groupCount)&&hash(t.resultHash)&&date(t.testedAt)&&
+  (!published||date(delivery.publishedAt)&&Date.parse(delivery.publishedAt)>=Date.parse(t.testedAt)));
+}
+
 export function checkedPrivateServicePlan(value:unknown,source:ServicePlanSource,binding:ServiceSourceBinding):PrivateServicePlan{
  const fail=()=>{throw Error('原私有规划回执不完整或与当前来源不一致；原编号保留，未重复提交。');};
  try{
-  if(!only(value,allowed))fail();const p=value as PrivateServicePlan;
+  if(!only(value,[...allowed,'delivery']))fail();const p=value as PrivateServicePlan;
   if(!uuid(p.id)||!uuid(p.requestId)||!uuid(p.pilotId)||!int(p.version,1)||!sameServicePlanSource(p.sourceBinding,source)||p.scope!=='PRIVATE_CLOUD_TEST'||p.executionMode!=='DURABLE_PRIVATE_SERVICE_AGENT_V1'||p.mode!=='LIVE_MODEL'||
    p.completionScope!=='DATA_SERVICE_DESIGN'||p.fullLifecycleE2E!==false||p.agentIndependentE2E!==false||p.publicDeployed!==false||
    p.sourceKind!==binding.sourceKind||!uuid(p.sourceRevisionId)||!uuid(p.sourceRunId)||p.sourceKind==='MANUAL'&&(p.sourceAttribution!==(binding.manualDeliveryTaskId?'ENGINEER_AUTHORED':'ENGINEER_ASSISTED')||p.sourceRevisionId!==binding.revisionId||p.sourceRunId!==binding.runId)||p.sourceKind==='AGENT'&&p.sourceAttribution!==undefined||
@@ -80,7 +94,8 @@ export function checkedPrivateServicePlan(value:unknown,source:ServicePlanSource
    if(proposal.serviceType==='XAPI'&&(!Array.isArray(proposal.steps)||proposal.steps.length<2||proposal.steps.length>5||new Set(proposal.steps.map(step=>step.alias)).size!==proposal.steps.length||
     p.selectedVersions!.length!==proposal.steps.length||proposal.steps.some(step=>!exact(step,['alias','dapiId','dapiVersionId'])||!/^[a-z][a-z0-9_]{1,29}$/.test(step.alias)||!p.selectedVersions!.some(ref=>ref.serviceId===step.dapiId&&ref.versionId===step.dapiVersionId))))fail();
   }
-  if([p.error,p.explanation].some(v=>v!==undefined&&(typeof v!=='string'||v.length>8000))||p.status==='APPLIED'&&(!uuid(p.serviceId)||!uuid(p.appliedVersionId)||!hash(p.appliedConfigHash)))fail();
+  if([p.error,p.explanation].some(v=>v!==undefined&&(typeof v!=='string'||v.length>8000))||p.status==='APPLIED'&&(!uuid(p.serviceId)||!uuid(p.appliedVersionId)||!hash(p.appliedConfigHash))||
+   p.delivery!==undefined&&!validFundDelivery(p.delivery,p))fail();
   return p;
  }catch{fail();}
  throw Error('规划回执未确认');

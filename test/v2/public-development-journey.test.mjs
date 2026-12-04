@@ -38,6 +38,7 @@ import { agentReviewEvidencePath, publicationHistoryDownloadPath, publicationHis
 import { readPublicationHistoryAttachment } from '../../src/v2/publication-history-file.mjs';
 import { serviceAgentMonth } from '../../src/v2/private-service-agent-policy.mjs';
 import { readServiceAgentContext } from '../../src/v2/service-agent-context-client.mjs';
+import { checkedPrivateServicePlan } from '../../web/src/private-service-plan.ts';
 import { validatePrivateApplicationRequest } from '../../src/v2/private-application.mjs';
 import { signSchedulerTick } from '../../src/v2/scheduler-tick.mjs';
 import { runConsumerAcceptance } from '../../scripts/verify-service-consumer.mjs';
@@ -4474,18 +4475,20 @@ async function assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,cont
     assert.equal(draft.currentVersion.joinKey,'portfolio_id');
     assert.deepEqual(draft.currentVersion.steps,proposal.proposal.steps);
     assert.equal((await call(route+'/'+saved.id+'/apply',{proposalHash:proposal.proposalHash})).value.id,draft.id);
+    const applied=(await call(route+'/'+saved.id)).value;
+    assert.deepEqual(applied.delivery,{serviceId:draft.id,versionId:draft.currentVersion.id,configHash:draft.currentVersion.configHash,status:'DRAFT'});
     await call('/data-services/xapis/'+draft.id+'/publish',{configHash:draft.currentVersion.configHash},403);
     assert.equal(modelCalls,1);
     return {planId:saved.id,proposalHash:proposal.proposalHash,serviceId:draft.id,versionId:draft.currentVersion.id,configHash:draft.currentVersion.configHash};
   }finally{app.server.closeAllConnections();await new Promise(ok=>app.server.close(ok));app.dispose();}
 }
 
-async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,releaseId,batchId,context}){
+async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,releaseId,batchId,context,ownerViewHeaders}){
   delete f.env.V2_FC_PUBLIC_READ_ONLY;
   f.env.V2_PRIVATE_DATA_SERVICES_ENABLED='true';
   await f.restart();
   await f.loginOwner();
-  const path='/data-services/xapis/'+reviewed.serviceId,contractId=context.outputContractId;
+  const path='/data-services/xapis/'+reviewed.serviceId,planPath='/data-services/agent/plans/'+reviewed.planId,contractId=context.outputContractId;
   assert.equal((await f.call(path+'/test',{})).status,403);
   const draft=f.store.get('data_service',reviewed.serviceId,PROJECT),version=f.store.get('data_service_version',reviewed.versionId,PROJECT);
   const children=version.steps.map(step=>f.store.get('data_service_version',step.dapiVersionId,PROJECT));
@@ -4514,6 +4517,9 @@ async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,relea
   assert.equal(tested.status,200,tested.body.message);
   assert.equal(tested.body.test.versionId,reviewed.versionId);
   assert.equal(tested.body.response.pagination.total,2);
+  const testView=(await f.call(planPath)).body.delivery;
+  assert.equal(testView.status,'TESTED');
+  assert.deepEqual(testView.test,{id:tested.body.test.id,groupCount:2,resultHash:tested.body.test.resultHash,testedAt:tested.body.test.createdAt});
   const published=await f.call(path+'/publish',{configHash:reviewed.configHash});
   assert.equal(published.status,200,published.body.message);
   assert.equal(published.body.service.id,reviewed.serviceId);
@@ -4553,6 +4559,29 @@ async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,relea
   assert.equal(evidence.status,200,evidence.body.message);
   assert.equal(evidence.body.applications.find(app=>app.applicationId===applicationId)?.status,'REVOKED');
   assert.equal((await f.call(route+'/'+requestId)).body.state,'COMPLETED');
+  const reopened=await f.call(planPath);
+  assert.equal(reopened.status,200,reopened.body.message);
+  assert.equal((await f.call('/status')).body.dataServices.durableServiceAgentReadEnabled,true);
+  assert.equal((await f.call('/status')).body.dataServices.privateEnabled,false);
+  assert.equal((await f.call(planPath+'/apply',{proposalHash:reviewed.proposalHash})).status,403);
+  const planBinding={sourceKind:'AGENT'};
+  assert.deepEqual(checkedPrivateServicePlan(reopened.body,reopened.body.sourceBinding,planBinding).delivery,
+    {...testView,status:'PUBLISHED',publishedAt:published.body.version.publishedAt});
+  const shifted={...reopened.body,delivery:{...reopened.body.delivery,versionId:randomUUID()}};
+  assert.throws(()=>checkedPrivateServicePlan(shifted,reopened.body.sourceBinding,planBinding),/回执不完整/);
+  const legacy={...reopened.body};
+  delete legacy.delivery;
+  assert.equal(checkedPrivateServicePlan(legacy,reopened.body.sourceBinding,planBinding).status,'APPLIED');
+  assert.equal((await fetch(f.base+planPath)).status,401);
+  assert.equal((await fetch(f.base+planPath,{headers:ownerViewHeaders})).status,403);
+  f.store.update('data_service_test',tested.body.test.id,PROJECT,{configHash:'0'.repeat(64)});
+  assert.deepEqual((await f.call(planPath)).body.delivery,{serviceId:draft.id,versionId:version.id,configHash:version.configHash,status:'UNVERIFIED'});
+  f.store.update('data_service_test',tested.body.test.id,PROJECT,{configHash:version.configHash});
+  f.store.update('data_service',draft.id,PROJECT,{publishedVersionId:null});
+  f.store.update('data_service_version',version.id,PROJECT,{status:'RETIRED'});
+  assert.deepEqual((await f.call(planPath)).body.delivery,{...reopened.body.delivery,status:'RETIRED'});
+  f.store.update('data_service_version',version.id,PROJECT,{status:'PUBLISHED'});
+  f.store.update('data_service',draft.id,PROJECT,{publishedVersionId:version.id});
 }
 
 test('invited fund consumption serves both original batches with pinned and revoked grants',async t=>{
@@ -4807,7 +4836,7 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.deepEqual(f.queueCounts(),queueBefore);
   assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:4});
   const reviewed=await assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,contractId});
-  await assertReviewedFundDraftConsumption(f,{reviewed,created,pack,releaseId,batchId:ids[0],context});
+  await assertReviewedFundDraftConsumption(f,{reviewed,created,pack,releaseId,batchId:ids[0],context,ownerViewHeaders});
   if(reproduction){
     validateDeliveryPackage(pack,pack.digest);
     const save=(name,value)=>writeFileSync(join(reproduction.outputDir,name),JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});

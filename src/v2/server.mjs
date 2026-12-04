@@ -2447,7 +2447,7 @@ export function createV2Server(options = {}) {
             sourceBoundAgentPlansEnabled: sourceBoundServicePlansEnabled,
             sourceBoundAgentContextEnabled: privateDataServicesEnabled,
             durableServiceAgentEnabled: Boolean(serviceAgentAccess),
-            durableServiceAgentReadEnabled: privateDataServicesEnabled,
+            durableServiceAgentReadEnabled: privateDataServicesEnabled || savedServiceEvidenceEnabled,
             scope: privateDataServicesEnabled ? "PRIVATE_CLOUD_TEST" : "LOCAL_TEST_ONLY",
             ...(mayReadAdminStatus ? {serviceCount:dataServices.list().length} : {}),
             businessDriver: options.stateCoordinator
@@ -2573,6 +2573,10 @@ export function createV2Server(options = {}) {
         return json(res, 200, await cloudReadiness());
       }
       if (privateSmokeEnabled && (path.startsWith("/api/v2/data-services/") || path.startsWith("/api/v2/open/"))) {
+        const savedPlan = method==="GET" && !url.search &&
+          path.match(/^\/api\/v2\/data-services\/agent\/plans\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/);
+        if(!privateServices && publicReadOnly && savedServiceEvidenceEnabled && savedPlan)
+          return json(res,200,privateServiceRoutes.readSavedPlan(req,savedPlan[1]));
         const draftRequest = method === "GET" && !url.search && matchServiceDraftRequest(path);
         if (!privateServices && publicReadOnly && savedServiceEvidenceEnabled && draftRequest)
           return json(res,200,privateServiceRoutes.readDraftRequest(req,draftRequest));

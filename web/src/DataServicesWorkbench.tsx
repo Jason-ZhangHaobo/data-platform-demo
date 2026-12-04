@@ -208,7 +208,17 @@ const flowSteps: {
   { Icon: Activity, number: "04", title: "消费", description: "授权、限流与日志" },
 ];
 
-export function DataServicesWorkbench({
+export function DataServicesWorkbench(props:Parameters<typeof ActiveDataServicesWorkbench>[0]&{savedPlanOnly?:boolean}) {
+  if(!props.savedPlanOnly)return <ActiveDataServicesWorkbench {...props}/>;
+  const binding=props.sourceBinding,href=window.location.href,marker=servicePlanMarker(href);
+  if(!binding||binding.scope!=="PRIVATE_CLOUD_TEST"||marker.invalid||!marker.planId)
+    return <p className="workbench-loading">请从原接口规划的完整链接打开交付回执。</p>;
+  return <PrivateServiceAgentStudio api={props.api} binding={binding} readEnabled savedPlanOnly
+    planningEnabled={false} transportEnabled={false} canAct={false} modelConfigured={false}
+    onApplied={async()=>{}} onBusyChange={()=>{}} onRefreshSource={async()=>{}}/>;
+}
+
+function ActiveDataServicesWorkbench({
   api:rawApi,
   canWrite: originalCanWrite,
   privateCloud = false,

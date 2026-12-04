@@ -28,3 +28,30 @@ export function readReviewedFundServiceDraft({ store, project, selection, source
         saved.configHash===child.configHash&&same(saved.fields,child.fields))))return;
   return {service,version,children};
 }
+
+export function reviewedFundDeliveryReceipt({store,project,plan,owner}) {
+  if(plan.status!=="APPLIED"||plan.proposal?.serviceType!=="XAPI"||
+    plan.sourceContext?.validationContractId!==fundDapiContract.id)return;
+  const selection={planId:plan.id,proposalHash:plan.proposalHash,serviceId:plan.serviceId,
+    versionId:plan.appliedVersionId,configHash:plan.appliedConfigHash};
+  const binding={serviceId:selection.serviceId,versionId:selection.versionId,configHash:selection.configHash};
+  const unresolved={...binding,status:"UNVERIFIED"};
+  const draft=readReviewedFundServiceDraft({store,project,selection,owner,sourceBinding:plan.sourceBinding});
+  if(!draft)return unresolved;
+
+  const {service,version}=draft;
+  const matchesTest=test=>test?.status==="PASSED"&&test.serviceId===service.id&&test.versionId===version.id&&
+    test.configHash===version.configHash&&typeof test.resultHash==="string"&&/^[a-f0-9]{64}$/.test(test.resultHash)&&
+    Number.isSafeInteger(test.rowCount)&&test.rowCount>=0&&Number.isFinite(Date.parse(test.createdAt));
+  const projectTest=test=>({id:test.id,groupCount:test.rowCount,resultHash:test.resultHash,testedAt:test.createdAt});
+  const live=service.publishedVersionId===version.id;
+  if(version.status==="DRAFT"&&!live){
+    if(service.currentVersionId!==version.id)return {...binding,status:"SUPERSEDED"};
+    const test=store.list("data_service_test",project).find(matchesTest);
+    return test?{...binding,status:"TESTED",test:projectTest(test)}:{...binding,status:"DRAFT"};
+  }
+  if(version.status!==(live?"PUBLISHED":"RETIRED")||typeof version.testId!=="string")return unresolved;
+  const test=store.get("data_service_test",version.testId,project);
+  if(!matchesTest(test)||!(Date.parse(version.publishedAt)>=Date.parse(test.createdAt)))return unresolved;
+  return {...binding,status:live?"PUBLISHED":"RETIRED",test:projectTest(test),publishedAt:version.publishedAt};
+}
