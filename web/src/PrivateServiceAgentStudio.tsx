@@ -3,7 +3,7 @@ import {Bot,CheckCircle2,Clock3,LoaderCircle,Play,RefreshCw,ShieldCheck,Square} 
 import {createServicePlanSubmission,boundServicePlansPath,servicePlanMarker,servicePlanLocation,servicePlanRecoverySource,readPrivateServiceAgentContext,sameServicePlanSource} from './service-plan-source';
 import type {ServicePlanSource,ServiceAgentContext} from './service-plan-source';
 import type {ServiceSourceBinding} from './service-source-binding';
-import {checkedPrivateServicePlan,servicePlanningWindowOpen,samePlanningWindow,privatePlanStageText} from './private-service-plan';
+import {checkedPrivateServicePlan,servicePlanningWindowOpen,samePlanningWindow,privatePlanStageText,fundServicePlanContractId} from './private-service-plan';
 import type {PrivateServicePlan,ServicePlanningAccess} from './private-service-plan';
 
 type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
@@ -12,10 +12,12 @@ type Props={api:Api;binding:ServiceSourceBinding;verifiedSource?:ServicePlanSour
 const terminal=new Set(['SUCCEEDED','FAILED','CANCELLED','APPLIED']);
 const eventStatusText:Record<string,string>={INACTIVE:'尚未登记',ACTIVE:'已登记',COMPLETED:'本次事件已完成',NEEDS_CONFIRMATION:'等待本人确认',PAUSED:'已暂停',EXPIRED:'事件窗口已到期',CANCELLED:'已停止'};
 const href=()=>typeof window==='undefined'?undefined:window.location.href;
+const holdingsRequest='为当前发布结果规划一个财富顾问客户资产查询接口，保留原有字段口径';
+const fundRequest='把这个基金批次的敞口金额和占比组合成 XAPI，按组合和交易日分组，保留资产类别';
 export function PrivateServiceAgentStudio(props:Props){
  const marker=href()?servicePlanMarker(href()!):{invalid:false as const,requestId:undefined,planId:undefined,batchId:undefined},
   source=props.verifiedSource??servicePlanRecoverySource(props.binding,href()),identity=JSON.stringify([props.binding,source??null]);
- const [clock,setClock]=useState(Date.now),[message,setMessage]=useState('为当前发布结果规划一个财富顾问客户资产查询接口，保留原有字段口径'),
+ const [clock,setClock]=useState(Date.now),[message,setMessage]=useState(holdingsRequest),
   [plan,setPlan]=useState<PrivateServicePlan>(),[plans,setPlans]=useState<PrivateServicePlan[]>([]),[historyState,setHistoryState]=useState<'LOADING'|'READY'|'ERROR'>('LOADING'),
   [busy,setBusy]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState(''),[pendingRequest,setPendingRequest]=useState<string|undefined>(marker.invalid?undefined:marker.requestId),
   [pendingAction,setPendingAction]=useState<string>(),[confirmRetry,setConfirmRetry]=useState(false),[reviewed,setReviewed]=useState(false);
@@ -64,6 +66,10 @@ export function PrivateServiceAgentStudio(props:Props){
  }
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;controller.current?.close();callbacks.current.onBusyChange(false);};},[]);
  useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[]);
+ useEffect(()=>{
+  if(contextInfo?.sourceContext.validationContractId===fundServicePlanContractId&&!plan&&!pendingRequest)
+   setMessage(value=>value===holdingsRequest?fundRequest:value);
+ },[contextInfo,plan,pendingRequest]);
  useEffect(()=>{
   if(!props.readEnabled||!source)return;let active=true;const key=identity,selected=source;
   const isCurrent=()=>active&&valid(key);
