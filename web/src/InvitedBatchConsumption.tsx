@@ -17,6 +17,8 @@ type History=ReturnType<typeof checkedBatchConsumption>;
 type Catalog=Awaited<ReturnType<typeof readInvitedServiceCatalog>>;
 type RecordState={proof:History;originals:Original[];truncated:boolean;applications:ReturnType<typeof checkedInvitedApplications>;appsTruncated:boolean;catalog?:Catalog};
 const active=(app:Catalog['target'])=>app&&serviceApplicationStatus(app.application)==='ACTIVE';
+const evidencePath=(source:Source,batchId:string,versionHistory:boolean)=>serviceEvidencePath(source)+
+  '&release_batch_id='+encodeURIComponent(batchId)+(versionHistory?'&version_history=original':'');
 type PaginationStatus=ReturnType<typeof invitedPaginationStatus>;
 const paginationLabels:Record<PaginationStatus,string>={
   COMPLETE:'分页通过 · 应用已撤销',
@@ -50,8 +52,8 @@ export default function InvitedBatchConsumption(props:Props){
     for(const id of batchIds){
       if(!alive.current)return;
       try{
-        const raw=await api(serviceEvidencePath(source)+'&release_batch_id='+id);
-        result.push(invitedPaginationStatus(checkedBatchConsumption(raw,source,id)));
+        const raw=await api(evidencePath(source,id,true));
+        result.push(invitedPaginationStatus(checkedBatchConsumption(raw,source,id,false,true)));
       }catch{
         result.push('UNCONFIRMED');
       }
@@ -90,6 +92,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
   latest.current={access,verified};
   const matches=matchesInvitedConsumption(scope,source,batchId),target=record?.catalog?.target;
   const writable=verified&&invitedConsumptionWritable(scope,source,batchId,access);
+  const versionHistory=!fund&&!writable;
   function assertOpen(){
     const q=new URL(location.href).searchParams;
     if(!mounted.current||!latest.current.verified||!invitedConsumptionWritable(latest.current.access.consumptionScope,source,batchId,latest.current.access)||
@@ -101,19 +104,19 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
     setReading(true);setError('');
     const current=()=>mounted.current&&epoch.current===stamp;
     try{
-      const raw=await api<History & {agentConsumptionRequests?:unknown;agentConsumptionRequestsTruncated?:boolean;applications?:unknown;applicationsTruncated?:boolean}>(serviceEvidencePath(source)+'&release_batch_id='+batchId);
-      const proof=checkedBatchConsumption(raw,source,batchId,fund);
+      const raw=await api<History & {agentConsumptionRequests?:unknown;agentConsumptionRequestsTruncated?:boolean;applications?:unknown;applicationsTruncated?:boolean}>(evidencePath(source,batchId,versionHistory));
+      const proof=checkedBatchConsumption(raw,source,batchId,fund,versionHistory);
       const originals=invitedConsumptionRequests(raw.agentConsumptionRequests??[],source,batchId);
       const applications=checkedInvitedApplications(raw.applications??[],proof.services.map(s=>s.serviceId),proof.truncated);
       let catalog:Catalog|undefined;
-      if(raw.agentConsumptionRequests!==undefined&&matches){
+      if(raw.agentConsumptionRequests!==undefined&&matches&&!versionHistory){
         try{catalog=await readInvitedServiceCatalog(api,scope,source,batchId);}
         catch(cause){if(current())setError('已保存的消费记录可查看。当前操作范围暂未核实。'+(cause as Error).message);}
       }
       if(current())setRecord({proof,originals,catalog,applications,appsTruncated:raw.applicationsTruncated===true,truncated:raw.agentConsumptionRequestsTruncated===true});
     }catch(cause){if(current()){setRecord(undefined);setError((cause as Error).message);}}
     finally{if(current())setReading(false);}
-  },[api,source,batchId,fund,matches,scope]);
+  },[api,source,batchId,fund,matches,scope,versionHistory]);
   useEffect(()=>{mounted.current=true;void load();return()=>{mounted.current=false;epoch.current++;};},[load,observed]);
   const refresh=()=>{clearOverview();setObserved(v=>v+1);};
   useEffect(()=>()=>onWorking(false),[onWorking]);
@@ -175,7 +178,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
       {record.proof.truncated&&<p>仅展示已读取的记录，仍有接口待核对。</p>}
       {record.truncated&&<p>原委托数量超过显示上限，可使用保存的原请求链接核对。</p>}
       {record.proof.services.length?<ul className="invited-service-records">{record.proof.services.map(s=><li key={s.serviceId+':'+s.versionId}>
-        <strong>{s.serviceType} · {s.name}</strong><p>版本 <code>{s.versionId}</code></p>
+        <strong>{s.serviceType} · {s.name}</strong><p>版本 <code>{s.versionId}</code>{s.versionStatus==='RETIRED'&&' · 已退役'}</p>
         {s.status==='VERIFIED'&&s.call?.verified?<p>{s.call.coverage==='SINGLE_CUSTOMER'?'单客户授权调用':'已核对调用'} · {s.call.rowCount} 行 · {applicationStatusText(s.call.applicationStatus,true)}</p>:<p>{s.notice}</p>}
         {s.paginationCoverage?<p>分页核对 {s.paginationCoverage.verifiedPages.length} / {s.paginationCoverage.totalPages} 页 · 每页 {s.paginationCoverage.pageSize} 行 · 已核对页码 {s.paginationCoverage.verifiedPages.join('、')||'暂无'}</p>:s.call&&<p>分页记录待核对。</p>}
         {!fund&&<InvitedServiceContract service={s} batchId={batchId}/>}

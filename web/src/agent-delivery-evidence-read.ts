@@ -149,13 +149,15 @@ export function checkedAgentConsumption(value:unknown,binding:ServiceSourceBindi
  return value as TaskConsumption;
 }
 
-export function checkedBatchConsumption(value:unknown,binding:ServiceSourceBinding,batchId:string,fund=false) {
+export function checkedBatchConsumption(value:unknown,binding:ServiceSourceBinding,batchId:string,fund=false,versionHistory=false) {
  if(!record(value)||value.sourceReleaseRunId!==batchId||
    value.protocol!==(fund?"shuduo-private-fund-agent-consumption/v1":"shuduo-private-task-consumption/v1")||
+   value.versionHistory!==(versionHistory?"original":undefined)||fund&&versionHistory||
    binding.scope!=="PRIVATE_CLOUD_TEST"||binding.sourceKind!=="AGENT")throw invalidConsumption();
  const proof=checkedAgentConsumption(value,binding,[{id:batchId,status:"SUCCEEDED",schedulerTriggered:true}],
-   undefined,fund?{id:"securities-fund-lookthrough-v1",modelMode:"LIVE_MODEL"}:undefined);
- if(proof.services.some(service=>service.sourceRunIds.some(id=>id!==batchId)))throw invalidConsumption();
+   undefined,fund?{id:"securities-fund-lookthrough-v1",modelMode:"LIVE_MODEL"}:undefined,versionHistory);
+ if(proof.services.some(service=>service.sourceRunIds.some(id=>id!==batchId)||
+   versionHistory&&!["PUBLISHED","RETIRED"].includes(service.versionStatus??"")))throw invalidConsumption();
  return proof;
 }
 
