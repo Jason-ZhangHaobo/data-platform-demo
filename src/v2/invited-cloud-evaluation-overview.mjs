@@ -14,6 +14,12 @@ const stages = new Set([
 ]);
 const publicationStages=new Set(["MONITORING_PENDING","MONITORING_UNCONFIRMED","PUBLICATION_FAILURE_UNSETTLED",
   "CONSUMPTION_PENDING","CONSUMPTION_UNCONFIRMED","COMPLETION_RECEIPT_PENDING"]);
+const phaseNames=["requirements","code","sparkDebugging","deliveryFiles","fileRehearsal","publication","schedulingAndMonitoring","authorizedConsumption"];
+const phaseOrigins=new Set(["STRUCTURED_MODEL_RESULT","SIGNED_BACKGROUND_EVENT","OWNER_ADVANCE","PRIVATE_TICK",
+  "MULTIPLE_DRIVERS_RECORDED","OWNER_RECONCILIATION","INVITED_SESSION_CONFIRMATION","SIGNED_PUBLICATION_WAKE",
+  "FC_TIMER_AND_SIGNED_WORKER_RESULT","SIGNED_AGENT_AND_INDEPENDENT_HTTP","AUTHENTICATED_HTTP_CALLER_UNCONFIRMED",
+  "MATCHED_RESULTS_CALLER_UNCONFIRMED","ORIGIN_UNCONFIRMED","EVIDENCE_PENDING"]);
+const autonomousOutcomes=new Set(["VERIFIED","UNCONFIRMED","OWNER_ADVANCE","SETTLED_FAILURE"]);
 export const maxInvitedPublicationAttachmentBytes=64*1024;
 const fail=(status,message)=>Object.assign(Error(message),{status,publicMessage:message});
 
@@ -23,6 +29,23 @@ function readManifest(manifestPath) {
     Object.entries(manifest).some(([key,value])=>!manifestPaths.includes(key)||typeof value!=="string"||!isAbsolute(value)))
     throw fail(409,"本机评测的原检查点未通过核对。");
   return manifest;
+}
+
+function stageEvidence(attribution,outcome) {
+  const {phases,unconfirmedAutonomousStages,executionEvidence,intervention,ownerAdvanceRecorded,approval}=attribution;
+  return {
+    outcome:autonomousOutcomes.has(outcome)?outcome:"PENDING",
+    executionEvidence:["STORED","TEST_HARNESS"].includes(executionEvidence)?executionEvidence:"UNCONFIRMED",
+    intervention:["NO_RESCUE_RECORDED","ENGINEER_RESCUE","BUSINESS_CLARIFICATION","NON_NATIVE_SOURCE"].includes(intervention)
+      ? intervention:"UNCONFIRMED",
+    ownerAdvanceRecorded:ownerAdvanceRecorded===true,
+    approval:approval.status==="RECORDED"?{status:"RECORDED",waitMs:approval.waitMs}:{status:"UNCONFIRMED"},
+    stages:phaseNames.map(phase=>{
+      const known=phaseOrigins.has(phases[phase]);
+      return {phase,origin:known?phases[phase]:"ORIGIN_UNCONFIRMED",
+        matched:known&&!unconfirmedAutonomousStages.includes(phase)};
+    }),
+  };
 }
 
 export async function invitedCloudEvaluationOverview(manifestPath) {
@@ -37,12 +60,20 @@ export async function invitedCloudEvaluationOverview(manifestPath) {
       caseCount:run.expectedCaseCount, verifiedCaseCount:run.verifiedCloudCaseCount,
       directAutonomousSuccesses:run.score.directAutonomousSuccesses,
       directAutonomousCompletionRate:run.score.directAutonomousCompletionRate,
+      directAutonomousProgress:{
+        settled:run.score.directAutonomousSettledCases,
+        unconfirmedCompleted:run.score.unconfirmedAutonomousCloudCases,
+        additionalRequired:run.score.additionalDirectAutonomousSuccessesRequired,
+        highestPossible:run.score.highestPossibleDirectAutonomousSuccesses,
+        reachable:run.score.directAutonomousCountTargetReachable,
+      },
       targetRequired:run.score.requiredSuccesses, targetRate:run.score.targetRate, nextCaseId:run.nextCaseId,
       ...(publicationStages.has(current?.checkpointStage)&&{
         publicationAttachmentCheck:{caseId:current.caseId,maxBytes:maxInvitedPublicationAttachmentBytes}}),
-      cases:run.cases.map(({caseId,status,checkpointStage,monitoringObservation})=>({caseId,
+      cases:run.cases.map(({caseId,status,checkpointStage,monitoringObservation,phaseAttribution,directAutonomousOutcome})=>({caseId,
         status:casesStatuses.has(status)?status:"UNCONFIRMED",
         ...(checkpointStage!==undefined && {stage:stages.has(checkpointStage)?checkpointStage:"UNCONFIRMED"}),
+        ...(phaseAttribution && {stageEvidence:stageEvidence(phaseAttribution,directAutonomousOutcome)}),
         ...(monitoringObservation && {monitoringObservation:{
           observedAt:monitoringObservation.observedAt,
           batches:monitoringObservation.batches.map(({status,stage})=>({status,...(stage ? {stage} : {})})),
