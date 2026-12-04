@@ -13,6 +13,8 @@ import {
 } from "../../src/v2/live-lifecycle-evaluation.mjs";
 import {liveLifecycleOverview} from "../../src/v2/live-lifecycle-overview.mjs";
 import {createLiveLifecycleFixture} from "./fixtures/live-lifecycle-case.mjs";
+import {prepareCloudV3Start} from "../../scripts/start-cloud-v3-case.mjs";
+import {comparePublicationHistoryFile} from "../../src/v2/publication-history-file.mjs";
 
 const v3 = currentLiveLifecycleContract.id;
 const rootFor = t => {
@@ -173,6 +175,75 @@ test("an unavailable offline invited-cloud receipt does not change local counts 
     get(url,{headers:{host:"public.example"}},response=>{response.resume();resolve(response.statusCode);}).on("error",reject);
   });
   assert.equal(outside,403);
+});
+
+test("the loopback attachment check compares only the current original publication and leaves scoring unchanged",async t=>{
+  const root=rootFor(t),store=new MetadataStore(":memory:"),checkpoint=join(root,"pending.json"),manifest=join(root,"manifest.json");
+  prepareCloudV3Start(checkpoint,{baseUrl:"https://fictional.example/api/v2",projectId:"fixture-project"},"a".repeat(40));
+  const saved=JSON.parse(readFileSync(checkpoint,"utf8")),[item]=saved.outcomes;
+  const taskId=randomUUID(),revisionId=randomUUID(),runId=randomUUID(),packageId=randomUUID(),verificationId=randomUUID();
+  const release={id:randomUUID(),scope:"PRIVATE_CLOUD_TEST",sourceKind:"AGENT",sourceAgentTaskId:taskId,
+    sourceRevisionId:revisionId,sourceRunId:runId,sourceCodeHash:"b".repeat(64),packageId,verificationId,
+    packageDigest:"c".repeat(64),reviewDigest:"d".repeat(64),status:"COMPLETED_CLOUD_TEST",health:"HEALTHY",runCount:2};
+  const batches=[randomUUID(),randomUUID()],clock=offset=>new Date(Date.parse(saved.startedAt)+offset*1000).toISOString();
+  Object.assign(item,{taskId,phase:"DELIVERY_PREPARATION",code:{revisionId,runId,revisionHash:release.sourceCodeHash},
+    rehearsal:{id:verificationId,status:"SUCCEEDED"},actions:{agent:{...item.actions.agent,id:taskId,status:"CONFIRMED"},
+      delivery:{id:randomUUID(),packageId,packageDigest:release.packageDigest,status:"CONFIRMED"},
+      publication:{id:release.id,batchIds:batches,verificationId,sourceRunId:runId,packageId,packageDigest:release.packageDigest,
+        reviewDigest:release.reviewDigest,status:"CONFIRMED"}}});
+  writeFileSync(checkpoint,JSON.stringify(saved),{mode:0o600});
+  writeFileSync(manifest,JSON.stringify({checkpoint}),{mode:0o600});
+  const ready={readMode:"SAVED_HISTORY",release,monitoringVerified:true,alerts:[],
+    runs:batches.map((id,index)=>({id,releaseId:release.id,sourceAgentTaskId:taskId,sourceKind:"AGENT",sourceRunId:runId,
+      packageId,packageDigest:release.packageDigest,reviewDigest:release.reviewDigest,sequence:index+1,status:"SUCCEEDED",schedulerTriggered:true,
+      engine:"Apache Spark",mainSqlExecuted:true,testSqlValidation:{passed:true},validation:{passed:true},
+      triggeredAt:clock(index*10+1),finishedAt:clock(index*10+2)})),
+    events:batches.map((releaseRunId,index)=>({id:randomUUID(),type:"BATCH_SUCCEEDED",status:"SUCCEEDED",releaseId:release.id,
+      releaseRunId,packageDigest:release.packageDigest,observedAt:clock(index*10+3)}))};
+  const attachment=JSON.stringify(ready),attachmentPath=join(root,"attachment.json");
+  writeFileSync(attachmentPath,attachment,{mode:0o600});
+  const before=readFileSync(checkpoint,"utf8");
+  const app=createV2Server({root,store,env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"DISABLED",
+    V2_INVITED_CLOUD_EVALUATION_MANIFEST:manifest},runner:()=>assert.fail("local attachment checks do not execute Spark")});
+  await new Promise(resolve=>app.server.listen(0,"127.0.0.1",resolve));
+  t.after(async()=>{app.dispose();app.server.closeAllConnections();await new Promise(resolve=>app.server.close(resolve));store.close();});
+  const origin=`http://127.0.0.1:${app.server.address().port}`, evaluation=origin+"/api/v2/evaluations/live-lifecycle";
+  const overview=async()=>(await (await fetch(evaluation+"/overview")).json()).invitedCloud;
+  const score=await overview();
+  assert.equal(score.verifiedCaseCount,0);
+  assert.deepEqual(score.publicationAttachmentCheck,{caseId:item.caseId,maxBytes:65536});
+  const check=(body,headers={})=>fetch(evaluation+"/check-publication-attachment",{method:"POST",
+    headers:{Origin:origin,"x-shuduo-client":"workbench","Content-Type":"application/json",...headers},body:JSON.stringify(body)});
+  const picked={caseId:item.caseId,attachment},response=await check(picked);
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  const inspected=await response.json(),cli=comparePublicationHistoryFile(checkpoint,attachmentPath);
+  assert.deepEqual(inspected,{caseId:item.caseId,evidenceScope:"OFFLINE_PUBLICATION_COMPARISON",monitoring:cli.monitoring,
+    batches:cli.batches.map(batch=>({...batch,consumption:{status:"NOT_RECORDED"}})),openAlerts:0,authenticatedReadbackRequired:true});
+  assert.equal(inspected.monitoring,"MATCHED");
+  for(const id of [release.id,taskId,runId,packageId,manifest,cli.attachmentSha256])
+    assert.equal(JSON.stringify(inspected).includes(id),false);
+  const swapped=structuredClone(ready);
+  swapped.runs[0].sequence=2;swapped.runs[1].sequence=1;
+  assert.equal((await check({...picked,attachment:JSON.stringify(swapped)})).status,422);
+  const foreign=structuredClone(ready);
+  foreign.release.id=randomUUID();
+  assert.equal((await check({...picked,attachment:JSON.stringify(foreign)})).status,422);
+  const unconfirmed=structuredClone(ready);
+  unconfirmed.release.status="ACTIVE_CLOUD_TEST";unconfirmed.monitoringVerified=false;
+  unconfirmed.runs[1].status="SCHEDULED";unconfirmed.runs[1].schedulerTriggered=false;unconfirmed.events.pop();
+  const pending=await (await check({...picked,attachment:JSON.stringify(unconfirmed)})).json();
+  assert.equal(pending.monitoring,"UNCONFIRMED");
+  assert.equal(pending.batches[1].status,"SCHEDULED");
+  assert.equal((await check({...picked,attachment:"{"})).status,422);
+  assert.equal((await check({...picked,attachment:" ".repeat(65537)})).status,413);
+  assert.equal((await check({...picked,caseId:"v3-fresh--cash-change"})).status,409);
+  assert.equal((await check(picked,{Origin:"http://localhost:5173"})).status,403);
+  assert.equal((await check(picked,{Cookie:"shuduo_session=expired-test-session"})).status,403);
+  assert.equal((await check(picked,{Authorization:"Bearer fictional-only"})).status,403);
+  assert.deepEqual(await overview(),score);
+  assert.equal(readFileSync(checkpoint,"utf8"),before);
+  assert.deepEqual(readdirSync(root).sort(),[".v2-artifacts","attachment.json","manifest.json","pending.json"]);
 });
 
 test("reported success with synthetic or incomplete evidence never becomes a recorded pass", t => {

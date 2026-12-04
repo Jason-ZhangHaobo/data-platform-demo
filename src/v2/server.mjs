@@ -222,7 +222,7 @@ import {
 } from "./budget.mjs";
 import { verifyLifecycleReport } from "./lifecycle-evaluation.mjs";
 import {liveLifecycleOverview} from "./live-lifecycle-overview.mjs";
-import {invitedCloudEvaluationOverview} from "./invited-cloud-evaluation-overview.mjs";
+import {inspectInvitedPublicationAttachment,invitedCloudEvaluationOverview,maxInvitedPublicationAttachmentBytes} from "./invited-cloud-evaluation-overview.mjs";
 import {rollbackWriteRecords} from "./rollback-write-records.mjs";
 import {isAssetAgentRequestId} from "./asset-agent-request.mjs";
 import {liveExecutionSnapshot} from "./live-lifecycle-execution.mjs";
@@ -1770,13 +1770,13 @@ export function createV2Server(options = {}) {
       finishedAt: new Date().toISOString(),
     });
   };
-  const readJsonBody = async (req) => {
+  const readJsonBody = async (req,maxBytes=100000) => {
     if (!String(req.headers["content-type"]).startsWith("application/json"))
       throw fail(415, "使用 JSON 提交");
     let body = "";
     for await (const chunk of req) {
       body += chunk;
-      if (Buffer.byteLength(body) > 100000) throw fail(413, "请求内容过大");
+      if (Buffer.byteLength(body) > maxBytes) throw fail(413, "请求内容过大");
     }
     let parsed;
     try {
@@ -4305,6 +4305,16 @@ export function createV2Server(options = {}) {
           }
           return json(res, 200, get("ops_agent_diagnosis", task.id));
         }
+      }
+      if(method==="POST" && path==="/api/v2/evaluations/live-lifecycle/check-publication-attachment"){
+        const manifest=env.V2_INVITED_CLOUD_EVALUATION_MANIFEST;
+        if(!local||options.ingress||!isLoopbackRequest(req)||workspaceReadActor(req)!=="local-engineer"||
+          req.headers.origin!==new URL("http://"+req.headers.host).origin)
+          throw fail(403,"原两批回执仅可在同源本机运维工作台核对");
+        if(url.search||!manifest)throw fail(409,"当前工作台未配置原评测检查点");
+        const {parsed}=await readJsonBody(req,6*maxInvitedPublicationAttachmentBytes+256);
+        const result=await inspectInvitedPublicationAttachment(manifest,parsed);
+        return json(res,200,result,{"Cache-Control":"no-store"});
       }
       if (method === "GET" && path === "/api/v2/evaluations/live-lifecycle/overview") {
         if (!local || options.ingress || !isLoopbackRequest(req))

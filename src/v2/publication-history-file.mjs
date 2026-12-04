@@ -79,6 +79,13 @@ function compareFundAgentConsumption(value,runs,external,invalid) {
 
 export function comparePublicationHistoryFile(checkpointPath, historyPath) {
   const { item } = cloudV3CheckpointCase(readCheckpoint(checkpointPath, { privateFile: true }).state);
+  let file;
+  try { file = readCheckpoint(historyPath); }
+  catch { stop("请选择可读取的原发布监控 JSON 附件"); }
+  return comparePublicationHistoryAttachment(item,file);
+}
+
+export function comparePublicationHistoryAttachment(item,{state,text}) {
   const publication = item.actions?.publication;
   const invalid = () => stop("附件与原发布、批次或已保存监控不一致，请核对同一发布的原回执");
   if (publication?.status !== "CONFIRMED" || !Array.isArray(publication.batchIds) || publication.batchIds.length !== 2 ||
@@ -88,17 +95,14 @@ export function comparePublicationHistoryFile(checkpointPath, historyPath) {
       ![item.code.revisionHash, publication.packageDigest, publication.reviewDigest].every(digest))
     stop("原检查点尚未绑定已确认发布、代码版本和两个批次");
 
-  let file;
-  try { file = readCheckpoint(historyPath); }
-  catch { stop("请选择可读取的原发布监控 JSON 附件"); }
   const source = { id: publication.id, sourceAgentTaskId: item.taskId, sourceRevisionId: item.code.revisionId,
     sourceCodeHash: item.code.revisionHash, packageId: publication.packageId, packageDigest: publication.packageDigest,
     reviewDigest: publication.reviewDigest, sourceRunId: publication.sourceRunId, verificationId: publication.verificationId,
     scope: "PRIVATE_CLOUD_TEST", sourceKind: "AGENT", runCount: 2 };
   return {
     scope: "OFFLINE_ATTACHMENT_COMPARISON",
-    attachmentSha256: createHash("sha256").update(file.text).digest("hex"),
-    ...compareHistory(file.state,source,publication,item.consumption,invalid),
+    attachmentSha256: createHash("sha256").update(text).digest("hex"),
+    ...compareHistory(state,source,publication,item.consumption,invalid),
     authenticatedReadbackRequired: true,
   };
 }
