@@ -1,5 +1,5 @@
 import {Fragment, useEffect, useRef, useState} from "react";
-import {RefreshCw} from "lucide-react";
+import {FileUp,RefreshCw} from "lucide-react";
 
 type Execution = {
   state: "RECORDED" | "UNCONFIRMED";
@@ -40,11 +40,12 @@ type Overview = {
   invitedCloud?: {status:"UNCONFIRMED"} | {
     status:"VERIFIED"; caseCount:number; verifiedCaseCount:number; directAutonomousSuccesses:number;
     directAutonomousCompletionRate:number|null; targetRequired:number; targetRate:number; nextCaseId:string|null;
+    publicationAttachmentCheck?:{caseId:string;maxBytes:number};
     cases:{caseId:string;status:string;stage?:string;
       monitoringObservation?:{observedAt:string;batches:{status:string;stage?:string}[]}}[];
   };
 };
-type Api = <T>(path: string) => Promise<T>;
+type Api = <T>(path: string,body?:unknown) => Promise<T>;
 
 const statuses: Record<string, string> = {
   NOT_RUN:"未执行", OUTSIDE_RUN:"未纳入本轮", RUNNING:"已进入执行",
@@ -81,8 +82,59 @@ const observedBatchStatus: Record<string,string> = {
   SUBMITTING:"提交待确认", WAITING_FOR_WORKER_RESULT:"等待 Worker 结果",
   WORKER_RESULT_UNCONFIRMED:"结果待核对", UNCONFIRMED:"运行阶段待确认",
 };
+type PublicationAttachmentResult={
+  caseId:string;evidenceScope:string;authenticatedReadbackRequired:boolean;
+  monitoring:"MATCHED"|"NEEDS_ATTENTION"|"UNCONFIRMED";openAlerts:number;
+  batches:{sequence:number;status:string;schedulerTriggered:boolean;consumption:{status:string;dapiCount?:number;xapiCount?:number}}[];
+};
+const attachmentStatuses={MATCHED:"原两批监控记录一致",NEEDS_ATTENTION:"原批次有失败或未解除告警",UNCONFIRMED:"已对上原发布，监控记录待核对"};
+const consumptionStatuses:Record<string,string>={READ:"附件包含授权调用观察",TRUNCATED:"附件的授权调用记录不完整",
+  UNAVAILABLE:"附件中的授权调用未核实",NOT_RECORDED:"附件未提供授权调用观察"};
 
-function InvitedCloudReceipts({overview}:{overview:Overview}) {
+function PublicationAttachmentCheck({api,caseId,maxBytes}:{api:Api;caseId:string;maxBytes:number}){
+  const fileInput=useRef<HTMLInputElement>(null),pending=useRef(false);
+  const [checking,setChecking]=useState(false),[error,setError]=useState(""),[result,setResult]=useState<PublicationAttachmentResult>();
+  async function check(files:FileList|null) {
+    if(!files?.length||pending.current)return;
+    setError("");setResult(undefined);
+    if(files.length!==1){setError("每次请选择一个原两批 JSON 回执。");return;}
+    const file=files[0];
+    if(!file.size||file.size>maxBytes){setError("请选择非空 JSON 回执，文件大小上限为 64 KiB。");return;}
+    pending.current=true;setChecking(true);
+    try {
+      const attachment=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer());
+      const receipt=await api<PublicationAttachmentResult>("/evaluations/live-lifecycle/check-publication-attachment",{caseId,attachment});
+      if(receipt.caseId!==caseId||receipt.evidenceScope!=="OFFLINE_PUBLICATION_COMPARISON"||
+        receipt.authenticatedReadbackRequired!==true||!Object.hasOwn(attachmentStatuses,receipt.monitoring)||
+        !Array.isArray(receipt.batches)||receipt.batches.length!==2||receipt.batches.some((batch,index)=>batch.sequence!==index+1))
+        throw Error("回执与当前续接案例不一致。");
+      setResult(receipt);
+    } catch (cause) {
+      setError(cause instanceof Error && cause.name!=="TypeError"?cause.message:"回执读取失败。请选择原两批 JSON 文件。");
+    } finally {pending.current=false;setChecking(false);}
+  }
+  return <section className="ops-publication-attachment-v2" aria-label="原两批回执核对"
+    onDragOver={event=>event.preventDefault()} onDrop={event=>{event.preventDefault();void check(event.dataTransfer.files);}}>
+    <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={event=>{
+      void check(event.target.files);event.target.value="";
+    }}/>
+    <div><strong>核对原两批回执</strong><p>选择或拖入已下载的 JSON，按当前案例的原检查点核对。</p></div>
+    <button className="button" type="button" disabled={checking} onClick={()=>fileInput.current?.click()}><FileUp size={15}/>
+      {checking?"正在核对…":"选择 JSON 回执"}
+    </button>
+    {error&&<p role="alert">{error}</p>}
+    {result&&<div className="ops-publication-attachment-result-v2" role="status">
+      <strong>{attachmentStatuses[result.monitoring]}</strong>
+      {result.openAlerts>0&&<p>{result.openAlerts} 条告警待处理</p>}
+      <ul>{result.batches.map(batch=><li key={batch.sequence}>第 {batch.sequence} 批 · {observedBatchStatus[batch.status]??"状态待核对"} ·
+        {" "}{batch.consumption.status==="READ"?`附件所列调用 DAPI ${batch.consumption.dapiCount} 次 / XAPI ${batch.consumption.xapiCount} 次`:
+          (consumptionStatuses[batch.consumption.status]??"授权调用待核对")}</li>)}</ul>
+      <small>此结果是本机附件核对。正式验收仍需从原会话读回证据。</small>
+    </div>}
+  </section>;
+}
+
+function InvitedCloudReceipts({overview,api}:{overview:Overview;api:Api}) {
   const cloud=overview.invitedCloud;
   if (!cloud) return null;
   if (cloud.status==="UNCONFIRMED") return <section aria-label="正式受邀云端回执">
@@ -109,6 +161,8 @@ function InvitedCloudReceipts({overview}:{overview:Overview}) {
         {" · 第 "}{index+1}{" 批 "}{observedBatchStatus[batch.stage ?? batch.status]??"状态待核对"}
       </Fragment>)}
     </p>}
+    {next&&cloud.publicationAttachmentCheck?.caseId===next.caseId&&
+      <PublicationAttachmentCheck key={next.caseId} api={api} {...cloud.publicationAttachmentCheck}/>}
     <details><summary>查看 {cloud.caseCount} 例正式回执状态</summary><div className="ops-live-table-v2">
       <table aria-label="正式受邀云端逐例回执"><thead><tr><th scope="col">案例</th><th scope="col">留存状态</th></tr></thead>
         <tbody>{cloud.cases.map(row=><tr key={row.caseId}><th scope="row">{label(row.caseId)}<small>
@@ -232,7 +286,7 @@ export function LiveLifecycleEvaluationPanel({api}:{api:Api}) {
     {current?.error && <p role="alert">评测记录读取失败。{current.error}
       {selection && <button className="button" onClick={() => setSelection("")}>查看最新记录</button>}</p>}
     {overview && <>
-      <InvitedCloudReceipts overview={overview}/>
+      <InvitedCloudReceipts overview={overview} api={api}/>
       {overview.invitedCloud&&<h4>本机评测记录</h4>}
       <div className="ops-live-summary-v2">
         <div><span>记录核验通过</span><strong>{overview.verifiedCaseCount} / {overview.caseCount}</strong></div>
