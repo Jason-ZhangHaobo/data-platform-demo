@@ -1,4 +1,5 @@
-import {servicePlanSourceBinding,servicePlanSourcePath} from './service-plan-request.mjs';
+import {fundPlanConsumptionPath,servicePlanSourceBinding,servicePlanSourcePath} from './service-plan-request.mjs';
+import {checkedFundPlanConsumption} from './fund-plan-consumption-contract.mjs';
 const uuid=value=>typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
 const scoped=plan=>{
@@ -42,7 +43,7 @@ export async function callServicePlan(client,operation,args){
   if(result.id!==plan.id||result.requestId!==plan.requestId||JSON.stringify(result.sourceBinding)!==JSON.stringify(plan.sourceBinding))throw Error('推进回执尚未对应原任务，请查询原编号，不要重复调用模型');return result;
  }
  const field=operation==='request'?'requestId':'planId';
- if(!['request','detail','apply','cancel'].includes(operation)||!exact(args,[field])||!uuid(args[field]))throw Error('规划操作须指定原任务或请求UUID，不接受执行者与覆盖字段');
+ if(!['request','detail','consumption','apply','cancel'].includes(operation)||!exact(args,[field])||!uuid(args[field]))throw Error('规划操作须指定原任务或请求UUID，不接受执行者与覆盖字段');
  if(operation==='request'){
   const plan=scoped(await client.request('/data-services/agent/requests/'+args.requestId));if(plan.requestId!==args.requestId)throw Error('未取得原请求的规划任务');return plan;
  }
@@ -53,6 +54,7 @@ export async function callServicePlan(client,operation,args){
  const path='/data-services/agent/plans/'+args.planId,plan=scoped(await client.request(path));
  if(plan.id!==args.planId)throw Error('原规划编号不一致');
  if(operation==='detail')return plan;
+ if(operation==='consumption')return checkedFundPlanConsumption(await client.request(fundPlanConsumptionPath(plan.id)),plan);
  if(plan.sourceCheck==='UNAVAILABLE')throw Error('原来源当前未通过复核，只能读取或取消原规划');
  if(!['SUCCEEDED','APPLIED'].includes(plan.status)||!plan.proposal)throw Error('原方案尚未核验通过，不能应用');
  if(plan.scope==='PRIVATE_CLOUD_TEST'&&!/^[a-f0-9]{64}$/.test(plan.proposalHash??''))throw Error('原私有规划摘要尚未确认');

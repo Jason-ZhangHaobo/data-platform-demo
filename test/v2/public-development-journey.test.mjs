@@ -39,6 +39,7 @@ import { readPublicationHistoryAttachment } from '../../src/v2/publication-histo
 import { serviceAgentMonth } from '../../src/v2/private-service-agent-policy.mjs';
 import { readServiceAgentContext } from '../../src/v2/service-agent-context-client.mjs';
 import { checkedPrivateServicePlan } from '../../web/src/private-service-plan.ts';
+import { checkedFundPlanConsumption } from '../../src/v2/fund-plan-consumption-contract.mjs';
 import { validatePrivateApplicationRequest } from '../../src/v2/private-application.mjs';
 import { signSchedulerTick } from '../../src/v2/scheduler-tick.mjs';
 import { runConsumerAcceptance } from '../../scripts/verify-service-consumer.mjs';
@@ -4526,6 +4527,8 @@ async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,relea
   assert.equal(published.body.version.id,reviewed.versionId);
   assert.equal(f.store.list('data_service',PROJECT).length,services);
   assert.equal(f.store.list('data_service_version',PROJECT).length,versions);
+  const consumptionPath=planPath+'/consumption';
+  assert.equal((await f.call(consumptionPath)).body.status,'NO_APPLICATION');
   const amount=children.find(child=>child.fields.includes('exposure_amount'));
   const issued=(await f.call('/data-services/applications',{name:plan.applicationName,serviceIds:[amount.serviceId,draft.id]},randomUUID())).body;
   const applicationId=issued.application.id;
@@ -4535,11 +4538,23 @@ async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,relea
     applicationId,dapiVersionId:amount.id,xapiVersionId:reviewed.versionId},requestId);
   assert.equal(queued.status,202,queued.body.message);
   assert.equal((await f.privateCall(f.wakes.at(-1))).body.state,'COMPLETED');
+  const signedOnly=await f.call(consumptionPath);
+  assert.equal(signedOnly.status,200,signedOnly.body.message);
+  assert.equal(signedOnly.body.applications[0].signed.length,2);
+  assert.ok(signedOnly.body.applications[0].external.every(row=>row.verifiedCallCount===0&&!row.paginationComplete));
   const offered=await fetch(f.base+'/open/xapis/'+draft.slug+'?trade_date='+context.businessDate,{headers:{authorization:'Bearer '+issued.token}});
   assert.equal(offered.status,200);
   const data=await offered.json();
   assert.equal(data.service.versionId,reviewed.versionId);
   assert.equal(data.pagination.total,2);
+  for(const [type,slug,pageSize,total] of [['dapis',specs[children.indexOf(amount)].slug,4,7],['xapis',draft.slug,1,2]]){
+    for(const page of [1,2]){
+      const observed=await fetch(f.base+'/open/'+type+'/'+slug+'?'+new URLSearchParams({trade_date:context.businessDate,page,page_size:pageSize}),
+        {headers:{authorization:'Bearer '+issued.token}});
+      assert.equal(observed.status,200);
+      assert.equal((await observed.json()).pagination.total,total);
+    }
+  }
   delete f.env.V2_FC_PUBLIC_WRITE_SCOPE;
   await f.restart();
   const closed=await fetch(f.base+'/open/xapis/'+draft.slug,{headers:{authorization:'Bearer '+issued.token}});
@@ -4574,12 +4589,33 @@ async function assertReviewedFundDraftConsumption(f,{reviewed,created,pack,relea
   assert.equal(checkedPrivateServicePlan(legacy,reopened.body.sourceBinding,planBinding).status,'APPLIED');
   assert.equal((await fetch(f.base+planPath)).status,401);
   assert.equal((await fetch(f.base+planPath,{headers:ownerViewHeaders})).status,403);
+  assert.equal((await fetch(f.base+consumptionPath)).status,401);
+  assert.equal((await fetch(f.base+consumptionPath,{headers:ownerViewHeaders})).status,403);
+  const consumed=await f.call(consumptionPath);
+  assert.equal(consumed.status,200,consumed.body.message);
+  const summary=checkedFundPlanConsumption(consumed.body,reopened.body);
+  assert.equal(summary.status,'READ');
+  assert.equal(summary.applications.length,1);
+  const [originalApplication]=summary.applications;
+  assert.equal(originalApplication.applicationId,applicationId);
+  assert.equal(originalApplication.status,'REVOKED');
+  assert.deepEqual(originalApplication.signed.map(({type,versionId,rowCount})=>({type,versionId,rowCount})),
+    [{type:'DAPI',versionId:amount.id,rowCount:7},{type:'XAPI',versionId:version.id,rowCount:2}]);
+  assert.deepEqual(originalApplication.external.map(({type,verifiedCallCount,paginationComplete})=>({type,verifiedCallCount,paginationComplete})),
+    [{type:'DAPI',verifiedCallCount:2,paginationComplete:true},{type:'XAPI',verifiedCallCount:3,paginationComplete:true}]);
+  assert.throws(()=>checkedFundPlanConsumption({...summary,xapiVersionId:randomUUID()},reopened.body),/不一致/);
+  const savedApp=f.store.get('service_app',applicationId,PROJECT);
+  f.store.update('service_app',applicationId,PROJECT,{versionGrants:{...savedApp.versionGrants,[draft.id]:randomUUID()}});
+  assert.deepEqual((await f.call(consumptionPath)).body,{...summary,status:'UNVERIFIED',applications:[]});
+  f.store.update('service_app',applicationId,PROJECT,{versionGrants:savedApp.versionGrants});
   f.store.update('data_service_test',tested.body.test.id,PROJECT,{configHash:'0'.repeat(64)});
   assert.deepEqual((await f.call(planPath)).body.delivery,{serviceId:draft.id,versionId:version.id,configHash:version.configHash,status:'UNVERIFIED'});
+  assert.equal((await f.call(consumptionPath)).status,409);
   f.store.update('data_service_test',tested.body.test.id,PROJECT,{configHash:version.configHash});
   f.store.update('data_service',draft.id,PROJECT,{publishedVersionId:null});
   f.store.update('data_service_version',version.id,PROJECT,{status:'RETIRED'});
   assert.deepEqual((await f.call(planPath)).body.delivery,{...reopened.body.delivery,status:'RETIRED'});
+  assert.deepEqual((await f.call(consumptionPath)).body,summary);
   f.store.update('data_service_version',version.id,PROJECT,{status:'PUBLISHED'});
   f.store.update('data_service',draft.id,PROJECT,{publishedVersionId:version.id});
 }

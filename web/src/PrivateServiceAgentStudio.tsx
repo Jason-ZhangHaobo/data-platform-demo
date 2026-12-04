@@ -5,6 +5,7 @@ import type {ServicePlanSource,ServiceAgentContext} from './service-plan-source'
 import type {ServiceSourceBinding} from './service-source-binding';
 import {checkedPrivateServicePlan,servicePlanningWindowOpen,samePlanningWindow,privatePlanStageText,fundServicePlanContractId} from './private-service-plan';
 import type {PrivateServicePlan,ServicePlanningAccess} from './private-service-plan';
+import {FundPlanConsumption} from './FundPlanConsumption';
 
 type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
 type Props={api:Api;binding:ServiceSourceBinding;verifiedSource?:ServicePlanSource;readEnabled:boolean;planningEnabled:boolean;transportEnabled:boolean;canAct:boolean;modelConfigured:boolean;
@@ -169,7 +170,10 @@ export function PrivateServiceAgentStudio(props:Props){
       <details><summary>核对版本摘要</summary><p><code>{plan.delivery.configHash}</code></p>
         {plan.delivery.test&&<><p>测试编号 {plan.delivery.test.id}</p><p>结果摘要 <code>{plan.delivery.test.resultHash}</code></p></>}
       </details>
-    </section>:plan.status==='APPLIED'&&<p className="service-feedback"><CheckCircle2 size={16}/>已创建草稿 {plan.serviceId?.slice(0,8)}。测试、发布和凭证使用独立授权窗口。</p>}</div>}
+    </section>:plan.status==='APPLIED'&&<p className="service-feedback"><CheckCircle2 size={16}/>已创建草稿 {plan.serviceId?.slice(0,8)}。测试、发布和凭证使用独立授权窗口。</p>}
+    {plan.delivery&&['PUBLISHED','RETIRED'].includes(plan.delivery.status)&&
+      <FundPlanConsumption key={plan.id+':'+plan.delivery.versionId} plan={plan} read={path=>props.api(path)}/>}
+   </div>}
    <details><summary>查看尝试与原来源</summary><p>任务 {plan.id} · 请求 {plan.requestId}</p><p>批次 {plan.sourceBinding.sourceReleaseRunId}</p>{plan.attempts.map(a=><p key={a.attempt}>第{a.attempt}次 · {a.status==='MODEL_NOT_SENT'?'发送前停止':a.status==='MODEL_OUTCOME_UNKNOWN'?'结果未知':a.status==='MODEL_IN_FLIGHT'?'调用中':'模型已返回'} · {a.usage.total_tokens} Token{a.usageEstimated?'（保守预留）':''}{a.diagnostic?' · '+a.diagnostic.code:''}</p>)}</details>
   </>:<div className="private-service-empty"><Bot size={26}/>{props.savedPlanOnly?<><h4>{historyState==='ERROR'?'原接口回执待读取':'正在读取原接口回执'}</h4>{historyState==='ERROR'&&marker.planId&&<button className="button" disabled={!!busy} onClick={()=>void readOriginal(marker.planId)}>重新读取原任务</button>}</>:<><h4>{pendingRequest?'正在找回原提交':'规划从一条明确需求开始'}</h4><p>先保存任务，再明确开始。窗口与来源不满足时不会调用模型。</p>{historyState==='LOADING'&&source&&<small>正在读取此来源的本人记录…</small>}</>}</div>}</div></div>
   {(error||notice)&&<div className={error?'service-feedback error':'service-feedback'} role={error?'alert':'status'}>{error||notice}</div>}

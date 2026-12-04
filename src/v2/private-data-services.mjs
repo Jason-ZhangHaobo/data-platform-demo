@@ -2,7 +2,7 @@ import { DataServiceManager, serviceHash, serviceVersionConfigValid } from "./da
 import { readPrivateReleaseBatch } from "./private-release-source.mjs";
 import {servicePlanSourceBinding,servicePlanSourceQuery} from './service-plan-request.mjs';
 import {getContext,validationFamilyForContext} from './context.mjs';
-import { privateServiceRoute, privateServiceSourceSelection } from "./private-service-routes.mjs";
+import { matchSavedServicePlanRead, privateServiceRoute, privateServiceSourceSelection } from "./private-service-routes.mjs";
 import { serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
 import { matchServiceDraftRequest, serviceDraftReceipt } from "./service-draft-request.mjs";
 import { privateServiceRecovery } from "./private-service-recovery.mjs";
@@ -23,6 +23,7 @@ import {createAgentConsumptionWake,readAgentConsumptionReceipt,savedBatchConsump
 import {agentConsumptionPath,readAgentConsumption} from './agent-consumption-request.mjs';
 import {bindServicePlanProposal} from './service-plan-proposal.mjs';
 import {reviewedFundDeliveryReceipt} from './reviewed-fund-service-draft.mjs';
+import {reviewedFundConsumption} from './reviewed-fund-consumption.mjs';
 const uuid="[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const fail=(status,message,code="PRIVATE_SERVICE_ACCESS_DENIED")=>Object.assign(new Error(message),{status,code});
 
@@ -271,7 +272,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       const made=serviceType==='DAPI'?manager.createDapi(body):manager.createXapi(body);
       return store.update('data_service',made.id,project,{createdBy:actorId,scope:'PRIVATE_CLOUD_TEST'});
     },draftDetail:(id,actorId)=>service(identity(actorId),id)});
-  async function readTaskEvidence(req, params, verifySavedRelease, {publicationAttachment=false}={}) {
+  async function readTaskEvidence(req, params, verifySavedRelease, {publicationAttachment=false,reviewedSelection}={}) {
     const a = actor(req), owner = a.user.id;
     const selection = privateServiceSourceSelection(params, true);
     if (!selection || (verifySavedRelease && (!selection.taskId || !selection.releaseId)))
@@ -301,11 +302,11 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       if (releases.length !== 1) throw fail(409, "原发布与所选消费来源不一致", "CONSUMPTION_PUBLICATION_UNCONFIRMED");
       verifySavedRelease(taskId, releases[0], owner);
     }
-    const withBatchDelegation=report=>({...report,...invitedBatchApplications({store,project,manager,report,owner,batchId}),
-      ...savedBatchConsumptionRequests(store,project,owner,{taskId,packageDigest,releaseId,sourceReleaseRunId:batchId})});
+    const withBatchDelegation=report=>({...report,...invitedBatchApplications({store,project,manager,report,owner,batchId,reviewedSelection}),
+      ...savedBatchConsumptionRequests(store,project,owner,{taskId,packageDigest,releaseId,sourceReleaseRunId:batchId},reviewedSelection?.applications)});
     if (task.fundPreparation) {
       if (!releaseId || releases.length!==1) throw fail(409,"基金消费须选择原发布和包","FUND_AGENT_CONSUMPTION_UNCONFIRMED");
-      const report=await fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,publicationAttachment,
+      const report=await fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,publicationAttachment,reviewedSelection,
         canReadService:item=>owned(a,item),privateSources:()=>store.list("release_run",project)
           .filter(run=>run.releaseId===releaseId).sort((a,b)=>a.sequence-b.sequence).map(run=>{
             const verified=source(run.id);sourceOwner(a,verified);
@@ -340,6 +341,16 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       if (pages) Object.assign(entry,pages);
     }
     return withBatchDelegation(report);
+  }
+  function readSavedPlan(req,{id,consumption}){
+    const owner=actor(req).user.id,plan=readPlan(id,owner);
+    if(!consumption)return plan;
+    return reviewedFundConsumption({store,project,plan,owner,loadReport:reviewedSelection=>{
+      const source=plan.sourceBinding;
+      const query=new URLSearchParams({agent_task_id:source.taskId,package_digest:source.packageDigest,
+        release_id:source.releaseId,release_batch_id:source.sourceReleaseRunId});
+      return readTaskEvidence(req,query,undefined,{publicationAttachment:true,reviewedSelection});
+    }});
   }
   function readReleaseSources(req, params, verifySavedRelease) {
     const a=actor(req),selection=privateServiceSourceSelection(params);
@@ -415,10 +426,11 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     }
     const planRequest=path.match(new RegExp(`^/api/v2/data-services/agent/requests/(${uuid})$`));
     if(planRequest&&method==='GET')return {status:200,body:agentPlanner.request(planRequest[1],owner)};
+    const savedPlan=method==='GET'&&matchSavedServicePlanRead(path);
+    if(savedPlan)return {status:200,body:await readSavedPlan(req,savedPlan)};
     const planPath=path.match(new RegExp(`^/api/v2/data-services/agent/plans/(${uuid})(?:/(advance|apply|cancel))?$`));
     if(planPath){
       const id=planPath[1],action=planPath[2];
-      if(method==='GET'&&!action)return {status:200,body:readPlan(id,owner)};
       const b=await readBody(req);
       if(action==='advance'){bodyKeys(b,['expectedVersion','confirmModelRetry']);if(agentConfig?.driver==='OSS_EVENTS'&&!dispatchPlan)throw fail(503,'受控事件驱动未就绪');return {status:agentConfig?.driver==='OSS_EVENTS'?202:200,body:await(dispatchPlan?dispatchPlan(id,owner,b):agentPlanner.advance(id,owner,b))};}
       if(action==='apply'){bodyKeys(b,['proposalHash']);return {status:200,body:await agentPlanner.apply(id,owner,b.proposalHash)};}
@@ -499,5 +511,5 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     throw fail(404,"接口不存在");
   }
   return {handle,manager,agentPlanner,readTaskEvidence,readReleaseSources,consumptionWake,readConsumptionJob,readDraftRequest,readSwitchRequest,
-    readSavedPlan:(req,id)=>readPlan(id,actor(req).user.id)};
+    readSavedPlan};
 }

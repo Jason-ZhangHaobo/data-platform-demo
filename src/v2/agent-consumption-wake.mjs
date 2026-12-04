@@ -44,8 +44,9 @@ function originalWake(store,project,actorId,requestId) {
   return wake;
 }
 
-export function savedBatchConsumptionRequests(store,project,actorId,sourceBinding) {
-  const wakes=store.list(kind,project).filter(wake=>wake.binding?.actorId===actorId&&same(wake.binding.sourceBinding,sourceBinding));
+export function savedBatchConsumptionRequests(store,project,actorId,sourceBinding,applicationIds) {
+  const wakes=store.list(kind,project).filter(wake=>wake.binding?.actorId===actorId&&same(wake.binding.sourceBinding,sourceBinding)&&
+    (!applicationIds||applicationIds.has(wake.binding.applicationId)));
   const limit=20;
   const agentConsumptionRequests=wakes.slice(0,limit).map(wake=>{
     const {requestId,sourceBinding,applicationId,dapiVersionId,xapiVersionId}=wake.binding;

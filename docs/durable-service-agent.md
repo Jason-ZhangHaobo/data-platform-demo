@@ -15,6 +15,8 @@
 
 回到原规划链接，所属人可以核对同一基金 XAPI 的交付回执。即使关闭私有数据服务，已启用的只读入口仍按原规划编号读取。回执显示原版本、测试返回组数、结果摘要、发布时间及原版本是否已退役。测试摘要与原版本不一致时显示待核对。这里读回既有测试，刷新不会继续推进规划。
 
+原版本的交付回执提供「核对原授权调用」。工作台沿原规划、原批次及固定金额 DAPI 和 XAPI 版本查找该方案签发的应用，显示应用状态、Agent 签名结果和 HTTP 调用。完整分页须由同一应用和固定版本下的全量 HTTP 页面证明。签名委托另用原结果摘要核对。已撤销应用可以读取原证据。
+
 模型结果未知时，记录 `INTERRUPTED / MODEL_OUTCOME_UNKNOWN`，原次数和预留保留。GET、刷新、重复提交和换控制器都不自动再调用。需读取原任务并明确 `confirmModelRetry:true`，且原窗口还有额度，才能再次推进。租约不晚于执行窗口结束；过期响应不恢复执行资格。已过期租约首次推进只标记未知，不顺带重试。
 
 明确发送前失败记录 `MODEL_NOT_SENT`；历史尝试与保守预留仍保留，不把它误称为实际已收费。取消可停止本人原任务的后续推进，不依赖来源健康；取消时已在途的模型可能已收费，其未知预留保留，晚到结果不能覆盖取消或新尝试。来源暂不可用时，本人仍能读取原元数据，`sourceCheck:UNAVAILABLE` 不能用于写入。
@@ -60,6 +62,7 @@
 | 查列表 | `GET /data-services/agent/plans`，完整四来源查询 | 仅本人同源持久任务 |
 | 原请求恢复 | `GET /data-services/agent/requests/:requestId` | 只读取，不调用模型 |
 | 查任务 | `GET /data-services/agent/plans/:id` | 状态、尝试、用量、窗口、口径、固定版本与恢复提示。已应用的基金 XAPI 可同时读取原版本交付回执 |
+| 查原消费 | `GET /data-services/agent/plans/:id/consumption` | 原基金规划所属人核对固定 DAPI 与 XAPI 的签名委托、HTTP 分页和应用状态 |
 | 推进 | `POST /data-services/agent/plans/:id/advance`，`{expectedVersion,confirmModelRetry?}` | 一次受控模型边界；陈旧版本、未知结果未确认或额度不足时拒绝 |
 | 应用 | `POST /data-services/agent/plans/:id/apply`，`{proposalHash}` | 只确认该方案摘要对应的原草稿，事务幂等恢复 |
 | 取消 | `POST /data-services/agent/plans/:id/cancel`，空对象或 `sourceBoundOnly:true` | 本人原任务通过串行认证及持久化停止，不删除历史；无需等待模型响应 |
@@ -73,6 +76,8 @@ shuduo services advance-plan --id PLAN_UUID --expected-version N --confirm-model
 ```
 
 MCP 对应 `service_agent_plan_advance({planId,expectedVersion,confirmModelRetry?})`，其他操作沿用原工具。客户端先核对原记录和版本，只发送一次推进；应用私有方案时提交当前完整摘要。本机旧规划的自动队列和空对象应用保持兼容，不借新协议扩大其能力。
+
+CLI 使用 `shuduo services plan-consumption --id PLAN_UUID`，MCP 使用 `service_agent_plan_consumption({planId})`。均按原规划核对同一份保存记录。
 
 私有传输需单独启用服务规划路径；旧 `allowDataServices` 不开放模型 POST。公开 HTTPS 保持只读。显式模式返回 `recovery.driver:EXPLICIT_ADVANCE`，事件模式返回 `OSS_EVENTS` 及安全事件进度；均保留 `backgroundDispatcherVerified:false`、`agentIndependentE2E:false`、`publicDeployed:false`，不宣称真实云后台或完整Agent E2E已通过。
 
