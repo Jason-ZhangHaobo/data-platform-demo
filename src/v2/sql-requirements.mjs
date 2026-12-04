@@ -63,7 +63,13 @@ export function verifiedSqlRequirementForRevision(report,task,revision){
 export function holdingsSqlGenerationForRevision(agent,revision){
  const generation=revision?.holdingsSqlGeneration;
  if(agent?.holdingsSqlProtocol===undefined&&generation===undefined)return;
- if(agent?.holdingsSqlProtocol!==holdingsSqlStagesProtocol||agent.mode!=='LIVE_MODEL'||agent.requestBound!==true||
+ const parent=agent?.derivedFrom;
+ const requestScoped=agent?.requestBound===true&&agent.holdingsSqlScope===undefined;
+ const derivedScoped=agent?.holdingsSqlScope==="INVITED_DERIVATION"&&agent.requestBound!==true&&
+  parent?.kind==="REGISTERED_CONTEXT_CHANGE"&&parent.taskId!==agent.id&&parent.contextId!==agent.contextId&&
+  otherHoldingsScope(parent.contextId)&&typeof agent.initialSql==="string"&&hash(agent.initialSql)===parent.revisionHash;
+ if(agent?.holdingsSqlProtocol!==holdingsSqlStagesProtocol||agent.mode!=='LIVE_MODEL'||
+  !(requestScoped||derivedScoped)||
   !otherHoldingsScope(agent.contextId)||revision?.id!==agent.revisionId||revision?.sql!==agent.sql||
   revision?.hash!==generation?.sqlHash||revision?.source!==agent.mode||revision?.author!==agent.submittedBy||
   revision?.contextId!==agent.contextId||!verifiedSqlRequirementForRevision(agent.requirements,agent,revision)||

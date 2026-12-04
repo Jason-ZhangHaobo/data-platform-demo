@@ -463,9 +463,10 @@ export function createV2Server(options = {}) {
     assertDevelopmentExecutionWindow(developmentAccess, options.now?.() ?? Date.now());
   };
   const assertNewSpark = () => rawRunner.assertWriteReady?.();
-  const requestScopedSqlReady=Boolean(!local && privateSmokeEnabled && developmentAccess?.requestDigest &&
+  const invitedSqlReady=Boolean(!local && privateSmokeEnabled && developmentAccess &&
     env.V2_DURABLE_SQL_AGENT_ENABLED==="true" && rawRunner.durable && runnerDescriptor.transport==="PRIVATE_OSS_QUEUE" &&
     runnerDescriptor.healthVerified===true && runnerDescriptor.publicWriteEnabled===true);
+  const requestScopedSqlReady=invitedSqlReady&&Boolean(developmentAccess?.requestDigest);
   const fundPilotReady=requestScopedSqlReady && env.V2_INVITED_FUND_DEVELOPMENT==="true";
   const invitedFundContexts=()=>fundContextIds.map(id=>{
     const {id:contextId,name,businessDate,definition,validationFamily,outputContract,capabilities,tables}=publicContext(id);
@@ -562,7 +563,7 @@ export function createV2Server(options = {}) {
     ? createDurableSqlAgent({ store, project: PROJECT, runner: durableDevelopment, generator,
       persist: persistDevelopment, getContext, contextIds, contractId: validationContractId, resolveValidationFamily:validationFamilyForContext,
       fundSqlStages: fundPilotReady && env.V2_INVITED_FUND_SQL_STAGES === "true",
-      invitedHoldingsSqlStages: requestScopedSqlReady && env.V2_INVITED_HOLDINGS_SQL_STAGES === "true",
+      invitedHoldingsSqlStages: invitedSqlReady && env.V2_INVITED_HOLDINGS_SQL_STAGES === "true",
       assertModelBudget: () => { assertNewSpark(); budget.assertCanStartModel(); },
       assertRunBudget: () => { assertNewSpark(); budget.assertCanStartRemoteSpark(); },
       assertExecutionScope: assertTargetTask,
@@ -8074,6 +8075,8 @@ export function createV2Server(options = {}) {
             ...(chatSubmission?{chatSubmission}:{}),
             ...(cloudFundRequest ? {fundPreparation,mode} : {}),
             requestBound: ingressChannel === "HTTP" && Boolean(developmentAccess?.requestDigest),
+            invitedBackgroundDerivation:ingressChannel==="HTTP"&&body.background===true&&
+              invitedSqlReady&&!developmentAccess.requestDigest,
             idempotencyKey: text(req.headers["idempotency-key"], 1, 100), ...repair, ...(derivedFrom ? {derivation:body.derivation} : {}),...(repairBasis?{repairComparison:repairBasis.binding}:{}),...(body.assistedContinuation!==undefined?{assistedContinuation:body.assistedContinuation}:{}),...(body.manualContinuation!==undefined?{manualContinuation:body.manualContinuation}:{}),...(body.clarification!==undefined?{clarification:body.clarification}:{}) });
           if(body.background){
             const background=await agentEventDriver.enable(created.id,auth.sessionFromHeaders(req.headers)?.user.id,{expectedVersion:created.version,...backgroundWindow,
