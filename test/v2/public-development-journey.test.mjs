@@ -30,7 +30,7 @@ import { fundLoopbackReproduction, holdingsLoopbackReproduction } from './fixtur
 import { fundContextIds } from '../../src/v2/fund-contexts.mjs';
 import { fundRequirementScope } from '../../src/v2/fund-requirement-contract.mjs';
 import { fundExecutionBody } from '../../src/v2/fund-preparation-client.mjs';
-import { sqlRequirementBasis } from '../../src/v2/sql-requirements.mjs';
+import { holdingsSqlGenerationForRevision, sqlRequirementBasis } from '../../src/v2/sql-requirements.mjs';
 import { sqlLineageSchemaHash } from '../../src/v2/sql-column-lineage.mjs';
 import { compileHoldingsRows, holdingsSqlStagesProtocol } from '../../src/v2/holdings-sql-stages.mjs';
 import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
@@ -5216,7 +5216,9 @@ test('expired Worker readiness settles original Agent development, then resumes 
 
 test('a derived scope rehearses only its new package under explicit background consent',async t=>{
   for(const exactWindow of [false,true]) await t.test(exactWindow?'saved task in exact window':'ordinary creation',async t=>{
-    const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true});
+    const projection='SELECT position_id, client_id, security_code, market_value FROM authorized_positions';
+    const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,
+      holdingsRowsFixture:projection});
     const owner=(await f.call('/auth/session')).body.user.id,source=seedContextDerivation(f.store,PROJECT,{actorId:owner});
     const [parent,revision,run]=[source.task,source.revision,source.run].map((item,i)=>f.store.get(['agent','revision','run'][i],item.id,PROJECT));
     const definition=liveLifecyclePlan(11,{contractId:currentLiveLifecycleContract.id}).selectedCases.at(-1),key=randomUUID();
@@ -5225,6 +5227,7 @@ test('a derived scope rehearses only its new package under explicit background c
     f.later(start-f.now());
     f.env.V2_PUBLIC_DEVELOPMENT_STARTS_AT=new Date(start).toISOString();
     f.env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT=new Date(start+3600000).toISOString();
+    f.env.V2_INVITED_HOLDINGS_SQL_STAGES='true';
     if(exactWindow)f.env.V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST=developmentRequestDigest(sha256(key),sha256(JSON.stringify(body)));
     await f.restart();
     const delegated={...body,background:true,rehearseFiles:true};
@@ -5232,11 +5235,14 @@ test('a derived scope rehearses only its new package under explicit background c
     else {
       assert.equal((await f.call('/agent/tasks',{...delegated,background:false},key)).status,422);
       assert.equal((await f.call('/agent/tasks',{...delegated,sql:'SELECT 0'},key)).body.code,'AGENT_CONTEXT_SOURCE_INVALID');
+      assert.equal((await f.call('/agent/tasks',{...delegated,holdingsSqlScope:'INVITED_DERIVATION'},key)).status,422);
     }
     assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
     const created=await f.call('/agent/tasks',exactWindow?body:delegated,key);
     assert.equal(created.status,202,created.body.message);
     assert.equal(created.body.requestBound,exactWindow||undefined);
+    assert.equal(created.body.holdingsSqlProtocol,holdingsSqlStagesProtocol);
+    assert.equal(created.body.holdingsSqlScope,exactWindow?undefined:'INVITED_DERIVATION');
     const taskPath='/agent/tasks/'+created.body.id;
     if(exactWindow){
       const grant=await f.call(taskPath+'/background',{expectedVersion:created.body.version,prepareFiles:true,rehearseFiles:true});
@@ -5248,6 +5254,7 @@ test('a derived scope rehearses only its new package under explicit background c
       assert.equal((await f.call('/agent/tasks',{...body,background:true},key)).status,409);
     }
     assert.equal(f.wakes.length,1);
+    delete f.env.V2_INVITED_HOLDINGS_SQL_STAGES;
     await f.restart();
     const fire=async event=>{
       const response=await f.privateCall(event);
@@ -5257,7 +5264,15 @@ test('a derived scope rehearses only its new package under explicit background c
     await fire(f.wakes[0]);await fire(f.wakes[1]);
     const waiting=f.store.get('agent',created.body.id,PROJECT);
     assert.notEqual(waiting.runId,run.id);
+    if(!exactWindow){
+      const childRevision=f.store.get('revision',waiting.revisionId,PROJECT);
+      assert.throws(()=>holdingsSqlGenerationForRevision({...waiting,holdingsSqlScope:undefined},childRevision),
+        {code:'HOLDINGS_SQL_GENERATION_CHANGED'});
+      assert.throws(()=>holdingsSqlGenerationForRevision({...waiting,derivedFrom:{...waiting.derivedFrom,revisionHash:'0'.repeat(64)}},childRevision),
+        {code:'HOLDINGS_SQL_GENERATION_CHANGED'});
+    }
     const job=f.store.get('run',waiting.runId,PROJECT).remoteSubmission.prepared;
+    assert.equal(JSON.parse(job.job.body).sql,compileHoldingsRows(projection,{stockOnly:true}));
     const family=validationFamilyForContext(definition.contextId);
     const result={status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,durationMs:100,
       rows:getContext(definition.contextId).expected,validation:{passed:true,contractId:family.id,
@@ -5272,6 +5287,8 @@ test('a derived scope rehearses only its new package under explicit background c
     assert.deepEqual(bundle.manifest.source.derivation,waiting.derivedFrom);
     assert.equal(bundle.manifest.source.runId,waiting.runId);
     assert.equal(bundle.manifest.source.revisionId,waiting.revisionId);
+    assert.equal(bundle.manifest.source.holdingsCompilation.positionRowsSql,projection);
+    assert.equal(bundle.files['main.sql'],compileHoldingsRows(projection,{stockOnly:true}));
     assert.equal(Object.keys(bundle.files).length,8);
     f.complete(rehearsal,{...result,testSqlValidation:{passed:true,sqlHash:sha256(bundle.files['tests.sql'])}});
     assert.equal((await fire(f.resultEvent(rehearsal.resultKey))).state,'REHEARSAL_SETTLED');
