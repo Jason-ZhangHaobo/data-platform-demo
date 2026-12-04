@@ -75,7 +75,7 @@ import { isSyncAssetId, isSyncReportEvidence, syncAssetBatchId, syncAssetView, s
 import { frozenAssetQuality } from "./frozen-asset-quality.mjs";
 import { createPrivateDataServices } from "./private-data-services.mjs";
 import {privateServiceAgentProfile,assertServiceAgentMutation,assertServiceAgentIngress,serviceAgentSession} from './private-service-agent-policy.mjs';
-import { privateServiceSourceSelection } from "./private-service-routes.mjs";
+import { matchSavedServicePlanRead, privateServiceSourceSelection } from "./private-service-routes.mjs";
 import { isServiceGrantRequestId, serviceGrantReceipt, serviceGrantRequestPath } from "./service-grant-request.mjs";
 import { matchServiceDraftRequest, serviceDraftReceipt } from "./service-draft-request.mjs";
 import { publishServiceReviewed, activateServiceReviewed, readReviewedServiceSwitch } from "./service-version-governance.mjs";
@@ -2573,10 +2573,9 @@ export function createV2Server(options = {}) {
         return json(res, 200, await cloudReadiness());
       }
       if (privateSmokeEnabled && (path.startsWith("/api/v2/data-services/") || path.startsWith("/api/v2/open/"))) {
-        const savedPlan = method==="GET" && !url.search &&
-          path.match(/^\/api\/v2\/data-services\/agent\/plans\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/);
+        const savedPlan = method==="GET" && !url.search && matchSavedServicePlanRead(path);
         if(!privateServices && publicReadOnly && savedServiceEvidenceEnabled && savedPlan)
-          return json(res,200,privateServiceRoutes.readSavedPlan(req,savedPlan[1]));
+          return json(res,200,await privateServiceRoutes.readSavedPlan(req,savedPlan));
         const draftRequest = method === "GET" && !url.search && matchServiceDraftRequest(path);
         if (!privateServices && publicReadOnly && savedServiceEvidenceEnabled && draftRequest)
           return json(res,200,privateServiceRoutes.readDraftRequest(req,draftRequest));

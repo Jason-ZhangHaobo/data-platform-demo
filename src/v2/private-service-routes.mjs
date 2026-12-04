@@ -1,6 +1,11 @@
 import {servicePlanSourceQuery} from './service-plan-request.mjs';
 const uuid="[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const digest = /^[a-f0-9]{64}$/;
+const savedPlanPath = new RegExp(`^/api/v2/data-services/agent/plans/(${uuid})(/consumption)?$`);
+export function matchSavedServicePlanRead(path) {
+  const match=savedPlanPath.exec(path);
+  return match?{id:match[1],consumption:Boolean(match[2])}:undefined;
+}
 // Optional source selection is all-or-nothing. Never degrade a malformed exact
 // handoff into the older task-wide discovery request.
 export function privateServiceSourceSelection(params, evidence = false) {
@@ -31,7 +36,7 @@ export function privateServiceRoute(method,path,{agentPlanning=false,agentRead=f
   }
   else if((method==='POST'&&p==='/api/v2/data-services/agent/consumption-jobs') ||
     (method==='GET'&&new RegExp(`^/api/v2/data-services/agent/consumption-jobs/${uuid}$`).test(p)))allowed=[];
-  else if(agentRead&&method==='GET'&&new RegExp(`^/api/v2/data-services/agent/(?:plans|requests)/${uuid}$`).test(p))allowed=[];
+  else if(agentRead&&method==='GET'&&(matchSavedServicePlanRead(p)||new RegExp(`^/api/v2/data-services/agent/requests/${uuid}$`).test(p)))allowed=[];
   else if(agentPlanning&&method==='POST'&&(p==='/api/v2/data-services/agent/plans'||new RegExp(`^/api/v2/data-services/agent/plans/${uuid}/(?:advance|apply|cancel)$`).test(p)))allowed=[];
   else if(agentRead&&method==='POST'&&new RegExp(`^/api/v2/data-services/agent/plans/${uuid}/cancel$`).test(p))allowed=[];
   else if(method==="GET" && p==="/api/v2/data-services/sources")return Boolean(privateServiceSourceSelection(url.searchParams));

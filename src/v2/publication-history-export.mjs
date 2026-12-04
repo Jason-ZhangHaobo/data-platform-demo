@@ -61,7 +61,7 @@ function observedCall(entry, release, batch) {
   if (validPublicationObservedCall(result) && Date.parse(batch.finishedAt) <= Date.parse(saved.finishedAt)) return result;
 }
 
-function observedFundAgentCalls(report,release,batch) {
+export function observedFundAgentCalls(report,release,batch) {
   const receipts=report.agentReceipts ?? [];
   return receipts.flatMap(receipt=>{
     const binding=receipt.sourceBinding;

@@ -1,6 +1,7 @@
 // Shared request syntax only: no store, model, filesystem or execution imports.
 const common=['packageDigest','releaseId','sourceReleaseRunId'];
 export const fundServicePlanContractId='securities-fund-lookthrough-v1';
+export const fundPlanConsumptionProtocol='shuduo-fund-plan-consumption/v1';
 export const servicePlanFields=contractId=>contractId===fundServicePlanContractId
  ? ['portfolio_id','trade_date','asset_class','exposure_amount','exposure_ratio']
  : ['client_id','holding_market_value','available_cash','total_assets','security_count'];
@@ -23,3 +24,7 @@ export function servicePlanSourcePath(binding){
  const value=servicePlanSourceBinding(binding);return '/data-services/agent/plans?'+new URLSearchParams(Object.entries(names(identity(value))).map(([k,name])=>[name,value[k]]));
 }
 export function serviceAgentContextPath(binding){return servicePlanSourcePath(binding).replace('/agent/plans?','/agent/context?');}
+export function fundPlanConsumptionPath(id){
+ if(!uuid(id))throw Error('原接口方案编号不合法');
+ return '/data-services/agent/plans/'+id+'/consumption';
+}

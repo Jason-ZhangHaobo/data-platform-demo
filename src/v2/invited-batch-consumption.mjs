@@ -44,7 +44,7 @@ export async function invitedBatchPages({store,project,manager,entry,calls,owner
 
 // Rebuild the original issuance from its existing idempotency record. Public
 // applications carry a token prefix, so return an explicit field projection.
-export function invitedBatchApplications({store,project,manager,report,owner,batchId}) {
+export function invitedBatchApplications({store,project,manager,report,owner,batchId,reviewedSelection}) {
   const services=new Map();
   for (const entry of report.services) {
     const service=store.get('data_service',entry.serviceId,project);
@@ -52,7 +52,8 @@ export function invitedBatchApplications({store,project,manager,report,owner,bat
     if (entry.source?.sourceReleaseRunId===batchId && entry.sourceRunIds.length===1 &&
         entry.sourceRunIds[0]===batchId && entry.status!=='NEEDS_ATTENTION' &&
         service?.createdBy===owner && service.scope==='PRIVATE_CLOUD_TEST' &&
-        version?.status==='PUBLISHED' && service.publishedVersionId===version.id)
+        ((version?.status==='PUBLISHED'&&service.publishedVersionId===version.id)||
+          (version?.status==='RETIRED'&&reviewedSelection?.versions.get(service.id)===version.id)))
       services.set(service.id,{pilotId:service.pilotId,versionNumber:version.versionNumber,versionId:version.id});
   }
   const applications=[],limit=20;
@@ -61,6 +62,7 @@ export function invitedBatchApplications({store,project,manager,report,owner,bat
   const ledger=store.db.prepare('SELECT key,signature FROM idempotency WHERE result_id=?');
   const prefix=project+':private-service:'+owner+':app:';
   for (const item of store.list('service_app',project)) {
+    if(reviewedSelection&&!reviewedSelection.applications.has(item.id))continue;
     if (item.createdBy!==owner || item.scope!=='PRIVATE_CLOUD_TEST' || item.customerAccess!==undefined ||
         !/^[a-f0-9]{64}$/.test(item.pilotId) || !Array.isArray(item.serviceIds) || !item.serviceIds.length || item.serviceIds.length>3 ||
         new Set(item.serviceIds).size!==item.serviceIds.length ||

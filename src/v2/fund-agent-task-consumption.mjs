@@ -9,7 +9,7 @@ const invalid = () => Object.assign(new Error("基金 Agent 的原批次、固�
   status: 409, code: "FUND_AGENT_CONSUMPTION_UNCONFIRMED",
 });
 
-function fundPublicationPagination(checkedCalls) {
+export function fundPublicationPagination(checkedCalls) {
   const groups = new Map();
   for (const call of checkedCalls.toReversed()) {
     const page = call.verifiedFullPage;
@@ -28,7 +28,7 @@ function fundPublicationPagination(checkedCalls) {
   }
 }
 
-export async function fundAgentTaskConsumption({ store, project, agent, packageDigest, releaseId, callIdDigest, manager, timeUnitMs, batchId, fundSignedExecutionFor, privateSources, canReadService, publicationAttachment = false }) {
+export async function fundAgentTaskConsumption({ store, project, agent, packageDigest, releaseId, callIdDigest, manager, timeUnitMs, batchId, fundSignedExecutionFor, privateSources, canReadService, publicationAttachment = false, reviewedSelection }) {
   const selection = { taskId: agent.id, packageDigest, releaseId };
   const scope = privateSources ? "PRIVATE_CLOUD_TEST" : "LOCAL_TEST_ONLY";
   if (publicationAttachment && (!privateSources || !batchId || callIdDigest !== undefined)) throw invalid();
@@ -41,7 +41,9 @@ export async function fundAgentTaskConsumption({ store, project, agent, packageD
   let matchingCount = 0;
   for (const service of manager.list()) {
     if (canReadService && !canReadService(service)) continue;
-    const logs = manager.listCalls(service.id).filter(call => call.outcome === "SUCCEEDED" && call.statusCode === 200);
+    if(reviewedSelection&&!reviewedSelection.versions.has(service.id))continue;
+    const logs = manager.listCalls(service.id).filter(call => call.outcome === "SUCCEEDED" && call.statusCode === 200 &&
+      (!reviewedSelection||reviewedSelection.applications.has(call.applicationId)));
     const exact = callIdDigest && logs.find(call => consumerDigest(call.id) === callIdDigest);
     if (callIdDigest && !exact) continue;
     const candidates = exact ? service.versions.filter(version => version.id === exact.serviceVersionId) :
@@ -49,6 +51,7 @@ export async function fundAgentTaskConsumption({ store, project, agent, packageD
     const childrenFor = version => version.serviceType === "DAPI" ? [version] :
       (version.steps ?? []).map(step => store.get("data_service_version", step.dapiVersionId, project));
     const scoped = candidates.filter(value => value?.outputContractId === fundDapiContract.id &&
+      (!reviewedSelection||reviewedSelection.versions.get(service.id)===value.id) &&
       childrenFor(value).some(child => child?.sourcePackageDigest === packageDigest && byBatch.has(child.sourceReleaseRunId)));
     const version = scoped.find(value => logs.some(call => call.serviceVersionId === value.id)) ?? scoped[0];
     if (!version) continue;
