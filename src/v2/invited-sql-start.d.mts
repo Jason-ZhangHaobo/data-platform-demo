@@ -1,4 +1,4 @@
-type Draft={message:string;contextId:string};
+type Draft={message:string;contextId:string;rehearseFiles?:true};
 type Client={request(path:string,options?:{method:'POST';idempotencyKey:string;body:unknown}):Promise<unknown>};
 type Selection={taskId:string;requestId:string};
 export const emptyAgentDraftSql:'SELECT 1 AS pending';

@@ -2,7 +2,7 @@ import {createAgentSubmission} from './agent-submission.ts';
 import {bindInvitedSqlStart,invitedSqlStartBody} from '../../src/v2/invited-sql-start.mjs';
 
 type Api = <T>(path:string, body?:unknown, options?:{idempotencyKey?:string})=>Promise<T>;
-type Draft = {message:string;contextId:string};
+type Draft = {message:string;contextId:string;rehearseFiles?:true};
 type Options = {
   api:Api;
   initialKey?:string;
@@ -49,11 +49,11 @@ export function createInvitedSqlSubmission({api,initialKey,onPending,canSubmit,a
   return {
     snapshot:controller.snapshot,
     close:controller.close,
-    async submit({message,contextId}:Draft){
+    async submit(draft:Draft){
       if(controller.snapshot().closed || controller.snapshot().key)
         throw Error('请先按原请求核对任务。');
-      const body=invitedSqlStartBody({message,contextId});
-      writesAllowed(contextId);
+      const body=invitedSqlStartBody(draft);
+      writesAllowed(body.contextId);
       return confirm(controller.submit(body));
     },
     recover(){return confirming??confirm(controller.recover());},
