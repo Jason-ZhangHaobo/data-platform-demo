@@ -3614,6 +3614,106 @@ test('a killed publication CLI recovers both original batches through signed sch
   }
 });
 
+test('one invited development consent prepares and rehearses the original package in the background',async t=>{
+  const reproduction=holdingsLoopbackReproduction();
+  const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true,reproduction});
+  const definition=liveLifecyclePlan(reproduction?2:1,{contractId:currentLiveLifecycleContract.id}).selectedCases.at(-1);
+  const key=randomUUID(),native={message:definition.request,sql:definition.seedSql,contextId:definition.contextId};
+  const body=reproduction?native:{...native,sql:'SELECT 1 AS pending',background:true,rehearseFiles:true};
+  if(reproduction){
+    f.env.V2_INVITED_HOLDINGS_SQL_STAGES='true';
+    f.env.V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST=developmentRequestDigest(sha256(key),sha256(JSON.stringify(native)));
+    await f.restart();
+  }else assert.equal((await f.call('/agent/tasks',{...body,background:false},key)).status,422);
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
+  const created=await f.call('/agent/tasks',body,key);
+  assert.equal(created.status,202,created.body.message);
+  const taskId=created.body.id,route='/agent/tasks/'+taskId;
+  let grant=created.body.background;
+  if(reproduction){
+    assert.equal(created.body.holdingsSqlProtocol,holdingsSqlStagesProtocol);
+    assert.equal(await runV2Cli(['agent','enable-background','--id',taskId,'--version',String(created.body.version),
+      '--confirm','--prepare-files','--rehearse-files'],{},{client:{request:async(path,options)=>{
+        const response=await f.call(path,options.body);
+        assert.equal(response.status,202,response.body.message);
+        return response.body;
+      }},output:line=>{grant=JSON.parse(line);},error:line=>assert.fail(line)}),0);
+  } else {
+    assert.equal(created.body.rehearsalRequested,true);
+    const {rehearseFiles,...changed}=body;
+    assert.equal((await f.call('/agent/tasks',changed,key)).status,409);
+  }
+  assert.equal(grant.prepareFiles,true);
+  assert.equal(grant.rehearseFiles,true);
+  assert.equal(f.wakes.length,1);
+  assert.equal((await f.privateCall(f.wakes[0])).status,200);
+  assert.equal((await f.privateCall(f.wakes[1])).status,200);
+  const running=f.store.get('agent',taskId,PROJECT);
+  const development=f.store.get('run',running.runId,PROJECT).remoteSubmission.prepared;
+  const measure=Boolean(reproduction)||process.env.SHUDUO_TEST_LOCAL_SPARK_BACKGROUND_REHEARSAL==='true';
+  const runtime=reproduction?runtimeConfig():undefined;
+  f.complete(development,measure?await measuredSpark(t,f,development,'background development','SUCCEEDED',runtime):undefined);
+  assert.equal((await f.privateCall(f.resultEvent(development.resultKey))).status,200);
+  f.loseWake();
+  const finish=f.wakes[2],unconfirmed=await f.privateCall(finish);
+  assert.equal(unconfirmed.status,503,unconfirmed.body.message);
+  const afterLost=(await f.call(route+'/background')).body;
+  assert.equal(afterLost.rehearsalDispatch.state,'DELIVERY_UNKNOWN');
+  assert.equal(afterLost.consumedEvents,3);
+  const [original]=f.store.list('agent_delivery_task',PROJECT);
+  assert.equal(original.packageDigest,afterLost.preparedDelivery.packageDigest);
+  assert.equal(original.sourceRunId,running.runId);
+  assert.equal(original.stage,'PACKAGE_READY');
+  assert.equal(f.store.list('delivery_verification',PROJECT).length,0);
+  const thawBefore=f.wakes.length,rehearsalEvent=f.wakes.at(-1);
+  await f.restart();
+  const recovered=await f.privateCall(finish);
+  assert.equal(recovered.status,200,recovered.body.message);
+  assert.equal(recovered.body.status,'COMPLETED');
+  assert.deepEqual(recovered.body.rehearsalDispatch,{deliveryId:original.id,wakeId:afterLost.rehearsalDispatch.wakeId,state:'QUEUED'});
+  assert.equal(recovered.body.consumedEvents,3);
+  assert.equal(f.wakes.length,thawBefore);
+  assert.equal(f.packageWrites(),1);
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:1});
+
+  const windowEnd=f.env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT;
+  f.env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT=new Date(f.now()+120000).toISOString();
+  await f.restart();
+  assert.equal((await f.privateCall(rehearsalEvent)).status,403);
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:1});
+  f.env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT=windowEnd;
+  await f.restart();
+  assert.equal((await f.privateCall(rehearsalEvent)).body.state,'BATCH_RESERVED');
+  const reserved=f.store.get('agent_delivery_task',original.id,PROJECT);
+  const work=reserved.remoteSubmission.prepared;
+  assert.equal(reserved.rehearsalWakeId,afterLost.rehearsalDispatch.wakeId);
+  assert.equal(reserved.packageId,original.packageId);
+  assert.equal(reserved.packageDigest,original.packageDigest);
+  assert.equal(work.job.jobId,reserved.verificationId);
+  assert.equal((await f.privateCall(rehearsalEvent)).body.state,'REPLAYED');
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:2});
+  f.complete(work,measure?await measuredSpark(t,f,work,'background file rehearsal','SUCCEEDED',runtime):undefined);
+  assert.equal((await f.privateCall(f.resultEvent(work.resultKey))).body.state,'REHEARSAL_SETTLED');
+  await f.restart();
+  const saved=(await f.call('/agent/deliveries/'+original.id)).body;
+  assert.equal(saved.stage,'AWAITING_ENGINEER_REVIEW');
+  assert.equal(saved.rehearsal.id,reserved.verificationId);
+  assert.equal(saved.rehearsalInitiationEvidence.trigger,'SIGNED_BACKGROUND_EVENT');
+  assert.equal(saved.rehearsalSettlementEvidence.trigger,'SIGNED_RESULT_EVENT');
+  assert.equal((await f.privateCall(f.resultEvent(work.resultKey))).body.state,'REHEARSAL_ALREADY_SETTLED');
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:2});
+  assert.equal(f.store.list('delivery_verification',PROJECT).length,1);
+  assert.equal(f.store.list('release',PROJECT).length,0);
+  if(reproduction){
+    const task=f.store.get('agent',taskId,PROJECT),bundle=f.store.get('delivery_package',original.packageId,PROJECT);
+    writeFileSync(join(reproduction.outputDir,'acceptance.json'),JSON.stringify({
+      scope:'LOCAL_MODEL_SPARK_WITH_SIGNED_EVENT_FIXTURE',model:task.attempts[0].model,modelCalls:f.counts().modelCalls,
+      tokens:task.attempts[0].usage.total_tokens,sparkRuns:f.counts().jobCreates,packageFiles:Object.keys(bundle.files).length,
+      developmentRunReused:bundle.manifest.source.runId===task.runId,originalRehearsalRetained:true,publicationCreated:false,
+    })+'\n',{mode:0o600,flag:'wx'});
+  }
+});
+
 test('signed background opt-in prepares one original package and recovers a lost artifact acknowledgement',async t=>{
   const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true});
   const plan=liveLifecyclePlan(1,{contractId:currentLiveLifecycleContract.id}), [definition]=plan.selectedCases;

@@ -192,6 +192,10 @@ SHUDUO_TEST_LOCAL_SPARK_DERIVATION_RECOVERY=true node --test \
 
 ### 演练云端首例的原交付包
 
+在普通受邀开发窗口的独立 Agent 对话中，可以随原 SQL 开发请求明确勾选「核验通过后生成调度和部署文件，并用 Spark 演练原包一次」。后端把选择绑定到原请求编号。开发通过后，后台生成同一版本的八文件包，再登记独立签名演练事件。原开发窗口、身份、确切包和 Spark 预算仍会在提交前重新核对。工作台可关闭，工程师返回原对话后查看演练记录并审阅是否发布。
+
+CLI 的 `shuduo agent invited-start` 支持 `--rehearse-files`，MCP 的 `agent_invited_sql_start` 支持 `rehearseFiles: true`。已有原任务首次登记后台委托时，CLI 可明确使用 `--prepare-files --rehearse-files`，MCP 对应 `prepareFiles: true, rehearseFiles: true`。保留原开发窗口和原执行预算。结果未知时沿用原签名事件和原包，原批准的业务发布仍另行确认。
+
 受邀窗口启用 OSS 事件时，工作台可先生成不可变交付包，再对当前包和版本明确「委托一次后台 Spark 演练」。CLI 使用 `agent advance-delivery --id DELIVERY_ID --version VERSION --package-id PACKAGE_ID --package-digest DIGEST --confirm --dispatch-in-background`，MCP 在 `agent_delivery_advance` 中提供 `dispatchInBackground: true` 及相同确切参数。委托只登记一个签名事件，事件复核原身份、预算、执行器与窗口后才保留并提交原 Spark 批次。回执未知时只核对原事件和批次。签名结果结算后，交付回执和 v3 记录可核对发起事件、代码版本、包、验收批次及 Worker 摘要。发布仍需确切版本人审。
 
 开启 OSS 事件推进时，原创建者提交确切文件演练后可以关闭工作台。控制面只用既有 Worker 结果通知结算该交付的原批次，核对原对象路径、签名、任务正文摘要和文件断言。提交确认丢失时，同一签名结果仍可结算原批次。重复通知只读取已保存的状态。开发窗口到期后，已提交的演练可结算到待审阅；实际发布仍需独立窗口和工程师批准。

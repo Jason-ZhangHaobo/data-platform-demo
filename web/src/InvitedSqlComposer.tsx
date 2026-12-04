@@ -14,6 +14,7 @@ export default function InvitedSqlComposer({api,access,authenticated,initialCont
   const [pending,setPending]=useState(initialKey??undefined),[message,setMessage]=useState(''),[selected,setSelected]=useState<string>();
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[canRetry,setCanRetry]=useState(false);
   const [originalMissing,setOriginalMissing]=useState(false);
+  const [rehearseFiles,setRehearseFiles]=useState(false);
   const [,refreshClock]=useState(0);
   const options=(access?.contexts??[]).filter(acceptsInvitedSqlContext);
   const context=selected ? options.find(c=>c.id===selected) : options.find(c=>c.id===initialContextId)??options[0];
@@ -23,6 +24,7 @@ export default function InvitedSqlComposer({api,access,authenticated,initialCont
   const submittedHere=useRef(false);
   const inFlight=useRef(false);
   const reason=invitedStartReason(authenticated,access);
+  const rehearsalUnavailable=rehearseFiles&&!access?.backgroundFileRehearsalAvailable;
   const existingTask=invitedWindowTaskLocation(location.href,access?.windowTaskId);
   useEffect(()=>{
     const timestamps=[access?.startsAt,access?.expiresAt,access?.sessionExpiresAt].map(v=>Date.parse(v??''));
@@ -46,14 +48,14 @@ export default function InvitedSqlComposer({api,access,authenticated,initialCont
       }});
   }
   async function perform(action:'submit'|'recover'|'retry'){
-    if(inFlight.current||!latest.current.authenticated||initialKey===null)return;
+    if(inFlight.current||!latest.current.authenticated||initialKey===null||(action==='submit'&&rehearsalUnavailable))return;
     const client=controller.current;
     if(!client||client.snapshot().closed)return;
     inFlight.current=true;setBusy(true);setError('');setCanRetry(false);setOriginalMissing(false);
     try{
       if(action==='submit')submittedHere.current=true;
       const result=action==='recover'?await client.recover():action==='retry'?await client.retry():
-        await client.submit({message,contextId:context?.id??''});
+        await client.submit({message,contextId:context?.id??'',...(rehearseFiles?{rehearseFiles:true}:{})});
       if(controller.current!==client||client.snapshot().closed)return;
       const href=invitedChatStartLocation(location.href);
       href.searchParams.set('task',result.taskId);href.searchParams.set('invited_request',result.requestId);
@@ -98,9 +100,14 @@ export default function InvitedSqlComposer({api,access,authenticated,initialCont
         <label htmlFor="invited-sql-demand">开发需求</label>
         <textarea id="invited-sql-demand" rows={4} maxLength={2000} value={message} onChange={e=>{if(!selected&&context)setSelected(context.id);setMessage(e.target.value);}}
           disabled={busy} placeholder="例如：按客户汇总持仓和可用现金，检查现金是否重复累计。"/>
-        <p>提交后，后台将按所选口径调用模型编写 SQL，并使用 Spark 运行和校验。本次委托仅用于数据开发。</p>
+        <p>后台按选定口径编写 SQL，并使用 Spark 运行和校验。</p>
+        {(access?.backgroundFileRehearsalAvailable||rehearseFiles)&&<label className="invited-rehearsal-option">
+          <input type="checkbox" checked={rehearseFiles} disabled={busy} onChange={event=>setRehearseFiles(event.target.checked)}/>
+          <span>核验通过后生成调度和部署文件，并用 Spark 演练原包一次。发布另行审阅。</span>
+        </label>}
+        {rehearsalUnavailable&&<p role="status">当前窗口未开放文件演练。可取消勾选后继续委托开发。</p>}
         {error&&<p role="alert">{error}</p>}
-        <button type="submit" className="button primary" disabled={busy||message.trim().length<4||!context}><Send size={15}/>提交后台开发</button>
+        <button type="submit" className="button primary" disabled={busy||message.trim().length<4||!context||rehearsalUnavailable}><Send size={15}/>提交后台开发</button>
       </form>}
   </section>;
 }

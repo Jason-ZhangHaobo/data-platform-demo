@@ -123,7 +123,7 @@ type Capability = {
 type Status = {
   dataServices?: { privateEnabled: boolean; localSourcesEnabled?: boolean; sourceBoundAgentPlansEnabled?:boolean; sourceBoundAgentContextEnabled?:boolean; durableServiceAgentEnabled?:boolean;durableServiceAgentReadEnabled?:boolean;scope: string };
   site?: { registeredName: string; icpNumber: string; icpUrl: string };
-  agentDevelopment?: { durableEnabled: boolean; eventBackgroundAvailable?: boolean; invitedSqlStartSupported?:boolean; invitedTaskDeliverySupported?:boolean; invitedTaskPublicationSupported?:boolean; fundPilotAvailable?: boolean; fundContexts?: Context[] };
+  agentDevelopment?: { durableEnabled: boolean; eventBackgroundAvailable?: boolean; backgroundFileRehearsalAvailable?:boolean; invitedSqlStartSupported?:boolean; invitedTaskDeliverySupported?:boolean; invitedTaskPublicationSupported?:boolean; fundPilotAvailable?: boolean; fundContexts?: Context[] };
   validationContract?: { id: string; fixtureCount: number };
   mode: string;
   projectId: string;
@@ -1048,7 +1048,7 @@ function App() {
                 deliverySupported:status?.agentDevelopment?.invitedTaskDeliverySupported===true,targetTaskId:session.developmentTaskId,
                 publicationSupported:status?.agentDevelopment?.invitedTaskPublicationSupported===true,publicationTarget:canPublish?publicationTarget:undefined,
                 consumptionSupported:workbench.cloudServices||session.readOnly===true,canConsume:servicesCanWrite&&session.consumptionOnly===true,consumptionScope,
-                expiresAt:session.developmentExpiresAt,sessionExpiresAt:session.expiresAt,windowTaskId:session.developmentWindowTaskId,used:session.developmentWindowUsed,backgroundAvailable:status?.agentDevelopment?.eventBackgroundAvailable===true,contexts},
+                expiresAt:session.developmentExpiresAt,sessionExpiresAt:session.expiresAt,windowTaskId:session.developmentWindowTaskId,used:session.developmentWindowUsed,backgroundAvailable:status?.agentDevelopment?.eventBackgroundAvailable===true,backgroundFileRehearsalAvailable:status?.agentDevelopment?.backgroundFileRehearsalAvailable,contexts},
               observeDevelopment:session.authenticated&&session.developmentOnly===true&&!session.readOnly&&status?.agentDevelopment?.eventBackgroundAvailable===true&&
                 publicationClock>=Date.parse(session.developmentStartsAt??'')&&publicationClock<Math.min(Date.parse(session.developmentExpiresAt??''),Date.parse(session.expiresAt??'')),
               onDirtyChange:setAgentDraftDirty,onLogin:()=>setAuthOpen(true),onEditor:href=>{history.replaceState(null,'',href);setAgentWorkspaceMode('development');}}:undefined}

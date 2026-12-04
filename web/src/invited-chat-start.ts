@@ -33,7 +33,7 @@ export function invitedWindowTaskLocation(href:string,taskId?:string) {
 
 type Context={id:string;name:string;definition:string;capabilities?:{agentDevelopment?:boolean;scope?:string;fundPreparation?:boolean}};
 export type InvitedStartWindow={developmentOnly:boolean;taskOnly:boolean;requestOnly:boolean;canWrite:boolean;ready:boolean;
-  startsAt?:string;expiresAt?:string;sessionExpiresAt?:string;windowTaskId?:string;used?:boolean;backgroundAvailable:boolean;contexts:Context[];
+  startsAt?:string;expiresAt?:string;sessionExpiresAt?:string;windowTaskId?:string;used?:boolean;backgroundAvailable:boolean;backgroundFileRehearsalAvailable?:boolean;contexts:Context[];
   deliverySupported?:boolean;targetTaskId?:string;publicationSupported?:boolean;publicationTarget?:import('./AuthDialog').PublicationTarget;
   consumptionSupported?:boolean;canConsume?:boolean;consumptionScope?:import('./service-consumption-window').ConsumptionScope};
 

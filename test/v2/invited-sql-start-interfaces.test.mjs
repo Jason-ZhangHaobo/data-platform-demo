@@ -5,13 +5,15 @@ import {runV2Cli} from '../../bin/shuduo.mjs';
 import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
 import {recoverInvitedSqlStart,submitInvitedSqlStart} from '../../src/v2/invited-sql-start.mjs';
 
-function fixture({saved=false,loseWrite=false,lookupStatus,contextPatch={},statusPatch={},sessionPatch={}}={}){
-  const args={message:'统计虚构客户持仓及现金',contextId:'holdings-t1',requestId:randomUUID(),confirm:true};
+function fixture({saved=false,loseWrite=false,lookupStatus,contextPatch={},statusPatch={},sessionPatch={},rehearsal=false}={}){
+  const args={message:'统计虚构客户持仓及现金',contextId:'holdings-t1',requestId:randomUUID(),confirm:true,
+    ...(rehearsal?{rehearseFiles:true}:{})};
   const {contextId,message,requestId}=args;
   const taskId=randomUUID(),calls=[];
   const raw={id:taskId,contextId,message,version:1,initialSql:'SELECT 1 AS pending',language:'SPARK_SQL',
-    executionMode:'DURABLE_SQL_AGENT_V1',mode:'LIVE_MODEL',attempts:[]};
-  const view={status:{projectId:'demo',mode:'PUBLIC_INVITATION',agentDevelopment:{durableEnabled:true,eventBackgroundAvailable:true,invitedSqlStartSupported:true},
+    executionMode:'DURABLE_SQL_AGENT_V1',mode:'LIVE_MODEL',attempts:[],...(rehearsal?{rehearsalRequested:true}:{})};
+  const view={status:{projectId:'demo',mode:'PUBLIC_INVITATION',agentDevelopment:{durableEnabled:true,eventBackgroundAvailable:true,invitedSqlStartSupported:true,
+    backgroundFileRehearsalAvailable:rehearsal},
     spark:{available:true},model:{configured:true},...statusPatch},session:{authenticated:true,user:{id:'creator',projectId:'demo'},
     role:'ADMIN',permissions:['AGENT'],readOnly:false,developmentOnly:true,developmentStartsAt:new Date(Date.now()-60000).toISOString(),
     developmentExpiresAt:new Date(Date.now()+60000).toISOString(),expiresAt:new Date(Date.now()+60000).toISOString(),...sessionPatch}};
@@ -24,7 +26,8 @@ function fixture({saved=false,loseWrite=false,lookupStatus,contextPatch={},statu
       return raw;
     }
     if(path==='/agent/tasks'){
-      assert.deepEqual(options,{method:'POST',idempotencyKey:requestId,body:{message,sql:'SELECT 1 AS pending',contextId,background:true}});
+      assert.deepEqual(options,{method:'POST',idempotencyKey:requestId,body:{message,sql:'SELECT 1 AS pending',contextId,background:true,
+        ...(rehearsal?{rehearseFiles:true}:{})}});
       saved=true;
       if(loseWrite)throw Error('response lost');
       return raw;
@@ -80,4 +83,18 @@ test('an ambiguous write is only recovered from its original request and mismatc
     await assert.rejects(submitInvitedSqlStart(f.client,{...f.args,...patch}),/不一致/);
   }
   assert.equal(f.writes(),1);
+});
+
+test('invited CLI and MCP retain the exact automatic file rehearsal consent',async()=>{
+  const f=fixture({rehearsal:true}),{message,contextId,requestId}=f.args;
+  assert.equal(await runV2Cli(['agent','invited-start','--context',contextId,'--message',message,'--request-id',requestId,
+    '--confirm','--rehearse-files'],{},{client:f.client,output:line=>assert.deepEqual(JSON.parse(line),f.selection),error:line=>assert.fail(line)}),0);
+  const response=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',
+    params:{name:'agent_invited_sql_start',arguments:f.args}},{client:f.client}));
+  assert.deepEqual(response.result.structuredContent,f.selection);
+  await assert.rejects(submitInvitedSqlStart(f.client,{message,contextId,requestId,confirm:true}),/不一致/);
+  assert.equal(f.writes(),1);
+  const closed=fixture();
+  await assert.rejects(submitInvitedSqlStart(closed.client,{...closed.args,rehearseFiles:true}));
+  assert.equal(closed.writes(),0);
 });

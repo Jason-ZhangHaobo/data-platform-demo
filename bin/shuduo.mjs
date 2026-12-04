@@ -111,7 +111,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent chat-development --id INTENT_ID
   shuduo agent invited-task-context --id TASK_ID [--request-id ORIGINAL_REQUEST_ID]
   shuduo agent invited-task-delivery --id TASK_ID --revision-id REVISION_ID --revision-hash SHA256 --run-id RUN_ID [--delivery-id DELIVERY_ID] [--download-digest PACKAGE_SHA256 --out-file NEW_BUNDLE_JSON]
-  shuduo agent invited-start --context CONTEXT_ID --message "开发需求" --request-id ORIGINAL_UUID --confirm
+  shuduo agent invited-start --context CONTEXT_ID --message "开发需求" --request-id ORIGINAL_UUID --confirm [--rehearse-files]
   shuduo agent invited-start-request --request-id ORIGINAL_UUID
   shuduo agent chat-changes --id INTENT_ID
   shuduo agent change-chat-scope --id INTENT_ID --source-run-id ORIGINAL_RUN_ID --context CONTEXT_ID --message REQUEST --request-id NEXT_REQUEST_ID --confirm
@@ -183,7 +183,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent recheck-delivery-receipt --id DELIVERY_TASK_ID --version CURRENT_VERSION
   shuduo agent advance-delivery --id DELIVERY_TASK_ID --version CURRENT_VERSION [--package-id UUID --package-digest SHA256 --confirm] [--verification-id UUID | --dispatch-in-background]
   shuduo agent background --id TASK_ID
-  shuduo agent enable-background --id TASK_ID --version CURRENT_VERSION --confirm [--prepare-files]
+  shuduo agent enable-background --id TASK_ID --version CURRENT_VERSION --confirm [--prepare-files [--rehearse-files]]
   shuduo agent resume-background --id TASK_ID --version CURRENT_VERSION --confirm [--confirm-model-retry]
   shuduo agent stop-background --id TASK_ID --confirm
   shuduo agent publication --id AGENT_TASK_ID [--source-kind AGENT|MANUAL --source-run-id RUN_ID --package-digest SHA256 --verification-id ID --release-id ID]
@@ -690,13 +690,14 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       );
     else if(resource==="agent" && ["invited-start","invited-start-request"].includes(action)){
       const submit=action==="invited-start";
-      const allowed=new Set(["request_id","base_url",...(submit?["context","message","confirm"]:[])]);
+      const allowed=new Set(["request_id","base_url",...(submit?["context","message","confirm","rehearse_files"]:[])]);
       if (parsed.positionals.length!==2) throw Error("受邀开发只接受原请求编号和指定参数");
       for(const token of argv.filter(value=>value.startsWith("--")))
         if(!allowed.delete(token.slice(2).replaceAll("-","_")))throw Error("受邀开发命令含有未知或重复的参数");
       const requestId=required(parsed.options,"request_id");
       result=submit?await submitInvitedSqlStart(client,{requestId,confirm:parsed.options.confirm,
-        contextId:required(parsed.options,"context"),message:required(parsed.options,"message")}):await recoverInvitedSqlStart(client,{requestId});
+        contextId:required(parsed.options,"context"),message:required(parsed.options,"message"),
+        ...(parsed.options.rehearse_files===undefined?{}:{rehearseFiles:parsed.options.rehearse_files})}):await recoverInvitedSqlStart(client,{requestId});
     }
     else if(resource==="agent" && action==="invited-task-context")
       result=await readInvitedSqlContext(client,{taskId:required(parsed.options,"id"),
@@ -1072,8 +1073,11 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
     else if(resource==="agent"&&action==="enable-background"){
       if(parsed.options.confirm!==true)throw new Error("云后台可能调用模型和Spark，须先确认范围并提供--confirm");
       if(parsed.options.prepare_files!==undefined && parsed.options.prepare_files!==true)throw new Error("准备交付文件须使用 --prepare-files 开关");
+      if(parsed.options.rehearse_files!==undefined&&(parsed.options.rehearse_files!==true||parsed.options.prepare_files!==true))
+        throw new Error("委托一次文件演练须使用 --prepare-files --rehearse-files");
       result=await client.request(`/agent/tasks/${encodeURIComponent(required(parsed.options,"id"))}/background`,{method:"POST",body:{
-        expectedVersion:Number(required(parsed.options,"version")),...(parsed.options.prepare_files?{prepareFiles:true}:{})}});
+        expectedVersion:Number(required(parsed.options,"version")),...(parsed.options.prepare_files?{prepareFiles:true}:{}),
+        ...(parsed.options.rehearse_files?{rehearseFiles:true}:{})}});
     }
     else if(resource==="agent"&&action==="resume-background"){
       if(parsed.options.confirm!==true)throw new Error("恢复原任务须审阅剩余次数与预算并提供--confirm；未知模型结果另须--confirm-model-retry");

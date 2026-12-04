@@ -697,6 +697,14 @@ export function createV2Server(options = {}) {
       (delivery.verificationId ? !wake || delivery.rehearsalWakeId!==wake.id : delivery.stage!=='PACKAGE_READY'||delivery.version!==binding.expectedVersion))
       throw Object.assign(fail(403,'演练委托须绑定当前有效窗口和原交付'),{code:'REHEARSAL_WAKE_SCOPE_DENIED'});
     assertDevelopmentBackgroundScope(developmentAccess,agent,owner,PROJECT,binding.developmentBoundary,developmentNow());
+    if(binding.backgroundGrantId){
+      const grant=store.get('agent_background',binding.backgroundGrantId,PROJECT),prepared=grant?.preparedDelivery;
+      if(grant?.rehearseFiles!==true||!['ACTIVE','COMPLETED'].includes(grant.status)||grant.taskId!==agent.id||
+        grant.actorId!==binding.actorId||delivery.preparationTrigger!=='SIGNED_BACKGROUND_EVENT'||delivery.preparationRequestId!==grant.id||
+        prepared?.deliveryId!==delivery.id||prepared.packageId!==delivery.packageId||prepared.packageDigest!==delivery.packageDigest||
+        !isDeepStrictEqual(grant.developmentBoundary,binding.developmentBoundary))
+        throw Object.assign(fail(403,'后台演练须使用原委托生成且已核验的交付包'),{code:'REHEARSAL_WAKE_SCOPE_DENIED'});
+    }
   };
   const rehearsalWake=developmentAccess && durableDelivery && agentWakeTransport && !options.ingress?.status.publicReadOnly
     ? createSignedTaskWakeDriver({store,project:PROJECT,transport:agentWakeTransport,config:agentEventConfig,persist:persistDevelopment,
@@ -723,9 +731,22 @@ export function createV2Server(options = {}) {
     return {deliveryId:prepared.id,packageId:prepared.packageId,packageDigest:prepared.packageDigest,
       ...(prepared.preparationTrigger?{preparationTrigger:prepared.preparationTrigger}:{})};
   } : undefined;
+  const dispatchBackgroundRehearsal=rehearsalWake ? async (task,grant)=>{
+    const {deliveryId}=grant.preparedDelivery;
+    const delivery=store.get('agent_delivery_task',deliveryId,PROJECT);
+    const existing=rehearsalWakeFor(store,PROJECT,deliveryId);
+    if(delivery?.preparationTrigger!=='SIGNED_BACKGROUND_EVENT'||delivery.preparationRequestId!==grant.id||
+      (existing?(existing.binding.backgroundGrantId!==grant.id||
+        !isDeepStrictEqual(existing.binding.developmentBoundary,grant.developmentBoundary)):delivery.stage!=='PACKAGE_READY'))
+      return {deliveryId,state:'REVIEW_REQUIRED'};
+    const {packageId,packageDigest}=delivery;
+    await rehearsalWake.enqueue(existing?.binding??{deliveryId,taskId:task.id,actorId:task.submittedBy,expectedVersion:delivery.version,
+      packageId,packageDigest,developmentBoundary:grant.developmentBoundary,backgroundGrantId:grant.id});
+    return {deliveryId,...signedTaskWakeView(rehearsalWakeFor(store,PROJECT,deliveryId))};
+  } : undefined;
   const agentEventDriver = agentEventConfig ? createAgentEventDriver({store,project:PROJECT,dispatcher:agentDispatcher,engine:durableAgent,
     transport:agentWakeTransport,config:agentEventConfig,queueConfig:queueConfigFromEnvironment(env),persist:persistDevelopment,now:options.now ?? Date.now,
-    settleRehearsal:durableDelivery?.settleRehearsal,preparePackage:prepareBackgroundPackage,
+    settleRehearsal:durableDelivery?.settleRehearsal,preparePackage:prepareBackgroundPackage,dispatchRehearsal:dispatchBackgroundRehearsal,
     assertExecutionScope:(task,boundary)=>assertDevelopmentBackgroundScope(developmentAccess,task,store.get('auth_user',task?.submittedBy??'',PROJECT),PROJECT,boundary,developmentNow())}) : undefined;
   const exposeDurableTask = task => {
     const background=agentEventDriver&&task.executionMode===durableSqlAgentMode?agentEventDriver.status(task.id):undefined;
@@ -2436,6 +2457,7 @@ export function createV2Server(options = {}) {
             ...(fundPilotAvailable ? {fundPilotAvailable:true} : {}),
             ...(canReadFundContexts ? {fundContexts:invitedFundContexts()} : {}),
             eventBackgroundAvailable:Boolean(agentEventDriver) && !executionUnavailable(),
+            ...(dispatchBackgroundRehearsal&&!executionUnavailable()?{backgroundFileRehearsalAvailable:true}:{}),
             publishAvailable: Boolean(privatePublicationConfig) && !executionUnavailable() || (local && releaseSchedulerMode === "LOCAL_TIMER"), sqlMaxAttempts:3, sqlTokenBudget:Number(env.V2_MODEL_TOKEN_BUDGET ?? 32000) },
           validationContract: {
             id: validationContractId,
@@ -4583,7 +4605,7 @@ export function createV2Server(options = {}) {
             if(Object.keys(body).length)throw fail(422,"停止后台请求不接受额外字段");
             return json(res,200,await agentEventDriver.cancel(task.id,actor,{developmentBoundary:developmentBackgroundBoundary(developmentAccess,task.id,developmentNow())}));
           }
-          if(Object.keys(body).some(k=>!["expectedVersion","maxEvents","durationMs","prepareFiles"].includes(k)))throw fail(422,"后台请求字段不受支持");
+          if(Object.keys(body).some(k=>!["expectedVersion","maxEvents","durationMs","prepareFiles","rehearseFiles"].includes(k)))throw fail(422,"后台请求字段不受支持");
           const window = ingressChannel === 'HTTP' ? developmentBackgroundWindow(developmentAccess, options.now?.() ?? Date.now(), body) : {};
           return json(res,202,await agentEventDriver.enable(task.id,actor,{...body,...window,
             developmentBoundary:developmentBackgroundBoundary(developmentAccess,task.id,developmentNow())}));
@@ -7200,9 +7222,12 @@ export function createV2Server(options = {}) {
               throw fail(403,"确切包演练须由原任务创建者操作");
             if(dispatchInBackground){
               if (!rehearsalWake || ingressChannel!=='HTTP' || publicReadOnly) throw fail(503,'后台文件演练尚未启用');
+              const original=rehearsalWakeFor(store,PROJECT,item.id);
+              const backgroundGrantId=original?.binding.backgroundGrantId;
               await rehearsalWake.enqueue({deliveryId:item.id,taskId:agent.id,actorId:item.submittedBy,expectedVersion:version,
                 packageId:rehearsal.packageId,packageDigest:rehearsal.packageDigest,
-                developmentBoundary:developmentBackgroundBoundary(developmentAccess,agent.id,developmentNow())});
+                developmentBoundary:developmentBackgroundBoundary(developmentAccess,agent.id,developmentNow()),
+                ...(backgroundGrantId?{backgroundGrantId}:{})});
               return json(res,202,deliveryReceipt(get('agent_delivery_task',item.id)));
             }
             const advanced = await durableDelivery.advance(item.id,version,rehearsal,{ownerActor:auth.sessionFromHeaders(req.headers)?.user?.id});
@@ -7984,6 +8009,12 @@ export function createV2Server(options = {}) {
         }
         if(body.background!==undefined && typeof body.background!=="boolean")throw fail(422,"后台选项必须为布尔值");
         if(body.background && (!agentEventDriver || language!=="SPARK_SQL"))throw Object.assign(fail(503,"此环境未启用Spark SQL事件后台"),{code:"AGENT_EVENT_DRIVER_DISABLED"});
+        const rehearsalRequested=body.rehearseFiles===true;
+        if(body.rehearseFiles!==undefined && (!rehearsalRequested||body.background!==true||
+          Object.keys(body).some(key=>!["message","sql","contextId","background","rehearseFiles"].includes(key))))
+          throw fail(422,"文件演练只接受普通原生 SQL 后台开发的原交付包");
+        if(rehearsalRequested&&(!dispatchBackgroundRehearsal||ingressChannel!=="HTTP"||executionUnavailable()))
+          throw fail(503,"当前开发窗口未启用后台文件演练");
         if (!["SPARK_SQL", "PYTHON"].includes(language))
           throw fail(422, "数据开发语言不受支持");
         const context = getContext(text(body.contextId, 1, 80));
@@ -8036,7 +8067,7 @@ export function createV2Server(options = {}) {
             const sourceError = String(source.error || source.validation?.issues?.join("；") || "独立业务校验未通过").slice(0, 8000);
             repair = { sourceRunId: source.id, sourceError };
           }
-          const created = await durableAgent.create({ message, currentSql: currentCode, contextId: context.id,
+          const created = await durableAgent.create({ message, currentSql: currentCode, contextId: context.id, rehearsalRequested,
             actorId,
             ...(chatSubmission?{chatSubmission}:{}),
             ...(cloudFundRequest ? {fundPreparation,mode} : {}),
@@ -8044,6 +8075,7 @@ export function createV2Server(options = {}) {
             idempotencyKey: text(req.headers["idempotency-key"], 1, 100), ...repair, ...(derivedFrom ? {derivation:body.derivation} : {}),...(repairBasis?{repairComparison:repairBasis.binding}:{}),...(body.assistedContinuation!==undefined?{assistedContinuation:body.assistedContinuation}:{}),...(body.manualContinuation!==undefined?{manualContinuation:body.manualContinuation}:{}),...(body.clarification!==undefined?{clarification:body.clarification}:{}) });
           if(body.background){
             const background=await agentEventDriver.enable(created.id,auth.sessionFromHeaders(req.headers)?.user.id,{expectedVersion:created.version,...backgroundWindow,
+              ...(rehearsalRequested?{prepareFiles:true,rehearseFiles:true}:{}),
               developmentBoundary:developmentBackgroundBoundary(developmentAccess,created.id,developmentNow())});
             return json(res,202,{...created,background});
           }
