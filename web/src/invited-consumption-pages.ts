@@ -137,3 +137,7 @@ export async function runInvitedFundConsumptionPages(api:Api,scope:Scope,source:
   const [dapi,xapi]=await checkInvitedPages(api,scope,source,batchId,true,callbacks);
   return {dapiPages:dapi.pages.totalPages,exposures:dapi.pages.total,xapiPages:xapi.pages.totalPages,groups:xapi.pages.total};
 }
+
+export function fundPaginationNotice(result:Awaited<ReturnType<typeof runInvitedFundConsumptionPages>>){
+  return `分页通过。金额 DAPI ${result.dapiPages} 页、${result.exposures} 条敞口，组合 XAPI ${result.xapiPages} 页、${result.groups} 个组合日期组。应用已撤销，原凭证返回 HTTP 401。`;
+}

@@ -4,6 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {runV2Cli} from '../../bin/shuduo.mjs';
 import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
 import {readInvitedSqlContext} from '../../src/v2/invited-sql-context-client.mjs';
+import {fundContextId} from '../../src/v2/fund-contexts.mjs';
 
 function savedContext() {
   const taskId=randomUUID(),requestId='original-invited-request',sql='SELECT 1 AS fixture_result';
@@ -44,4 +45,29 @@ test('wrong request, changed SQL bytes, a foreign run, extra fields and a synthe
   const pending={...receipt,taskStatus:'QUEUED',taskStage:'READY_FOR_MODEL',attemptCount:0,evidenceState:'PENDING'};
   delete pending.requestId;delete pending.revision;delete pending.run;
   assert.deepEqual(await readInvitedSqlContext({request:async()=>pending},{taskId}),pending);
+});
+
+test('a fund preparation is bound to the verified original task request',async()=>{
+  const {taskId,receipt}=savedContext(),requestId=randomUUID();
+  receipt.requestId=requestId;
+  receipt.contextId=fundContextId;
+  receipt.evidenceSource='STORED_METADATA';
+  receipt.run.validation={state:'PASSED',contractId:'securities-fund-lookthrough-v1',regressions:[{contextId:fundContextId,passed:true}]};
+  receipt.fundPreparation={requestId,basisDigest:'1'.repeat(64),inputDigest:'2'.repeat(64),schemaDigest:'3'.repeat(64),assertionDigest:'4'.repeat(64)};
+  const read=value=>readInvitedSqlContext({request:async path=>{
+    assert.equal(path,`/agent/tasks/${taskId}/chat-context?request_id=${requestId}&include=fund-preparation`);
+    return value;
+  }},{taskId,requestId,includeFundPreparation:true});
+  assert.deepEqual((await read(receipt)).fundPreparation,receipt.fundPreparation);
+  await assert.rejects(readInvitedSqlContext({request:async()=>receipt},{taskId,requestId}));
+  for(const change of [
+    value=>{value.fundPreparation.requestId=randomUUID();},
+    value=>{value.fundPreparation.schemaDigest='unverified';},
+    value=>{value.fundPreparation.unexpected=true;},
+    value=>{value.run.validation.state='UNCONFIRMED';},
+    value=>{value.contextId='holdings-t1';value.run.validation.regressions[0].contextId='holdings-t1';},
+  ]){
+    const changed=structuredClone(receipt);change(changed);
+    await assert.rejects(read(changed));
+  }
 });

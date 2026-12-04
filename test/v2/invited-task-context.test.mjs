@@ -75,10 +75,12 @@ for(const [label,readOnly] of [['FC read-only',true],['development-only FC',fals
     assert.doesNotMatch(JSON.stringify(r.body),/SYNTHETIC_PRIVATE|"remoteSubmission"|"rows"|"usedTokens"|"submittedBy"|"leaseToken"/);
     const reopened=await f.call(a.path,f.cookie);
     const {requestId,...expected}=r.body;assert.deepEqual(reopened.body,expected);
+    assert.deepEqual((await f.call(a.path+'?include=fund-preparation',f.cookie)).body,expected);
     assert.equal((await f.call(b.path,f.cookie)).body.run.id,b.run.id);
     assert.equal((await f.call(a.path)).status,401);assert.equal((await f.call(a.path,f.other)).status,404);
     assert.equal((await f.call(a.path+'?request_id='+b.key,f.cookie)).status,404);
-    for(const q of ['?request_id='+a.key+'&request_id='+b.key,'?actor=other','?request_id='])assert.equal((await f.call(a.path+q,f.cookie)).status,422);
+    for(const q of ['?request_id='+a.key+'&request_id='+b.key,'?actor=other','?request_id=','?include=unknown',
+      '?include=fund-preparation&include=fund-preparation'])assert.equal((await f.call(a.path+q,f.cookie)).status,422);
     assert.equal((await f.call(a.path,f.cookie,undefined,{'x-project-id':'wrong-project'})).status,403);
     assert.equal((await f.call(a.path,f.cookie,undefined,{authorization:'Bearer synthetic-unrelated'})).status,403);
     assert.equal((await f.call('/agent/tasks/'+a.task.id,f.other)).status,200);

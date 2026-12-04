@@ -2,6 +2,7 @@ import {validationFamilyForContext} from './context.mjs';
 import {validStoredAgentDerivation} from './agent-context-derivation.mjs';
 import {durableDeliveryMode,verifiedStoredCloudDevelopment} from './agent-development-workflow.mjs';
 import {storedExecutionStages,checkedLiveExecutionProjection} from './live-lifecycle-execution.mjs';
+import {fundAgentDeliveryAttribution} from './fund-delivery.mjs';
 
 const taskStatuses=new Set(['QUEUED','RUNNING','SUCCEEDED','FAILED','INTERRUPTED','CANCELLED','VALIDATION_FAILED']);
 const stages=new Set([...taskStatuses,'READY_FOR_MODEL','READY_FOR_RUN','WAITING_FOR_RUN','CANCELLING',
@@ -58,7 +59,7 @@ export function invitedRehearsalChecks(verification,contextId) {
 // This read deliberately does not call the development run endpoint: that path
 // can reconcile outstanding Worker results. SQL and checks are only projected
 // from the task's own saved revision and run.
-export function invitedTaskContext({store,project,actorId,taskId,requestId}) {
+export function invitedTaskContext({store,project,actorId,taskId,requestId,includeFundPreparation=false}) {
   const read=(kind,id)=>store.get(kind,id,project);
   const task=read('agent',taskId);
   if (!actorId || !task || task.id!==taskId || task.submittedBy!==actorId || task.projectId!==project ||
@@ -108,7 +109,13 @@ export function invitedTaskContext({store,project,actorId,taskId,requestId}) {
     else if (run.status==='VALIDATION_FAILED' && run.validation?.passed===false &&
         (run.validation.selectedPassed===false || regressions.some(item=>!item.passed))) state='FAILED';
   }
+  let fundPreparation;
+  if(includeFundPreparation&&state==='PASSED'&&task.fundPreparation){
+    try {fundPreparation=fundAgentDeliveryAttribution({agent:task,revision,run}).preparation;}
+    catch {return unknown;}
+  }
   return {...view,revision:code,evidenceState:retained?'RECORDED':'PENDING',
+    ...(fundPreparation?{fundPreparation}:{}),
     run:{id:run.id,revisionId:revision.id,revisionHash:revision.hash,status:run.status,
       ...(run.engine==='Apache Spark'?{engine:run.engine}:{}),
       ...(typeof run.engineVersion==='string' && /^\d+\.\d+\.\d+$/.test(run.engineVersion)?{engineVersion:run.engineVersion}:{}),

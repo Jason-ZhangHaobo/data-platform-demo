@@ -4523,10 +4523,13 @@ export function createV2Server(options = {}) {
         if (local) throw fail(404,'此入口属于受邀开发工作台');
         const session=auth.sessionFromHeaders(req.headers);
         if (req.headers.authorization!==undefined || !session) throw fail(403,'请使用原开发任务创建者的项目会话');
-        const requestId=url.searchParams.has('request_id')?url.searchParams.get('request_id'):undefined;
-        if (url.searchParams.size && (url.searchParams.size!==1 || typeof requestId!=='string' || !/^[A-Za-z0-9_-]{1,100}$/.test(requestId)))
-          throw fail(422,'请指定原任务编号和可选原创建请求编号');
-        return json(res,200,invitedTaskContext({store,project:PROJECT,actorId:session.user.id,taskId:invitedContextRoute[1],requestId}));
+        const requestId=url.searchParams.get('request_id')??undefined;
+        const include=url.searchParams.get('include');
+        if (url.searchParams.size!==Number(requestId!==undefined)+Number(include!==null)||
+            requestId!==undefined&&!/^[A-Za-z0-9_-]{1,100}$/.test(requestId)||include!==null&&include!=='fund-preparation')
+          throw fail(422,'请指定原任务编号和可选的原创建请求及基金准备来源');
+        return json(res,200,invitedTaskContext({store,project:PROJECT,actorId:session.user.id,taskId:invitedContextRoute[1],
+          requestId,includeFundPreparation:include==='fund-preparation'}));
       }
       const agentRequestLookup=path.match(/^\/api\/v2\/agent\/requests\/([A-Za-z0-9_-]{1,100})(\/execution-evidence)?$/);
       if(agentRequestLookup&&method==="GET"){

@@ -63,7 +63,7 @@ export default function InvitedTaskChat({api,authenticated,start,observeDevelopm
   const current=saved?.key===recordKey?saved:undefined;
   useEffect(()=>{
     if(!authenticated||!taskId)return;
-    const original={taskId,...(requestId?{requestId}:{})};
+    const original={taskId,requestId,includeFundPreparation:true};
     let active=true;
     let watching=false,readCount=0,timer:ReturnType<typeof setTimeout>|undefined;
     function schedule() {
@@ -116,6 +116,7 @@ export default function InvitedTaskChat({api,authenticated,start,observeDevelopm
           <Suspense fallback={<p role="status">正在打开交付文件…</p>}><InvitedTaskDelivery
             key={[value.taskId,value.requestId,value.revision.id,value.revision.hash,value.run.id].join(':')} api={api}
             source={{...selection,contextId:value.contextId,revisionId:value.revision.id,revisionHash:value.revision.hash,runId:value.run.id}}
+            fundPreparation={value.fundPreparation}
             verified={value.evidenceSource==='STORED_METADATA'&&value.run.validation.state==='PASSED'}
             testSource={value.evidenceSource==='TEST_HARNESS'} access={start}/></Suspense>}
       </>}
