@@ -4205,7 +4205,7 @@ test('invited structured holdings derivation reaches the original batch through 
   },null,2)+'\n',{mode:0o600,flag:'wx'});
 });
 
-async function fundPilotJourney(t,{publication=false,staged=false,reproduction}={}) {
+async function prepareInvitedFundTask(t,{publication=false,staged=false,reproduction}={}) {
   const modelMode=publication||staged?'LIVE_MODEL':'SYNTHETIC_MODEL';
   const fundStagesFixture=staged?{
     positionRows:"SELECT p.position_id, p.portfolio_id, p.fund_code, p.market_value FROM fund_positions p JOIN authorized_portfolios a ON p.portfolio_id=a.portfolio_id WHERE p.trade_date='{{trade_date}}' AND p.currency='CNY'",
@@ -4246,6 +4246,11 @@ async function fundPilotJourney(t,{publication=false,staged=false,reproduction}=
   assert.equal(created.body.mode,modelMode);
   assert.equal(created.body.fundPreparation.basisDigest,basis.digest);
   assert.equal((await f.call('/agent/tasks',request,key)).body.id,created.body.id);
+  return {f,created,context,contextId,otherId,basis,binding,modelMode,request,key};
+}
+
+async function fundPilotJourney(t,{publication=false,staged=false,reproduction}={}) {
+  const {f,created,context,contextId,otherId,basis,binding,modelMode,request,key}=await prepareInvitedFundTask(t,{publication,staged,reproduction});
   const path='/agent/tasks/'+created.body.id;
   const advance=task=>f.call(path+'/advance',{expectedVersion:task.version});
   if(staged){
@@ -4429,6 +4434,52 @@ async function fundPilotJourney(t,{publication=false,staged=false,reproduction}=
     fixtureResult,ownerViewHeaders:headers,workflowSelection:{taskId:done.body.id,contextId,
       revisionId:done.body.revisionId,runId:run.id,fundPreparation:done.body.fundPreparation,manual:false}};
 }
+test('an original invited fund request delegates signed development and one file rehearsal without changing its authorization',async t=>{
+  const {f,created,context,contextId,binding,request,key}=await prepareInvitedFundTask(t,{staged:true});
+  const {id,version}=created.body, path='/agent/tasks/'+id;
+  assert.equal((await f.call('/agent/tasks',{...request,background:true,rehearseFiles:true},key)).status,403);
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
+  const accepted=await f.call(path+'/background',{expectedVersion:version,prepareFiles:true,rehearseFiles:true});
+  assert.equal(accepted.status,202,accepted.body.code);
+  assert.equal(accepted.body.rehearseFiles,true);
+  const fire=async event=>{
+    const result=await f.privateCall(event);
+    assert.equal(result.status,200,result.body.code??result.body.message);
+    return result.body;
+  };
+  await f.restart();
+  await fire(f.wakes[0]);
+  await fire(f.wakes[1]);
+  const waiting=f.store.get('agent',id,PROJECT);
+  assert.equal(waiting.stage,'WAITING_FOR_RUN');
+  const development=f.store.get('run',waiting.runId,PROJECT).remoteSubmission.prepared;
+  const inputEvidence={protocol:'shuduo-spark-execution-input/v1',scope:'MANAGER_SCOPED_REGISTERED_TABLES',
+    contextId,inputHash:binding.inputHash,schemaHash:binding.schemaHash,tableCount:3};
+  const assertionEvidence={protocol:'shuduo-securities-assertion-evidence/v1',verifierRevision:'fund-lookthrough-v1',contentHash:binding.assertionHash};
+  const signedResult=job=>({status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,durationMs:100,
+    inputEvidence,rows:context.expected,testSqlValidation:{passed:true,sqlHash:sha256(JSON.parse(job.job.body).testSql)},
+    validation:{passed:true,selectedPassed:true,assertionEvidence,regressions:[{contextId,passed:true,assertionEvidence,inputEvidence}]}});
+  f.complete(development,signedResult(development));
+  await f.restart();
+  await fire(f.resultEvent(development.resultKey));
+  assert.equal((await fire(f.wakes[2])).rehearsalDispatch.state,'QUEUED');
+  assert.equal((await fire(f.wakes[3])).state,'BATCH_RESERVED');
+  const [delivery]=f.store.list('agent_delivery_task',PROJECT),[bundle]=f.store.list('delivery_package',PROJECT);
+  assert.equal(bundle.manifest.source.fundDevelopment.jobDigest,sha256(development.serialized));
+  assert.equal(bundle.manifest.source.revisionId,waiting.revisionId);
+  const rehearsal=delivery.remoteSubmission.prepared;
+  assert.notEqual(rehearsal.job.jobId,development.job.jobId);
+  f.complete(rehearsal,signedResult(rehearsal));
+  await f.restart();
+  const event=f.resultEvent(rehearsal.resultKey);
+  assert.equal((await fire(event)).state,'REHEARSAL_SETTLED');
+  assert.equal((await fire(event)).state,'REHEARSAL_ALREADY_SETTLED');
+  const result=await f.call(path+'/workflow');
+  assert.equal(result.body.delivery.stage,'AWAITING_ENGINEER_REVIEW');
+  assert.equal(result.body.verification.id,rehearsal.job.jobId);
+  assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:2});
+  assert.equal(f.store.list('release',PROJECT).length,0);
+});
 test('invited fund pilot binds one original request, approved trade date and signed Spark output',t=>fundPilotJourney(t));
 test('invited staged fund preserves authored stages through signed Spark and cold delivery recovery',async t=>{
   const {f,path,created,pack,run,context,verificationId,workflowSelection}=await fundPilotJourney(t,{staged:true});

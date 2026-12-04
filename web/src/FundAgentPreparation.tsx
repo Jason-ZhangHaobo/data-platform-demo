@@ -6,9 +6,10 @@ import { fundConstraintLabels, fundRequirementScope } from "../../src/v2/fund-re
 type Context = { id: string; name: string; businessDate?: string };
 type Api = <T>(path: string, body?: unknown, options?: { idempotencyKey?: string }) => Promise<T>;
 
-export default function FundAgentPreparation({ api, contexts, canWrite, onDirty, onExecute, executionDisabled, executionNotice, executionRequestId }: {
+export default function FundAgentPreparation({ api, contexts, canWrite, onDirty, onExecute, backgroundRehearsalAvailable, executionDisabled, executionNotice, executionRequestId }: {
   api: Api; contexts: Context[]; canWrite: boolean; onDirty: (value: boolean) => void;
-  onExecute: (receipt: FundPreparationReceipt) => void; executionDisabled: boolean; executionNotice?: string; executionRequestId?: string;
+  onExecute: (receipt: FundPreparationReceipt, rehearseInBackground: boolean) => Promise<void>;
+  backgroundRehearsalAvailable: boolean; executionDisabled: boolean; executionNotice?: string; executionRequestId?: string;
 }) {
   const [requestId, setRequestId] = useState(() => new URLSearchParams(location.search).get("fund_prepare_request") ?? "");
   const [open, setOpen] = useState(Boolean(requestId));
@@ -16,6 +17,8 @@ export default function FundAgentPreparation({ api, contexts, canWrite, onDirty,
   const [message, setMessage] = useState("");
   const [receipt, setReceipt] = useState<FundPreparationReceipt>();
   const executionLinked = receipt !== undefined && receipt.requestId === executionRequestId;
+  const [backgroundConsent, setBackgroundConsent] = useState(false);
+  const offerBackground = backgroundRehearsalAvailable && receipt?.scope === "PRIVATE_CLOUD_TEST";
   const [busy, setBusy] = useState(false);
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState("");
@@ -34,6 +37,7 @@ export default function FundAgentPreparation({ api, contexts, canWrite, onDirty,
   };
   const accept = (record: FundPreparationReceipt) => {
     setReceipt(record);
+    setBackgroundConsent(false);
     setContextId(record.input.contextId);
     setMessage(record.input.message);
     setMissing(false);
@@ -115,11 +119,18 @@ export default function FundAgentPreparation({ api, contexts, canWrite, onDirty,
         </div>
         <small>样例 T+1 {receipt.execution.rehearsalAt} · 口径摘要 <code title={receipt.basis.digest}>{receipt.basis.digest.slice(0, 12)}</code>
           {" · 独立断言 "}<code title={receipt.execution.assertionDigest}>{receipt.execution.assertionDigest.slice(0, 12)}</code></small>
+        {!executionLinked && offerBackground && <label className="agent-dev-consent">
+          <input type="checkbox" checked={backgroundConsent} disabled={!canWrite || busy || executionDisabled}
+            onChange={event => setBackgroundConsent(event.currentTarget.checked)} />
+          委托后台开发、校验并演练同一交付包一次。发布另行审阅。
+        </label>}
         <footer><p>{executionLinked ? "在下方查看对应任务、SQL 和校验。" :
           receipt.scope==="PRIVATE_CLOUD_TEST" ? "确认后使用隔离 Spark 核验登记交易日的组合敞口。" :
           "保存口径未调用模型。确认后可调用模型并运行本机 Spark。"}</p>
           {!executionLinked && <button className="button primary" disabled={!canWrite || busy || executionDisabled}
-            onClick={() => onExecute(receipt)}>确认并生成、校验 SQL</button>}
+            onClick={() => void onExecute(receipt, offerBackground && backgroundConsent)}>
+            {offerBackground && backgroundConsent ? "确认并委托后台开发与演练" : "确认并生成、校验 SQL"}
+          </button>}
           <button className="button" disabled={!canWrite || busy} onClick={() => {
             setReceipt(undefined); setMessage(""); setError(""); setMissing(false); persistId("");
           }}>新建基金准备</button>
