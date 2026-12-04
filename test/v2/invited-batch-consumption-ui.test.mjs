@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {pinInvitedPublication,pinInvitedBatch,invitedTaskSelection,invitedEditorLocation} from '../../web/src/invited-task-location.ts';
 import {prepareInvitedServices,readInvitedServiceCatalog,checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable} from '../../web/src/invited-batch-services.ts';
-import {runInvitedConsumptionPages,checkedConsumerPage,invitedPagePlan,invitedPaginationStatus} from '../../web/src/invited-consumption-pages.ts';
+import {runInvitedConsumptionPages,runInvitedFundConsumptionPages,checkedConsumerPage,invitedPagePlan,invitedPaginationStatus} from '../../web/src/invited-consumption-pages.ts';
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
+import {fundContractId} from '../../web/src/service-composition.ts';
 
 const uuid=randomUUID;
 
@@ -45,25 +46,35 @@ test('the selected batch and original request survive an editor round trip witho
   }
 });
 
-function fixture(t,total=2,{revokeFault}={}){
+function fixture(t,total=2,{revokeFault,fund=false,corruptFundPage=false}={}){
   const now=Date.now(),source={taskId:uuid(),packageDigest:'b'.repeat(64),releaseId:uuid(),runId:uuid(),revisionId:uuid(),
     scope:'PRIVATE_CLOUD_TEST',sourceKind:'AGENT'},batchId=uuid(),limits={timeoutMs:2000,rateLimitPerMinute:6},
     dapis=['holdings','cash'].map((slug,index)=>({slug,name:'测试 '+slug,fields:['client_id',index?'total_assets':'holding_market_value'],...limits})),
     xapi={name:'测试组合',slug:'summary',steps:dapis.map(s=>({alias:s.slug,dapiSlug:s.slug})),...limits};
   const scope={taskId:source.taskId,pilotId:'c'.repeat(64),startsAt:new Date(now-1000).toISOString(),expiresAt:new Date(now+120000).toISOString(),
     plan:{taskId:source.taskId,packageDigest:source.packageDigest,sourceReleaseRunId:batchId,applicationName:'虚构应用',dapis,xapi,agentConsumptionAvailable:true}};
+  if(fund)scope.plan.outputContractId=fundContractId;
   const all=dapis.map(spec=>{
-    const version={id:uuid(),sourceReleaseRunId:batchId,sourcePackageDigest:source.packageDigest,fields:spec.fields,configHash:'e'.repeat(64),...limits};
+    const version={id:uuid(),sourceReleaseRunId:batchId,sourcePackageDigest:source.packageDigest,fields:spec.fields,configHash:'e'.repeat(64),...limits,...(fund?{outputContractId:fundContractId}:{})};
     return {scope:source.scope,serviceType:'DAPI',slug:spec.slug,id:uuid(),pilotId:scope.pilotId,name:spec.name,status:'PUBLISHED',currentVersion:version,publishedVersion:version};
   });
   const steps=all.map(s=>({alias:s.slug,dapiId:s.id,dapiVersionId:s.currentVersion.id}));
-  const xv={id:uuid(),configHash:'f'.repeat(64),steps,...limits};
+  const xv={id:uuid(),configHash:'f'.repeat(64),steps,...limits,...(fund?{outputContractId:fundContractId}:{})};
   all.push({scope:source.scope,serviceType:'XAPI',slug:xapi.slug,id:uuid(),name:xapi.name,pilotId:scope.pilotId,status:'PUBLISHED',currentVersion:xv,publishedVersion:xv});
   const run={id:batchId,releaseId:source.releaseId,sourceAgentTaskId:source.taskId,scope:source.scope,sourceRevisionId:source.revisionId,sourceRunId:source.runId,
     status:'SUCCEEDED',published:true,schedulerTriggered:true,engine:'Apache Spark',mainSqlExecuted:true,testSqlValidation:{passed:true},validation:{passed:true},packageDigest:source.packageDigest,rowCount:total};
+  const date='2026-09-11',sourceEvidence={protocol:'shuduo-fund-consumption-source/v1',businessDate:date,
+    batchId,releaseId:source.releaseId,packageDigest:source.packageDigest,contractId:fundContractId,rowCount:total};
+  if(fund)Object.assign(run,{businessDate:date,sourceEvidence});
   const rows={DAPI:[{client_id:'A',holding_market_value:'5.00'},{client_id:'B',holding_market_value:'6.00'}],
     XAPI:[{client_id:'A',holdings:{holding_market_value:'5.00'},cash:{total_assets:'8.00'}},{client_id:'B',holdings:{holding_market_value:'6.00'},cash:{total_assets:'9.00'}}]};
   for(const type of ['DAPI','XAPI'])rows[type]=Array.from({length:total},(_,i)=>({...rows[type][i%2],client_id:i<2?'AB'[i]:'CLIENT-'+i}));
+  if(fund){
+    const group=i=>({portfolio_id:'FUND-'+i,trade_date:date});
+    rows.DAPI=Array.from({length:total},(_,i)=>({...group(i%2+1),asset_class:'asset-'+i,exposure_amount:'1.00'}));
+    rows.XAPI=[1,2].map(i=>({...group(i),exposures:rows.DAPI.filter(row=>row.portfolio_id==='FUND-'+i)}));
+  }
+  const unit=type=>type==='DAPI'?'FUND_EXPOSURE_ROWS':'PORTFOLIO_DATE_GROUPS';
   const app={id:uuid(),scope:source.scope,pilotId:scope.pilotId,pilotStartsAt:Date.parse(scope.startsAt),name:scope.plan.applicationName,
     expiresAt:scope.expiresAt,status:'ACTIVE',serviceIds:[all[0].id,all[2].id]};
   let issued=false,requestId,posts=0,badRows=false,checks=0,revokeAttempts=0,revocationReads=0;
@@ -85,7 +96,7 @@ function fixture(t,total=2,{revokeFault}={}){
       if(path.endsWith('/consumption-jobs')){
         assert.equal(options.idempotencyKey,requestId);
         return {...body,requestId,wakeId:uuid(),protocol:'shuduo-agent-consumption-wake/v1',state:'COMPLETED',agentInitiated:true,externalSystemVerified:false,
-          calls:await Promise.all([all[0],all[2]].map(async s=>({type:s.serviceType,versionId:s.publishedVersion.id,serviceId:s.id,rowCount:total,
+          calls:await Promise.all([all[0],all[2]].map(async s=>({type:s.serviceType,versionId:s.publishedVersion.id,serviceId:s.id,rowCount:rows[s.serviceType].length,...(fund?{paginationUnit:unit(s.serviceType)}:{}),
             rowsDigest:await reportEvidenceDigest(rows[s.serviceType]),callIdDigest:await reportEvidenceDigest(s.id),paginationDigest:'d'.repeat(64)})))};
       }
       if(path==='/data-services/applications/'+app.id+'/revoke'){
@@ -103,15 +114,18 @@ function fixture(t,total=2,{revokeFault}={}){
   t.after(()=>original?Object.defineProperty(globalThis,'location',original):delete globalThis.location);
   t.mock.method(globalThis,'fetch',async(path,options)=>{
     assert.equal(options.credentials,'omit');assert.equal(options.redirect,'error');assert.ok(options.headers.Authorization);
-    const url=new URL(path,location);assert.equal(url.origin,location.origin);assert.equal(url.searchParams.size,2);
-    const {pageSize,totalPages}=invitedPagePlan(total);assert.equal(Number(url.searchParams.get('page_size')),pageSize);
+    const url=new URL(path,location);assert.equal(url.origin,location.origin);assert.equal(url.searchParams.size,fund?3:2);
+    if(fund)assert.equal(url.searchParams.get('trade_date'),date);
+    const s=url.pathname.includes('/dapis/')?all[0]:all[2],page=Number(url.searchParams.get('page'));
+    const {pageSize,totalPages,total:pageTotal}=invitedPagePlan(rows[s.serviceType].length);assert.equal(Number(url.searchParams.get('page_size')),pageSize);
     checks++;
     if(app.status==='REVOKED')return Response.json({code:'TOKEN_INVALID'},{status:401});
-    const s=url.pathname.includes('/dapis/')?all[0]:all[2],page=Number(url.searchParams.get('page'));
     return Response.json({scope:source.scope,localTestOnly:false,callId:uuid(),service:{type:s.serviceType,id:s.id,slug:s.slug,versionId:s.publishedVersion.id,...(s.serviceType==='XAPI'?{steps}:{})},
-      data:badRows?[{client_id:'wrong'}]:rows[s.serviceType].slice((page-1)*pageSize,page*pageSize),pagination:{page,pageSize,total,totalPages}});
+      ...(fund?{resultContract:{id:fundContractId,paginationUnit:unit(s.serviceType)},sourceEvidence:s.serviceType==='DAPI'?
+        {...sourceEvidence,...(corruptFundPage?{batchId:uuid()}:{})}:{protocol:'shuduo-fund-composition-source/v1',children:[sourceEvidence,sourceEvidence]}}:{}),
+      data:badRows?[{client_id:'wrong'}]:rows[s.serviceType].slice((page-1)*pageSize,page*pageSize),pagination:{page,pageSize,total:pageTotal,totalPages}});
   });
-  const perform=(transport=api)=>runInvitedConsumptionPages(transport,scope,source,batchId,()=>{},id=>{requestId=id;},()=>{});
+  const perform=(transport=api)=>(fund?runInvitedFundConsumptionPages:runInvitedConsumptionPages)(transport,scope,source,batchId,()=>{},id=>{requestId=id;},()=>{});
   return {source,scope,batchId,perform,app,api,services:all,counts:()=>[posts,checks],
     revocationTraffic:()=>[revokeAttempts,revocationReads],badRows:()=>{badRows=true;}};
 }
@@ -127,6 +141,21 @@ test('one short grant binds the signed request, four credential-only pages, revo
   assert.equal(invitedConsumptionWritable(f.scope,f.source,f.batchId,{canConsume:true,sessionExpiresAt:f.scope.expiresAt}),true);
   assert.equal(invitedConsumptionWritable(f.scope,f.source,uuid(),{canConsume:true,sessionExpiresAt:f.scope.expiresAt}),false);
   assert.equal(invitedConsumptionWritable(f.scope,f.source,f.batchId,{canConsume:true,sessionExpiresAt:f.scope.expiresAt},Date.parse(f.scope.expiresAt)),false);
+});
+
+test('fund pagination uses separate group and exposure totals, then checks the revoked token',async t=>{
+  const f=fixture(t,7,{fund:true,revokeFault:'AFTER'});
+  assert.deepEqual(await f.perform(),{dapiPages:2,exposures:7,xapiPages:2,groups:2});
+  assert.deepEqual(f.counts(),[3,5]);
+  assert.equal(f.app.status,'REVOKED');
+  assert.deepEqual(f.revocationTraffic(),[1,1]);
+});
+
+test('fund pages with an unrelated batch are rejected even when their rows match, and the original app is revoked',async t=>{
+  const f=fixture(t,7,{fund:true,corruptFundPage:true});
+  await assert.rejects(f.perform(),/原批次/);
+  assert.equal(f.app.status,'REVOKED');
+  assert.deepEqual(f.counts(),[3,1]);
 });
 
 test('the batch verifies the original token refusal after losing the committed revocation response',async t=>{

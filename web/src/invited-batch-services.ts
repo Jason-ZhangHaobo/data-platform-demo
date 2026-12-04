@@ -7,7 +7,7 @@ import {serviceSourcesPath,sourceRunEligible,sourceRunMatches,type ServiceSource
 export type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
 export type Source=ServiceSourceBinding & {sourceKind:'AGENT';taskId:string;runId:string;revisionId:string;scope:'PRIVATE_CLOUD_TEST'};
 export type Scope=ConsumptionScope & {pilotId:string;plan:NonNullable<ConsumptionScope['plan']>};
-type Run=Parameters<typeof sourceRunMatches>[0] & {rowCount?:number};
+type Run=Parameters<typeof sourceRunMatches>[0] & {rowCount?:number;businessDate?:string;sourceEvidence?:unknown};
 type Service=Parameters<typeof agentConsumptionTarget>[2][number] & {scope:string;currentVersion?:{configHash:string}};
 type Application=Parameters<typeof agentConsumptionTarget>[3][number] & {pilotStartsAt?:number;createdAt?:string};
 function applicationWindowMatches(app:Application,scope:Scope){
@@ -73,7 +73,8 @@ export async function readInvitedServiceCatalog(api:Api,scope:Scope,source:Sourc
   if(applications.length&&(!target||!uuid(target.application.id)||!Array.isArray(target.application.serviceIds)||target.application.serviceIds.length!==2||
     !['ACTIVE','REVOKED','EXPIRED'].includes(target.application.status)||!Number.isFinite(Date.parse(target.application.expiresAt??''))))throw bad();
   const grantCurrent=Boolean(target&&applicationWindowMatches(applications[0],scope));
-  return {services,target,grantCurrent,rowCount:selected[0].rowCount};
+  return {services,target,grantCurrent,rowCount:selected[0].rowCount,
+    businessDate:selected[0].businessDate,sourceEvidence:selected[0].sourceEvidence};
 }
 // A user may resume this preparation after the issuer has returned only part of the plan.
 export async function prepareInvitedServices(api:Api,scope:Scope,source:Source,batchId:string,assertOpen:()=>void){

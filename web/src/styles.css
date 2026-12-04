@@ -2598,6 +2598,7 @@ kbd {
   font-size: 12px;
 }
 .service-source-feedback details {min-width:0;max-width:100%;overflow-wrap:anywhere}
+.service-scope-summary > div {min-width:0;overflow-wrap:anywhere}
 .service-source-ids {margin:12px 0}
 .service-source-ids dt {font-weight:600}
 .service-source-ids dd {margin:2px 0 8px}

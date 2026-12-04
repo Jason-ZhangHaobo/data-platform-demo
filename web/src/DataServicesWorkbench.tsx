@@ -7,7 +7,8 @@ import { customerGrantBatch, loadPendingRevocation, loadPendingServiceDraft, loa
   loadServiceSwitchRequest, readServiceSwitchRequest, saveServiceSwitchRequest, type ServiceSwitchRequest, type ServiceSwitchReadReceipt,
   readServiceApplicationStatus, reviewedGrantVersions, revokeServiceApplication, savePendingRevocation,
   saveReviewedGrant, type ReviewedGrantRequest } from "./service-grant-recovery";
-import {agentConsumptionTarget} from "./agent-consumption-view";
+import {agentConsumptionLocation,agentConsumptionTarget} from "./agent-consumption-view";
+import type {Source as InvitedBatchSource} from './invited-batch-services';
 const AgentConsumptionPanel=lazy(()=>import('./AgentConsumptionPanel'));
 import { isFundContext } from "../../src/v2/fund-contexts.mjs";
 import { compositionChoices, fundContractId } from "./service-composition";
@@ -295,6 +296,7 @@ function ActiveDataServicesWorkbench({
     [busy, setBusy] = useState(""),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
+  const [fundPageConsent,setFundPageConsent]=useState<string>(),fundPageFlight=useRef(false);
   const grantStorageKey = `shuduo:reviewed-grant:${grantRecoveryScope ?? "local"}`;
   const [pendingGrant,setPendingGrant]=useState(()=>loadReviewedGrant(grantStorageKey));
   const revokeStorageKey = grantStorageKey + ":revocation";
@@ -390,6 +392,11 @@ function ActiveDataServicesWorkbench({
   const sourceContract=distributionMetadataById(eligibleRuns.find(run=>run.id===sourceRunId)?.outputContractId),selectedContract=distributionMetadataById(selected?.currentVersion?.outputContractId);
   const syncSource = eligibleRuns.find(run=>run.id===sourceRunId&&run.sourceEvidence?.protocol==="shuduo-sync-sql-consumption-source/v1")?.sourceEvidence;
   const isFundSource = eligibleRuns.some(run => run.id === sourceRunId && run.outputContractId === fundContractId);
+  const fundPageSource:InvitedBatchSource|undefined=isFundSource&&binding?.sourceKind==='AGENT'&&binding.scope==='PRIVATE_CLOUD_TEST'&&
+    binding.taskId&&binding.revisionId&&binding.runId ? {...binding,sourceKind:'AGENT',scope:'PRIVATE_CLOUD_TEST',
+      taskId:binding.taskId,revisionId:binding.revisionId,runId:binding.runId}:undefined;
+  const offerFundPages=Boolean(canWrite&&fundPageSource&&scopePlan?.outputContractId===fundContractId&&
+    scopePlan.agentConsumptionAvailable===true&&plannedApplicationBody&&!appAlreadyExists&&!pendingGrant&&!pendingRevocation);
   const isFundService = selected?.currentVersion?.outputContractId === fundContractId;
   const grantVersion=selected?.publishedVersion;
   const grantBatch=consumptionScope?undefined:customerGrantBatch(selected,dapis);
@@ -530,6 +537,27 @@ function ActiveDataServicesWorkbench({
     setSourceRead({key,state:"READY"});
     }catch(cause){if(current()){const failure=cause as Error&{status?:number;code?:string};setSourceRead({key,state:"ERROR",message:failure.message,loginRequired:failure.status===401||failure.code==="AUTHENTICATION_REQUIRED"});}throw cause;}
   };
+  async function verifyFundPages(){
+    const scope=consumptionScope,source=fundPageSource;
+    if(!offerFundPages||fundPageConsent!==scopeKey||busy||fundPageFlight.current||!consumptionPlanAvailable(scope)||!source)return;
+    const current=()=>alive.current&&sourceContext.current===scopeKey;
+    const assertOpen=()=>{
+      if(!current()||!consumptionWindowOpen(scope))throw Error('原消费窗口已变化，请查回本批应用及调用记录。');
+    };
+    fundPageFlight.current=true;setFundPageConsent(undefined);setBusy('fund-pages');setError('');setNotice('正在核对本批固定接口…');
+    try{
+      const {runInvitedFundConsumptionPages}=await import('./invited-consumption-pages');
+      assertOpen();
+      const result=await runInvitedFundConsumptionPages(api,scope,source,scope.plan.sourceReleaseRunId,assertOpen,
+        requestId=>{history.replaceState(history.state,'',agentConsumptionLocation(location.href,requestId));},
+        message=>{if(current())setNotice(message);});
+      if(current())setNotice(`分页通过。金额 DAPI ${result.dapiPages} 页、${result.exposures} 条敞口，组合 XAPI ${result.xapiPages} 页、${result.groups} 个组合日期组。应用已撤销，原凭证返回 HTTP 401。`);
+    }catch(cause){if(current()){setNotice('');setError(`${(cause as Error).message} 请核对本批原应用和回执。`);}}
+    finally{
+      fundPageFlight.current=false;
+      if(current()){setBusy('');await reload().catch(()=>{});}
+    }
+  }
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;sourceRequest.current++;};},[]);
   useEffect(() => {
     const marker=servicePlanMarker(location.href);setSelectedId("");setSourceRunId(scopePlan?.sourceReleaseRunId??((boundPlannerAllowed||privateContextAllowed)&&!marker.invalid?marker.batchId:undefined)??"");setHoldingsVersionId("");setCashVersionId("");setTestReceipt(undefined);setIssuedToken("");setTokenVisible(false);setVersionReview(undefined);setRecoveryReport(undefined);setOpenApi(undefined);
@@ -1064,7 +1092,14 @@ function ActiveDataServicesWorkbench({
           </div>
         </details>
       </section>}
-      {consumptionScope&&<section className="service-feedback" role="status" aria-label="接口消费试点范围"><div><strong>仅本次冻结接口计划 · 不重新计算业务数据</strong><p>{canWrite?"允许手动创建、测试、发布本计划接口，并创建及撤销唯一测试应用。":"当前消费窗口未开放、已到期或计划不可用；保持只读，不发行凭证。"} 不开放模型规划、代码开发、业务批次发布或接口版本切换。</p>{scopePlan&&<><p>源{scopePlan.manualDeliveryTaskId?"手工交付":"任务"}：{scopePlan.manualDeliveryTaskId??scopePlan.taskId}<br/>源发布批次：{scopePlan.sourceReleaseRunId}<br/>包摘要：{scopePlan.packageDigest}</p><small>接口：{scopePlan.dapis.map(d=>d.name).join("、")}、{scopePlan.xapi.name}。应用：{scopePlan.applicationName}；{isFundSource?"直接授权金额查询与组合查询，占比接口只由组合调用。":"只授权直接查询持仓和组合资产，现金接口未单独授权。"}</small></>}<p>截止：{consumptionScope.expiresAt?new Date(consumptionScope.expiresAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"}):"未确认"}（北京时间）。凭证到期后失效，历史调用证据保留。</p></div></section>}
+      {consumptionScope&&<section className="service-feedback service-scope-summary" role="status" aria-label="接口消费试点范围"><div><strong>仅本次冻结接口计划 · 不重新计算业务数据</strong><p>{canWrite?"允许手动创建、测试、发布本计划接口，并创建及撤销唯一测试应用。":"当前消费窗口未开放、已到期或计划不可用；保持只读，不发行凭证。"} 不开放模型规划、代码开发、业务批次发布或接口版本切换。</p>{scopePlan&&<><p>源{scopePlan.manualDeliveryTaskId?"手工交付":"任务"}：{scopePlan.manualDeliveryTaskId??scopePlan.taskId}<br/>源发布批次：{scopePlan.sourceReleaseRunId}<br/>包摘要：{scopePlan.packageDigest}</p><small>接口：{scopePlan.dapis.map(d=>d.name).join("、")}、{scopePlan.xapi.name}。应用：{scopePlan.applicationName}；{isFundSource?"直接授权金额查询与组合查询，占比接口只由组合调用。":"只授权直接查询持仓和组合资产，现金接口未单独授权。"}</small></>}<p>截止：{consumptionScope.expiresAt?new Date(consumptionScope.expiresAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"}):"未确认"}（北京时间）。凭证到期后失效，历史调用证据保留。</p></div></section>}
+      {offerFundPages&&<section className="service-definition" aria-label="基金测试消费分页">
+        <label><input type="checkbox" checked={fundPageConsent===scopeKey} disabled={!!busy}
+          onChange={event=>setFundPageConsent(event.currentTarget.checked?scopeKey:undefined)}/>
+          同意签发本批唯一测试应用、委托 Agent 查询、核对敞口与组合分页并撤销授权。</label>
+        <button type="button" className="button" disabled={!!busy||fundPageConsent!==scopeKey} onClick={()=>void verifyFundPages()}>
+          核对基金分页并撤销测试应用</button>
+      </section>}
       {scopeConflict&&<div className="service-feedback error" role="alert">发现同名服务不属于本次试点或其版本配置与计划不符；不会混入、覆盖或更新旧服务，请先核对来源。</div>}
       {!servicePlanningOnly&&<div className="service-flow" aria-label="数据服务生命周期">
         {flowSteps.map(({ Icon: FlowIcon, number, title, description }) => {
