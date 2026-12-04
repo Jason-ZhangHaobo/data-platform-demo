@@ -7031,7 +7031,11 @@ export function createV2Server(options = {}) {
             throw fail(422, "请指定原发布、开发批次、交付包和演练");
           const history = cloudPublicationHistory.savedDetail(agent.id, selector);
           if (!historyDownload) return json(res, 200, history);
-          const observation = savedServiceEvidenceEnabled
+          const servicePlan = serviceAccess?.plan;
+          const sameFundConsumptionRelease = privateServices && developmentSessionView?.consumptionOnly && !developmentSessionView.readOnly &&
+            history.release?.fundBusinessDate && servicePlan?.taskId === agent.id && servicePlan.packageDigest === history.release.packageDigest &&
+            history.runs.some(batch => batch.id === servicePlan.sourceReleaseRunId);
+          const observation = savedServiceEvidenceEnabled || sameFundConsumptionRelease
             ? await publicationConsumptionObservation(history, batchId => privateServiceRoutes.readTaskEvidence(req, new URLSearchParams({
               agent_task_id:agent.id,release_id:selector.releaseId,package_digest:selector.packageDigest,release_batch_id:batchId,
             }), undefined, {publicationAttachment:true})) : undefined;

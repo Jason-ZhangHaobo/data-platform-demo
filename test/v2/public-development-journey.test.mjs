@@ -4831,8 +4831,8 @@ test('invited fund consumption serves both original batches with pinned and revo
   const contractId=context.outputContractId, keys=['portfolio_id','trade_date','asset_class'];
   const releaseQuery=new URLSearchParams({agent_task_id:created.id,package_digest:pack.digest,release_id:releaseId});
   const evidencePath='/data-services/task-evidence?'+releaseQuery;
-  const downloadPath=publicationHistoryDownloadPath(created.id,{sourceKind:'AGENT',releaseId,packageDigest:pack.digest,
-    sourceRunId:created.runId,verificationId});
+  const downloadSelector={sourceKind:'AGENT',releaseId,packageDigest:pack.digest,sourceRunId:created.runId,verificationId};
+  const downloadPath=publicationHistoryDownloadPath(created.id,downloadSelector);
   const beforeConsumption=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
   assert.equal(beforeConsumption.status,200,beforeConsumption.body.message);
   assert.deepEqual(beforeConsumption.body.consumption.batches,ids.map((batchId,index)=>({batchId,sequence:index+1,status:'READ',calls:[]})));
@@ -4864,6 +4864,7 @@ test('invited fund consumption serves both original batches with pinned and revo
     if(otherSources.ok)assert.deepEqual(await otherSources.json(),[]);
     else assert.equal(otherSources.status,403);
     assert.equal((await fetch(f.base+evidencePath,{headers:ownerViewHeaders})).status,403);
+    assert.equal((await fetch(f.base+downloadPath,{headers:ownerViewHeaders})).status,403);
     assert.equal((await f.call('/data-services/dapis',{...amount,sourceReleaseRunId:ids[1-index]},randomUUID())).status,403);
     const make=async(type,body)=>{
       const made=await f.call('/data-services/'+type,body,randomUUID());
@@ -4978,9 +4979,22 @@ test('invited fund consumption serves both original batches with pinned and revo
     assert.ok(!JSON.stringify(result.body).includes(token));
     assert.deepEqual(result.body.agentConsumptionRequests,[{requestId,...signedInput}]);
     assert.equal((await f.call(evidencePath)).body.status,index===0?'PENDING':'VERIFIED');
+    const activeAttachment=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
+    assert.equal(activeAttachment.status,200,activeAttachment.body.message);
+    const activeEvidence=await readPublicationHistoryAttachment({request:async()=>Buffer.from(JSON.stringify(activeAttachment.body))},created.id,downloadSelector);
+    assert.deepEqual(activeEvidence.agentConsumption.batches.map(batch=>batch.sameApplicationAndVersionsWithCompleteExternalPagination),index===0?[1,0]:[1,1]);
+    assert.equal(f.store.list('service_call',PROJECT).length,logsBefore);
     reports.push({batch:batchId,versions:{amount:a.publishedVersionId,ratio:b.publishedVersionId,composition:x.publishedVersionId},
       successfulCallIds:calls,verifiedCalls:calls.length,revoked:true,exposures,portfolios,signedRequestId:requestId,signedReceipt});
   }
+  const otherBatchPlan=JSON.parse(f.env.V2_PUBLIC_SERVICE_PLAN);
+  f.env.V2_PUBLIC_SERVICE_PLAN=JSON.stringify({...otherBatchPlan,sourceReleaseRunId:randomUUID()});
+  await f.restart();
+  const outsideWindow=await f.call(downloadPath,undefined,undefined,{nativeDownload:true});
+  assert.equal(outsideWindow.status,200);
+  assert.equal(outsideWindow.body.monitoringVerified,true);
+  assert.equal(outsideWindow.body.consumption,undefined);
+  assert.equal(outsideWindow.body.agentConsumption,undefined);
   f.env.V2_FC_PUBLIC_READ_ONLY='true';
   f.env.V2_PRIVATE_DATA_SERVICES_ENABLED='false';
   delete f.env.V2_FC_PUBLIC_WRITE_SCOPE;
