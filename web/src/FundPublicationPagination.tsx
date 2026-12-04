@@ -1,38 +1,17 @@
 import {useEffect,useRef,useState} from 'react';
 import {RefreshCw} from 'lucide-react';
-import {publicationHistoryDownloadPath} from '../../src/v2/publication-request.mjs';
-import {fundPublicationPairStatus} from '../../src/v2/publication-consumption-check.mjs';
-import {checkedAgentPublication} from './agent-delivery-evidence-read';
-import {invitedPublicationMonitor} from './invited-publication-monitor';
+import {readFundPublicationPagination,type FundPublicationPaginationTarget} from './fund-publication-pagination';
 import type {Api} from './invited-batch-services';
 import './invited-task-chat.css';
 
-type Target={taskId:string;releaseId:string;revisionId:string;revisionHash:string;sourceRunId:string;packageId:string;packageDigest:string;verificationId:string;
-  reviewDigest:string;businessDate:string;batchIds:readonly [string,string]};
-type Status=ReturnType<typeof fundPublicationPairStatus>[number];
+type Status=Awaited<ReturnType<typeof readFundPublicationPagination>>[number];
 const labels:Record<Status,string>={
   COMPLETE:'分页通过 · 应用已撤销',
   PENDING:'待核对同一应用的签名调用、分页或撤销',
   UNCONFIRMED:'分页记录暂未确认',
 };
 
-export async function readFundPublicationPagination(api:Api,target:Target) {
-  const {taskId,releaseId,revisionId,revisionHash,sourceRunId,packageId,packageDigest,verificationId,reviewDigest,businessDate,batchIds}=target;
-  const selector={sourceKind:'AGENT' as const,sourceRunId,packageDigest,verificationId};
-  const raw=await api<unknown>(publicationHistoryDownloadPath(taskId,{...selector,releaseId}));
-  const history=checkedAgentPublication(raw,{taskId,scope:'PRIVATE_CLOUD_TEST',selector,releaseId,requireRelease:true});
-  const {pair,complete}=invitedPublicationMonitor(history);
-  if(history.readMode!=='SAVED_HISTORY'||!complete||history.release?.sourceRevisionId!==revisionId||
-     history.release.sourceCodeHash!==revisionHash||history.release.packageId!==packageId||
-     history.release.reviewDigest!==reviewDigest||history.release.fundBusinessDate!==businessDate||
-     pair?.firstBatchId!==batchIds[0]||pair.secondBatchId!==batchIds[1]||
-     !history.runs.every(run=>run.finishedAt))
-    throw Error('基金分页回执与原发布版本或两批监控记录未能对应。');
-  const {consumption,agentConsumption}=raw as {consumption?:unknown;agentConsumption?:unknown};
-  return fundPublicationPairStatus(consumption,agentConsumption,[...history.runs].sort((a,b)=>a.sequence-b.sequence));
-}
-
-export function FundPublicationPagination({api,target,disabled}:{api:Api;target:Target;disabled:boolean}) {
+export function FundPublicationPagination({api,target,disabled}:{api:Api;target:FundPublicationPaginationTarget;disabled:boolean}) {
   const [results,setResults]=useState<Status[]>();
   const [error,setError]=useState(''),[reading,setReading]=useState(false);
   const active=useRef(false),flight=useRef(false);

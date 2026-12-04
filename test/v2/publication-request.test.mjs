@@ -11,6 +11,7 @@ import {publicationSelectorInput,publicationReadPath,publicationHistoryPath,publ
 import {publicationHistoryExport,publicationConsumptionProtocol} from '../../src/v2/publication-history-export.mjs';
 import {readPublicationHistoryAttachment} from '../../src/v2/publication-history-file.mjs';
 import {fundPublicationPairStatus,publicationAgentConsumptionProtocol} from '../../src/v2/publication-consumption-check.mjs';
+import {readFundPublicationPagination} from '../../web/src/fund-publication-pagination.ts';
 
 const taskId='00000000-0000-4000-8000-000000000001',runId='00000000-0000-4000-8000-000000000002',verificationId='00000000-0000-4000-8000-000000000003',releaseId='00000000-0000-4000-8000-000000000004';
 const manual={sourceKind:'MANUAL',sourceRunId:runId,packageDigest:'a'.repeat(64),verificationId};
@@ -81,6 +82,24 @@ test('fund batch pagination requires the original application, both versions, fu
   assert.deepEqual(fundPublicationPairStatus(consumption,undefined,runs),['PENDING','PENDING']);
   assert.throws(()=>compare(firstChanged({callIdDigest:agent.batches[0].delegations[0].calls[0].callIdDigest})),/未确认/);
   assert.throws(()=>compare({...consumption,batches:consumption.batches.toReversed()}),/未确认/);
+});
+
+test('the fund workbench reads the original attachment once and rejects unconfirmed or differently reviewed releases',async()=>{
+  const attachment=attachmentFixture({fund:true}),release=attachment.release;
+  const target={taskId,releaseId,revisionId:release.sourceRevisionId,revisionHash:release.sourceCodeHash,sourceRunId:runId,
+    packageId:release.packageId,packageDigest:release.packageDigest,verificationId,reviewDigest:release.reviewDigest,
+    businessDate:release.fundBusinessDate,batchIds:attachment.runs.map(run=>run.id)};
+  const requests=[];
+  const read=(value,selected=target)=>readFundPublicationPagination(async(path,body)=>{
+    assert.equal(body,undefined);
+    requests.push(path);
+    return value;
+  },selected);
+  assert.deepEqual(await read(attachment),['PENDING','PENDING']);
+  assert.deepEqual(requests,[publicationHistoryDownloadPath(taskId,selection)]);
+  for(const changed of [{reviewDigest:'f'.repeat(64)},{batchIds:target.batchIds.toReversed()},{businessDate:'2026-09-11'}])
+    await assert.rejects(read(attachment,{...target,...changed}),/未能对应/);
+  await assert.rejects(read({...attachment,monitoringVerified:false}),/未能对应/);
 });
 
 function attachmentClient(body, requests, override={}) {

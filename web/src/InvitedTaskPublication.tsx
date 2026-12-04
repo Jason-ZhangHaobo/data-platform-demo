@@ -14,6 +14,7 @@ import {publicationHistoryExportHref,publicationMonitorHref} from './ops-publica
 import {invitedPublicationPin,pinInvitedPublication,type InvitedApprovalPin,type InvitedEditorSource} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import type {PublicationTarget} from './AuthDialog';
+import type {FundPublicationPaginationTarget} from './fund-publication-pagination';
 
 type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
 type Source=InvitedEditorSource & {runId:string};
@@ -163,6 +164,11 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const consumptionSource=useMemo(()=>release?{sourceKind:'AGENT' as const,scope:'PRIVATE_CLOUD_TEST' as const,
     taskId,revisionId,runId,packageDigest,releaseId:release.id}:undefined,[release?.id,taskId,revisionId,runId,packageDigest]);
   const monitor=saved&&invitedPublicationMonitor(saved.history);
+  const fund=Boolean(release?.fundBusinessDate);
+  const fundPagination:FundPublicationPaginationTarget|undefined=release?.fundBusinessDate&&release.reviewDigest&&monitor?.pair?{
+    ...exact,releaseId:release.id,sourceRunId:runId,reviewDigest:release.reviewDigest,businessDate:release.fundBusinessDate,
+    batchIds:[monitor.pair.firstBatchId,monitor.pair.secondBatchId],
+  }:undefined;
   const observe=shouldObserveInvitedPublication(saved?.history,approval?.background?.state==='QUEUED'||approvalProgress.queued);
   useEffect(()=>{
     if(observe&&!readError)return observePublication(load);
@@ -213,8 +219,8 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
       {!review&&!activeWindow()&&<p>{verified?'发布操作须进入此包及演练的受邀发布窗口。':'原开发或签名演练依据尚待核对。'}</p>}
     </>}
     {consumptionSource&&access.consumptionSupported&&!readError&&monitor?.complete&&monitor.pair&&<Suspense fallback={<p role="status">正在打开批次接口记录…</p>}>
-      <InvitedBatchConsumption key={consumptionSource.releaseId} api={api} source={consumptionSource} access={access}
-        verified={verified&&!reading&&!busy} fund={Boolean(release?.fundBusinessDate)} batchIds={[monitor.pair.firstBatchId,monitor.pair.secondBatchId]}/>
+      <InvitedBatchConsumption key={JSON.stringify(fundPagination??consumptionSource)} api={api} source={consumptionSource} access={access}
+        verified={verified&&!reading&&!busy} fund={fund} fundPagination={fundPagination} batchIds={[monitor.pair.firstBatchId,monitor.pair.secondBatchId]}/>
     </Suspense>}
     {review&&!release&&activeWindow()&&review.preflight.approvalRequestId&&<>
       <AgentPublicationReview cloud packageDigest={packageDigest} revisionId={revisionId} runId={runId} verificationId={verificationId}

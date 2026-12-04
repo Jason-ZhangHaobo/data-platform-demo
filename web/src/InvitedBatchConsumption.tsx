@@ -12,8 +12,9 @@ import {checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptio
   issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Original,type Source} from './invited-batch-services';
 import {fundPaginationNotice,invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages,runInvitedFundConsumptionPages} from './invited-consumption-pages';
 import {fundContractId} from './service-composition';
+import {readFundPublicationPagination,type FundPublicationPaginationTarget} from './fund-publication-pagination';
 
-type Props={api:Api;source:Source;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean};
+type Props={api:Api;source:Source;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean;fundPagination?:FundPublicationPaginationTarget};
 type History=ReturnType<typeof checkedBatchConsumption>;
 type Catalog=Awaited<ReturnType<typeof readInvitedServiceCatalog>>;
 type RecordState={proof:History;originals:Original[];truncated:boolean;applications:ReturnType<typeof checkedInvitedApplications>;appsTruncated:boolean;catalog?:Catalog};
@@ -29,7 +30,7 @@ const paginationLabels:Record<PaginationStatus,string>={
 };
 
 export default function InvitedBatchConsumption(props:Props){
-  const {source,batchIds,api,fund}=props;
+  const {source,batchIds,api,fund,fundPagination}=props;
   const [batchId,setBatch]=useState(()=>new URL(location.href).searchParams.get('invited_batch')??batchIds[0]);
   const [working,setWorking]=useState(false);
   const [checkingPair,setCheckingPair]=useState(false);
@@ -44,45 +45,52 @@ export default function InvitedBatchConsumption(props:Props){
   function select(id:string){
     history.replaceState(history.state,'',pinInvitedBatch(location.href,source.releaseId,batchIds,id));setBatch(id);
   }
-  async function checkPair(){
-    if(fund||working||pairInFlight.current)return;
+  async function checkPair(afterFundVerification=false){
+    if((working&&!afterFundVerification)||pairInFlight.current||fund&&!fundPagination)return;
     pairInFlight.current=true;
     setCheckingPair(true);clearOverview();
     const version=overviewVersion.current;
-    const result:PaginationStatus[]=[];
-    for(const id of batchIds){
-      if(!alive.current)return;
-      try{
-        const raw=await api(evidencePath(source,id,true));
-        result.push(invitedPaginationStatus(checkedBatchConsumption(raw,source,id,false,true)));
-      }catch{
-        result.push('UNCONFIRMED');
+    try{
+      let result:PaginationStatus[];
+      if(fundPagination){
+        result=await readFundPublicationPagination(api,fundPagination).catch(()=>batchIds.map(()=>'UNCONFIRMED' as const));
+      }else{
+        result=[];
+        for(const id of batchIds){
+          if(!alive.current)return;
+          try{
+            const raw=await api(evidencePath(source,id,true));
+            result.push(invitedPaginationStatus(checkedBatchConsumption(raw,source,id,false,true)));
+          }catch{
+            result.push('UNCONFIRMED');
+          }
+        }
       }
-    }
-    pairInFlight.current=false;
-    if(alive.current){
-      if(version===overviewVersion.current)setOverview(result);
-      setCheckingPair(false);
+      if(alive.current&&version===overviewVersion.current)setOverview(result);
+    }finally{
+      pairInFlight.current=false;
+      if(alive.current)setCheckingPair(false);
     }
   }
   return <section className="invited-consumption" aria-label="本批次接口消费">
-    <header><h4>本批次接口消费</h4>{!fund&&<button type="button" className="button" disabled={working||checkingPair} onClick={()=>void checkPair()}>
+    <header><h4>本批次接口消费</h4>{(!fund||fundPagination)&&<button type="button" className="button" disabled={working||checkingPair} onClick={()=>void checkPair()}>
       <RefreshCw size={14}/>{checkingPair?'正在核对两批…':'核对两批分页'}</button>}</header>
     {overview&&<ol className="invited-consumption-overview" aria-label="两批消费核对结果" aria-live="polite">
       {overview.map((status,index)=><li key={batchIds[index]} data-status={status}><span>第 {index+1} 批</span>
-        <strong>{paginationLabels[status]}</strong></li>)}
+        <strong>{fund&&status==='PENDING'?'待核对同一应用的签名调用、分页或撤销':paginationLabels[status]}</strong></li>)}
     </ol>}
     <div className="invited-delivery-actions" role="group" aria-label="选择发布批次">
       {batchIds.map((id,index)=><button type="button" className="button" key={id} disabled={working||checkingPair} aria-pressed={batchId===id} onClick={()=>select(id)}>第 {index+1} 批</button>)}
     </div>
     {batchIds.includes(batchId)?<BatchRecord key={JSON.stringify([source.releaseId,batchId,props.access.consumptionScope??null])}
-      {...props} batchId={batchId} checkingPair={checkingPair} onWorking={trackWork} clearOverview={clearOverview}/>:
+      {...props} batchId={batchId} checkingPair={checkingPair} onWorking={trackWork} clearOverview={clearOverview}
+      afterFundVerification={()=>checkPair(true)}/>:
       <p role="alert">原链接中的批次不属于这项发布，请选择要核对的批次。</p>}
   </section>;
 }
 
-function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingPair,onWorking,clearOverview}:Props & {
-  batchId:string;checkingPair:boolean;onWorking:(value:boolean)=>void;clearOverview:()=>void
+function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingPair,onWorking,clearOverview,afterFundVerification}:Props & {
+  batchId:string;checkingPair:boolean;onWorking:(value:boolean)=>void;clearOverview:()=>void;afterFundVerification:()=>Promise<void>;
 }){
   const scope=access.consumptionScope;
   const [record,setRecord]=useState<RecordState>(),[error,setError]=useState(''),[notice,setNotice]=useState('');
@@ -139,6 +147,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
         if(fund){
           const result=await runInvitedFundConsumptionPages(api,scope,source,batchId,assertOpen,pinRequest,showProgress);
           showProgress(fundPaginationNotice(result));
+          if(mounted.current)await afterFundVerification();
         }else{
           const rows=await runInvitedConsumptionPages(api,scope,source,batchId,assertOpen,pinRequest,showProgress);
           showProgress('本次核验通过。DAPI 与 XAPI 各 '+invitedPagePlan(rows.length)?.totalPages+' 页、'+rows.length+' 行，均与原批结果一致。'+
@@ -188,7 +197,7 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
       {record.proof.services.length?<ul className="invited-service-records">{record.proof.services.map(s=><li key={s.serviceId+':'+s.versionId}>
         <strong>{s.serviceType} · {s.name}</strong><p>版本 <code>{s.versionId}</code>{s.versionStatus==='RETIRED'&&' · 已退役'}</p>
         {s.status==='VERIFIED'&&s.call?.verified?<p>{s.call.coverage==='SINGLE_CUSTOMER'?'单客户授权调用':'已核对调用'} · {s.call.rowCount} 行 · {applicationStatusText(s.call.applicationStatus,true)}</p>:<p>{s.notice}</p>}
-        {s.paginationCoverage?<p>分页核对 {s.paginationCoverage.verifiedPages.length} / {s.paginationCoverage.totalPages} 页 · 每页 {s.paginationCoverage.pageSize} 行 · 已核对页码 {s.paginationCoverage.verifiedPages.join('、')||'暂无'}</p>:s.call&&<p>分页记录待核对。</p>}
+        {!fund&&(s.paginationCoverage?<p>分页核对 {s.paginationCoverage.verifiedPages.length} / {s.paginationCoverage.totalPages} 页 · 每页 {s.paginationCoverage.pageSize} 行 · 已核对页码 {s.paginationCoverage.verifiedPages.join('、')||'暂无'}</p>:s.call&&<p>分页记录待核对。</p>)}
         {!fund&&<InvitedServiceContract service={s} batchId={batchId}/>}
       </li>)}</ul>:<p>此批次暂无已保存的接口记录。</p>}
       {record.applications.length>0&&<><h5>本批已签发应用</h5><ul className="invited-service-records">{record.applications.map(app=>
