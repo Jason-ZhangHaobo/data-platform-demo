@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { backup } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -50,6 +50,7 @@ import { cloudV3PhaseAttribution } from '../../src/v2/cloud-v3-phase-attribution
 import { createCloudPublication } from '../../src/v2/cloud-publication.mjs';
 import { batchServiceHistoryTarget, opsPublicationTarget, publicationBatchReportHref, publicationMonitorHref, readOpsBatchLineage, readOpsPublication } from '../../web/src/ops-publication.ts';
 import { checkedAgentPublication, checkedAgentConsumption, checkedBatchConsumption, checkedExactPublicationReceipt } from '../../web/src/agent-delivery-evidence-read.ts';
+import { invitedPaginationStatus } from '../../web/src/invited-consumption-pages.ts';
 import { serviceEvidencePath } from '../../web/src/service-source-binding.ts';
 import { checkedAgentWorkflow, checkedCloudPublicationPreflight } from '../../web/src/agent-workflow-read.ts';
 import { cloudPublicationRequest } from '../../web/src/publication-selection.ts';
@@ -1437,19 +1438,21 @@ test('cloud v3 startup saves the original key before one POST and reconciles a l
   assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
 });
 
-async function developWorkbenchInBackground(t,f,taskPath,created,definition,measure,reproduction) {
+async function developWorkbenchInBackground(t,f,taskPath,created,definition,measure,reproduction,{automaticRehearsal=false}={}) {
   const before=f.counts();
   const packageCount=f.store.list('delivery_package',PROJECT).length;
   const packageWrites=f.packageWrites();
   const releaseCount=f.store.list('release',PROJECT).length;
   const originalDeliveries=()=>f.store.list('agent_delivery_task',PROJECT)
     .filter(delivery=>delivery.sourceAgentTaskId===created.id);
-  let wakeIndex=f.wakes.length, failedRun;
+  let wakeIndex=f.wakes.length, failedRun, rehearsalEvent;
   assert.equal(originalDeliveries().length,0);
-  const delegated=await f.call(taskPath+'/background',{expectedVersion:created.version,prepareFiles:true,maxEvents:12});
+  const delegated=await f.call(taskPath+'/background',{expectedVersion:created.version,prepareFiles:true,maxEvents:12,
+    ...(automaticRehearsal?{rehearseFiles:true}:{})});
   assert.equal(delegated.status,202,delegated.body.message);
   assert.equal(delegated.body.status,'ACTIVE');
   assert.equal(delegated.body.prepareFiles,true);
+  assert.equal(Boolean(delegated.body.rehearseFiles),automaticRehearsal);
   const initialStore=f.store;
   await f.restart();
   assert.notEqual(f.store,initialStore);
@@ -1507,6 +1510,15 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
     assert.equal(restored.status,'COMPLETED');
     assert.equal(restored.preparedDelivery.deliveryId,pending.id);
     assert.equal(restored.preparedDelivery.packageId,pending.packageId);
+    if(automaticRehearsal){
+      rehearsalEvent=takeWake();
+      const {wakeId,state,deliveryId}=restored.rehearsalDispatch;
+      assert.equal(state,'QUEUED');
+      assert.equal(deliveryId,pending.id);
+      assert.ok(rehearsalEvent.events[0].oss.object.key.endsWith('/'+wakeId+'.json'));
+      assert.equal(f.store.list('rehearsal_wake',PROJECT).length,1);
+      assert.equal(f.store.list('delivery_verification',PROJECT).length,0);
+    }
     assert.equal((await fire(finishWake)).state,'INACTIVE');
     assert.deepEqual(f.counts(),counts);
     if(failedRun)assert.deepEqual(f.store.get('run',failedRun.id,PROJECT),failedRun);
@@ -1524,11 +1536,12 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
   const preparedFiles=await f.call(taskPath+'/delivery-requests/'+deliveryRequestId);
   assert.equal(preparedFiles.status,200,preparedFiles.body.message);
   assert.equal(preparedFiles.body.preparationEvidence.trigger,'SIGNED_BACKGROUND_EVENT');
-  return {current,drivers:attempts,preparedFiles,deliveryRequestId};
+  return {current,drivers:attempts,preparedFiles,deliveryRequestId,rehearsalEvent};
 }
 
 async function requestBoundPublicationJourney(t,{separateApproval=false,backgroundPublication=false,approveAndDispatch=false,agentConsumption=false,
-  withAgentEvidence=false,backgroundDevelopment=false,cashChange=false,reproduction}={}) {
+  withAgentEvidence=false,backgroundDevelopment=false,automaticRehearsal=false,cashChange=false,reproduction}={}) {
+  assert.ok(!automaticRehearsal||backgroundDevelopment&&backgroundPublication);
   const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,contextualModel:true,stableOrigin:true,
     reproduction,
     ...(backgroundDevelopment?{sqlForAttempt:(attempt,input)=>attempt===1?'SELECT 1 AS wrong_metric':referenceSqlForContext(input.context.id)}:{})});
@@ -1592,7 +1605,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     return response.body;
   };
   const signedDevelopment=backgroundDevelopment
-    ?await developWorkbenchInBackground(t,f,taskPath,created.body,definition,measure,reproduction):undefined;
+    ?await developWorkbenchInBackground(t,f,taskPath,created.body,definition,measure,reproduction,{automaticRehearsal}):undefined;
   let current, drivers;
   if(signedDevelopment){
     ({current,drivers}=signedDevelopment);
@@ -1664,29 +1677,36 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   if (backgroundPublication) {
     assert.equal((await f.call(taskPath+'/workflow')).body.backgroundRehearsalAvailable,true);
     const wakeCount=f.wakes.length,activity=f.counts();
-    const delegation={expectedVersion:preparedFiles.body.version,rehearsal:exactPackage,dispatchInBackground:true};
-    assert.equal((await f.call(deliveryPath,{...delegation,rehearsal:{...exactPackage,verificationId:randomUUID()}})).status,422);
-    assert.equal((await f.call(deliveryPath,{...delegation,rehearsal:{...exactPackage,packageDigest:'0'.repeat(64)}})).status,403);
-    f.loseWake();
-    let queued;
-    assert.equal(await runV2Cli(['agent','advance-delivery','--id',preparedFiles.body.id,'--version',String(preparedFiles.body.version),
-      '--package-id',bundle.id,'--package-digest',bundle.digest,'--confirm','--dispatch-in-background'],{},{client,
-      output:line=>{queued=JSON.parse(line);},error:line=>assert.fail(line)}),0);
-    rehearsalWakeId=queued.rehearsalBackground.wakeId;
-    assert.equal(queued.rehearsalBackground.state,'DELIVERY_UNKNOWN');
-    assert.equal(f.wakes.length,wakeCount+1);
+    let wakeEvent;
+    if(automaticRehearsal){
+      wakeEvent=signedDevelopment.rehearsalEvent;
+      rehearsalWakeId=preparedFiles.body.rehearsalBackground.wakeId;
+      assert.equal(preparedFiles.body.rehearsalBackground.state,'QUEUED');
+      assert.equal(f.store.get('rehearsal_wake',rehearsalWakeId,PROJECT).binding.backgroundGrantId,deliveryRequestId);
+      assert.equal(f.store.list('release_approval',PROJECT).length,0);
+    }else{
+      const delegation={expectedVersion:preparedFiles.body.version,rehearsal:exactPackage,dispatchInBackground:true};
+      assert.equal((await f.call(deliveryPath,{...delegation,rehearsal:{...exactPackage,verificationId:randomUUID()}})).status,422);
+      assert.equal((await f.call(deliveryPath,{...delegation,rehearsal:{...exactPackage,packageDigest:'0'.repeat(64)}})).status,403);
+      f.loseWake();
+      let queued;
+      assert.equal(await runV2Cli(['agent','advance-delivery','--id',preparedFiles.body.id,'--version',String(preparedFiles.body.version),
+        '--package-id',bundle.id,'--package-digest',bundle.digest,'--confirm','--dispatch-in-background'],{},{client,
+        output:line=>{queued=JSON.parse(line);},error:line=>assert.fail(line)}),0);
+      rehearsalWakeId=queued.rehearsalBackground.wakeId;
+      assert.equal(queued.rehearsalBackground.state,'DELIVERY_UNKNOWN');
+      assert.equal((await f.call(deliveryPath,{expectedVersion:preparedFiles.body.version,rehearsal:exactPackage})).status,409);
+      wakeEvent=f.wakes.at(-1);
+      await f.restart();
+      const replayed=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'agent_delivery_advance',
+        arguments:{deliveryTaskId:preparedFiles.body.id,...delegation,confirm:true}}},{client}));
+      assert.deepEqual(replayed.result.structuredContent.rehearsalBackground,{wakeId:rehearsalWakeId,state:'QUEUED'});
+    }
+    assert.equal(f.wakes.length,wakeCount+(automaticRehearsal?0:1));
     assert.deepEqual(f.counts(),activity);
-    const rejected=await f.call(deliveryPath,{expectedVersion:preparedFiles.body.version,rehearsal:exactPackage});
-    assert.equal(rejected.status,409);
-    const wakeEvent=f.wakes.at(-1);
     const restore=f.replaceWake(wakeEvent,raw=>raw.replace('signature','signatureChanged'));
     assert.equal((await f.privateCall(wakeEvent)).status,401);
     restore();
-    await f.restart();
-    const replayed=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'agent_delivery_advance',
-      arguments:{deliveryTaskId:preparedFiles.body.id,...delegation,confirm:true}}},{client}));
-    assert.deepEqual(replayed.result.structuredContent.rehearsalBackground,{wakeId:rehearsalWakeId,state:'QUEUED'});
-    assert.equal(f.wakes.length,wakeCount+1);
     f.lose();
     assert.equal((await f.privateCall(wakeEvent)).status,500);
     const originalBatch=f.store.get('agent_delivery_task',preparedFiles.body.id,PROJECT);
@@ -1755,7 +1775,7 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
   assert.deepEqual(f.queueCounts(),{...beforeSettlement,resultReads:beforeSettlement.resultReads+1});
   assert.equal(f.store.list('delivery_verification',PROJECT).length,1);
   assert.equal(f.store.list('release_approval',PROJECT).length,0);
-  assert.equal(f.wakes.length,developmentWakes+(backgroundPublication?1:0));
+  assert.equal(f.wakes.length,developmentWakes+(backgroundPublication&&!automaticRehearsal?1:0));
   const readback=await f.call(taskPath+'/delivery-requests/'+deliveryRequestId);
   assert.equal(readback.body.verificationId,verificationId);
   assert.equal(readback.body.status,'SUCCEEDED');
@@ -2588,11 +2608,28 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.ok(offline.consumption.batches.every(batch=>batch.services.every(service=>service.savedCall==='MATCHED')));
     assert.deepEqual(requests,[]);
     assert.equal(readFileSync(historicalAttachment,'utf8'),bytes);
-    // The usual batch view still reports current versions. Exact lookup and
-    // archival export are the two historical views.
+    // The ordinary operation view still reports only current versions.
     const currentFirst=await f.call(batchEvidence(batchIds[0]));
     assert.equal(currentFirst.status,200);
     assert.ok(currentFirst.body.services.every(service=>![original.dapi.versionId,original.xapi.versionId].includes(service.versionId)));
+    const binding={taskId:current.id,revisionId:current.revisionId,runId:current.runId,packageDigest:bundle.digest,releaseId,
+      scope:'PRIVATE_CLOUD_TEST',sourceKind:'AGENT'};
+    assert.equal(invitedPaginationStatus(checkedBatchConsumption(currentFirst.body,binding,batchIds[0])),'PENDING');
+    const originalBatchEvidence=id=>batchEvidence(id)+'&version_history=original';
+    for(const [index,batchId] of batchIds.entries()){
+      const historical=await f.call(originalBatchEvidence(batchId));
+      assert.equal(historical.status,200,historical.body.message);
+      const proof=checkedBatchConsumption(historical.body,binding,batchId,false,true);
+      assert.equal(invitedPaginationStatus(proof),'COMPLETE');
+      assert.ok(proof.services.some(service=>service.versionId===proofs[index].dapi.versionId&&
+        service.versionStatus===(index===0?'RETIRED':'PUBLISHED')));
+      assert.ok(proof.services.some(service=>service.versionId===proofs[index].xapi.versionId&&
+        service.versionStatus===(index===0?'RETIRED':'PUBLISHED')));
+    }
+    assert.throws(()=>checkedBatchConsumption(currentFirst.body,binding,batchIds[0],false,true),/未确认/);
+    assert.equal((await f.call('/data-services/task-evidence?'+selection+'&version_history=original')).status,422);
+    assert.equal((await f.call(batchEvidence(batchIds[0])+'&version_history=latest')).status,422);
+    assert.equal((await fetch(f.base+originalBatchEvidence(batchIds[0]),{headers:{cookie:otherCookie}})).status,403);
     assert.equal((await fetch(f.base+historyDownloadPath,{headers:{cookie:otherCookie}})).status,403);
     const originalDapi=f.store.get('data_service_version',original.dapi.versionId,PROJECT);
     try {
@@ -2601,6 +2638,8 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
       assert.equal(damaged.status,200,damaged.body.message);
       assert.deepEqual(damaged.body.consumption.batches[0].calls,[]);
       assert.deepEqual(damaged.body.consumption.batches[1],attached.body.consumption.batches[1]);
+      const damagedPair=await f.call(originalBatchEvidence(batchIds[0]));
+      assert.notEqual(invitedPaginationStatus(checkedBatchConsumption(damagedPair.body,binding,batchIds[0],false,true)),'COMPLETE');
     } finally { f.store.update('data_service_version',originalDapi.id,PROJECT,originalDapi); }
     assert.deepEqual(f.store.list('service_call',PROJECT),savedCalls);
     assert.deepEqual(f.store.list('service_app',PROJECT),savedApplications);
@@ -2609,6 +2648,8 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
     assert.deepEqual(f.queueCounts(),queueBeforeReadback);
     const acceptance={case:receipt.caseId,scope:receipt.scope,
       modelSource:reproduction?'ACTUAL_LOOPBACK_MODEL':'DETERMINISTIC_TEST_FIXTURE',
+      automaticFileRehearsal:automaticRehearsal,
+      approvedAndDispatchedOriginalVersion:approveAndDispatch,
       cloudEventTransport:'LOCAL_TEST_FIXTURE',publicationWindow:'CLOSED_AND_REOPENED_WITH_NEW_GRANT',
       completionByReconcile:true,reusedCompletionRemoteCalls:0,retiredVersionsRetainedInAttachment:true,
       publicationBatchSpark:measure||measureReopenedBatches?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
@@ -2616,11 +2657,22 @@ async function requestBoundPublicationJourney(t,{separateApproval=false,backgrou
       rehearsalSpark:measure||process.env.SHUDUO_TEST_LOCAL_SPARK_WORKER_REHEARSAL==='true'?'ACTUAL_LOCAL_SPARK':'SYNTHETIC_RUNNER',
       phases:phaseAttribution.phases,verifiedCloudCases:0};
     t.diagnostic(JSON.stringify(acceptance));
-    if(reproduction)writeFileSync(join(reproduction.outputDir,'acceptance.json'),JSON.stringify({
-      ...acceptance,model:reproduction.model,modelCalls:usage.modelCalls,modelTokens:current.usedTokens,
-      sparkRuns:usage.remoteSparkRuns,packageFiles:Object.keys(bundle.files).length,batches:batchIds.length,
-      rehearsalWorkerVerified:Boolean(workerReceipt),originalServiceApplicationsRevoked:savedApplications.length,
-    },null,2)+'\n',{mode:0o600,flag:'wx'});
+    if(reproduction){
+      const {outputDir}=reproduction;
+      writeFileSync(join(outputDir,'acceptance.json'),JSON.stringify({
+        ...acceptance,model:reproduction.model,modelCalls:usage.modelCalls,modelTokens:current.usedTokens,
+        sparkRuns:usage.remoteSparkRuns,packageFiles:Object.keys(bundle.files).length,batches:batchIds.length,
+        rehearsalWorkerVerified:Boolean(workerReceipt),originalServiceApplicationsRevoked:savedApplications.length,
+      },null,2)+'\n',{mode:0o600,flag:'wx'});
+      const snapshot=join(outputDir,'readback');
+      mkdirSync(snapshot,{mode:0o700});
+      await backup(f.store.db,join(snapshot,'metadata.sqlite'));
+      await backup(f.businessStore.db,join(snapshot,'business.sqlite'));
+      cpSync(join(f.directory,'artifacts'),join(snapshot,'artifacts'),{recursive:true});
+      writeFileSync(join(snapshot,'original-publication.json'),bytes,{mode:0o600,flag:'wx'});
+      writeFileSync(join(snapshot,'selection.json'),JSON.stringify({taskId:current.id,revisionId:current.revisionId,
+        runId:current.runId,packageDigest:bundle.digest,verificationId,releaseId,batchIds,now:f.now()}),{mode:0o600,flag:'wx'});
+    }
     return;
   }
   const run=await cli('v3-run',['--completion-file',completionFile]);
@@ -2718,12 +2770,13 @@ test('v3 keeps separate signed and independent HTTP consumption on both original
 test('one signed holdings case repairs its Spark result and reaches both consumers after reviewed publication',t=>
   requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,approveAndDispatch:true,withAgentEvidence:true,backgroundDevelopment:true}));
 test('the signed cash-change case reaches both exact consumers with its own independent cash expectations',t=>
-  requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,backgroundDevelopment:true,cashChange:true}));
+  requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,approveAndDispatch:true,withAgentEvidence:true,
+    backgroundDevelopment:true,automaticRehearsal:true,cashChange:true}));
 test('real loopback model and Spark reproduce the signed cash-change lifecycle',async t=>{
   const reproduction=holdingsLoopbackReproduction();
   if(!reproduction){t.skip('Set the protected loopback holdings model configuration to run the real-engine acceptance');return;}
-  await requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,withAgentEvidence:true,
-    backgroundDevelopment:true,cashChange:true,reproduction});
+  await requestBoundPublicationJourney(t,{separateApproval:true,backgroundPublication:true,approveAndDispatch:true,withAgentEvidence:true,
+    backgroundDevelopment:true,automaticRehearsal:true,cashChange:true,reproduction});
 });
 
 test('a killed publication CLI recovers both original batches through signed scheduling and authorized consumption',async t=>{

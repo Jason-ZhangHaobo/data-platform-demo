@@ -277,7 +277,8 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     const selection = privateServiceSourceSelection(params, true);
     if (!selection || (verifySavedRelease && (!selection.taskId || !selection.releaseId)))
       throw fail(422, "需提供任务编号、确切包摘要及合法发布选择", "INVALID_CONSUMPTION_INPUT");
-    const { taskId, manualDeliveryTaskId, packageDigest, releaseId, callIdDigest, batchId } = selection;
+    const { taskId, manualDeliveryTaskId, packageDigest, releaseId, callIdDigest, batchId, versionHistory } = selection;
+    const history=publicationAttachment||versionHistory==="original";
     const task = get(manualDeliveryTaskId ? "manual_delivery_task" : "agent", manualDeliveryTaskId ?? taskId);
     if (!task || ((task.fundPreparation || manualDeliveryTaskId || batchId || verifySavedRelease || a.role !== "ADMIN") && task.submittedBy !== owner))
       throw fail(403, "无权读取此任务消费证据");
@@ -305,6 +306,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     const withBatchDelegation=report=>({...report,...invitedBatchApplications({store,project,manager,report,owner,batchId,reviewedSelection}),
       ...savedBatchConsumptionRequests(store,project,owner,{taskId,packageDigest,releaseId,sourceReleaseRunId:batchId},reviewedSelection?.applications)});
     if (task.fundPreparation) {
+      if(versionHistory)throw fail(422,"此批次版本历史仅用于客户持仓消费核对","INVALID_CONSUMPTION_INPUT");
       if (!releaseId || releases.length!==1) throw fail(409,"基金消费须选择原发布和包","FUND_AGENT_CONSUMPTION_UNCONFIRMED");
       const report=await fundAgentTaskConsumption({store,project,agent:task,packageDigest,releaseId,batchId,callIdDigest,manager,publicationAttachment,reviewedSelection,
         canReadService:item=>owned(a,item),privateSources:()=>store.list("release_run",project)
@@ -318,7 +320,7 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
         .map(({requestId})=>readAgentConsumptionReceipt(store,project,owner,requestId))} : observed;
     }
     const report=await privateTaskConsumption({ taskId, manualDeliveryTaskId, packageDigest, releaseId, callIdDigest, batchId,
-      includeRetiredBatchVersions:publicationAttachment,
+      includeRetiredBatchVersions:history,
       now,
       getPackage: id => get("delivery_package", id),
       services: manager.list().filter(item => owned(a, item)), ownedService: id => service(a, id),
@@ -337,10 +339,10 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if (!batchId || callIdDigest) return report;
     const calls=manager.listCalls();
     for (const entry of report.services) {
-      const pages=await invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall:publicationAttachment});
+      const pages=await invitedBatchPages({store,project,manager,entry,calls,owner,includeSavedPageCall:history});
       if (pages) Object.assign(entry,pages);
     }
-    return withBatchDelegation(report);
+    return withBatchDelegation(versionHistory?{...report,versionHistory}:report);
   }
   function readSavedPlan(req,{id,consumption}){
     const owner=actor(req).user.id,plan=readPlan(id,owner);
