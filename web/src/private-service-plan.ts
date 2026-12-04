@@ -3,6 +3,9 @@ import type {ServicePlanSource,SourcePlan} from './service-plan-source.ts';
 import type {ServiceSourceBinding} from './service-source-binding.ts';
 import {fundServicePlanContractId,servicePlanFields} from '../../src/v2/service-plan-request.mjs';
 export {fundServicePlanContractId};
+export {fundPlanConsumptionPath} from '../../src/v2/service-plan-request.mjs';
+export {checkedFundPlanConsumption} from '../../src/v2/fund-plan-consumption-contract.mjs';
+export type {FundPlanConsumptionReceipt} from '../../src/v2/fund-plan-consumption-contract.mjs';
 
 export type ServicePlanningAccess={enabled:boolean;reason?:'BOUNDARY_CHANGED'|'NOT_STARTED'|'EXPIRED';id?:string;sourceBinding?:ServicePlanSource;model?:string;driver?:'EXPLICIT_ADVANCE'|'OSS_EVENTS';startsAt?:string;expiresAt?:string;maxPlans?:number;maxModelCalls?:number;tokenBudget?:number};
 type ServiceBackground={protocol:'shuduo-service-agent-event-driver/v1';taskId:string;status:string;expiresAt?:number;maxEvents?:number;consumedEvents?:number;delivery?:string;state?:string;code?:string;cloudDriverVerified:false;publicationAutomatic?:false;scopeBlocked?:boolean};
