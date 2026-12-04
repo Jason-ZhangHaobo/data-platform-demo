@@ -248,6 +248,7 @@ export function DataServicesWorkbench({
   grantRecoveryScope?:string;
 }) {
   const scopePlan=consumptionPlanAvailable(consumptionScope)?consumptionScope.plan:undefined;
+  const reviewedFundDraft=scopePlan?.reviewedFundDraft;
   const binding=validServiceSourceBinding(sourceBinding)?sourceBinding:undefined;
   const pinnedBatch=typeof window==="undefined"?undefined:serviceBatchFromLocation(window.location.href,binding);
   const monitorHref=binding&&typeof window!=="undefined"?nativeMonitorReturnHref(window.location.href,binding):undefined;
@@ -698,7 +699,7 @@ export function DataServicesWorkbench({
     finally{setBusy("");}
   }
   const createDapi = async () => {
-    if(!canWrite||!eligibleRuns.some(run=>run.id===sourceRunId)||dapiAlreadyExists||pendingDraft)return;
+    if(!canWrite||reviewedFundDraft||!eligibleRuns.some(run=>run.id===sourceRunId)||dapiAlreadyExists||pendingDraft)return;
     try {
       const input=consumptionScope?consumptionDapiInput(consumptionScope,plannedDapiIndex):{
         name: dapiName,
@@ -714,7 +715,7 @@ export function DataServicesWorkbench({
     }
   };
   const createXapi = async () => {
-    if(!canWrite||xapiAlreadyExists||pendingDraft)return;
+    if(!canWrite||reviewedFundDraft||xapiAlreadyExists||pendingDraft)return;
     try {
       const {holdings,cash}=composition;
       if(!consumptionScope&&(!holdings||!cash))throw new Error(isFundSource ? "请先发布同一基金批次的敞口金额与占比 DAPI" : sourceContract?"请先发布同一分布批次的数值和占比DAPI":"请先发布同一批次的持仓DAPI与现金DAPI");
@@ -734,7 +735,7 @@ export function DataServicesWorkbench({
     }
   };
   const testService = async () => {
-    if (!selected || !canWrite) return;
+    if (!selected || !canWrite || reviewedFundDraft&&selected.id!==reviewedFundDraft.serviceId) return;
     const context=versionContext;
     setBusy("test");
     setError("");
@@ -753,7 +754,7 @@ export function DataServicesWorkbench({
     }
   };
   const publish = async () => {
-    if (!selected || !currentTestValid || !canWrite) return;
+    if (!selected || !currentTestValid || !canWrite || reviewedFundDraft&&selected.id!==reviewedFundDraft.serviceId) return;
     setBusy("publish");
     setError("");
     try {
@@ -1289,7 +1290,7 @@ export function DataServicesWorkbench({
               </div>
               <button
                 className="button primary"
-                disabled={!canWrite || !eligibleRuns.length || dapiAlreadyExists || !!busy || !!pendingDraft}
+                disabled={!canWrite || Boolean(reviewedFundDraft) || !eligibleRuns.length || dapiAlreadyExists || !!busy || !!pendingDraft}
                 onClick={createDapi}
               >
                 {busy === "create-dapi" ? (
@@ -1364,7 +1365,8 @@ LIMIT :limit OFFSET :offset`}</pre>
                         <code>DAPI {step.dapiVersionId.slice(0, 8)}</code>
                       </div>
                     ))}
-                    <small>{selectedContract?"按客户＋交易日＋分类关联后返回分布数组；每页保留完整客户分类。":"按 client_id 合并结果；发布后继续固定子版本。"}</small>
+                    <small>{isFundService?"按组合和交易日分组，保留完整资产类别及固定子版本。":
+                      selectedContract?"按客户＋交易日＋分类关联后返回分布数组；每页保留完整客户分类。":"按 client_id 合并结果；发布后继续固定子版本。"}</small>
                   </div>
                 )}
               </section>
@@ -1434,14 +1436,14 @@ LIMIT :limit OFFSET :offset`}</pre>
                 </select></label>
               </div>}
               <div className="service-actions">
-                <button className="button" onClick={testService} disabled={!canWrite || !!busy}>
+                <button className="button" onClick={testService} disabled={!canWrite || !!busy || Boolean(reviewedFundDraft&&selected.id!==reviewedFundDraft.serviceId)}>
                   {busy === "test" ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}
                   实际查询测试
                 </button>
                 <button
                   className="button primary"
                   onClick={publish}
-                  disabled={!canWrite || !currentTestValid || currentPublished || !!busy}
+                  disabled={!canWrite || !currentTestValid || currentPublished || !!busy || Boolean(reviewedFundDraft&&selected.id!==reviewedFundDraft.serviceId)}
                 >
                   <Rocket size={15} />
                   {currentPublished ? "当前版本已发布" : "发布当前版本"}
@@ -1460,12 +1462,14 @@ LIMIT :limit OFFSET :offset`}</pre>
                   {consumptionScope?appAlreadyExists?"本次应用已发行，不再补发":"创建唯一测试凭证":retryOriginalGrant?"用原请求号签发":"创建调用凭证"}
                 </button>
               </div>
+              {reviewedFundDraft&&<p>本窗口绑定已审阅的原 XAPI 草稿。测试和发布使用同一固定版本。</p>}
               {consumptionScope&&<p>{scopePlan?.outputContractId===fundContractId
                 ?"三项接口发布后可签发一个测试应用，授权金额 DAPI 和组合 XAPI。占比 DAPI 仅在组合接口中使用。应用到期或撤销后无法补发。"
                 :"三项接口均发布后，仅发放1个测试应用：直接查询持仓DAPI和XAPI组合资产；现金DAPI未单独授权，用于检验越权拒绝。到期或撤销后不能再补发。"}</p>}
               <section className="service-definition" aria-label="版本治理">
                 <header><h4>版本历史与受控切换</h4>{!consumptionScope&&<button className="button" disabled={!canWrite||!!busy} onClick={()=>setShowVersionEditor(!showVersionEditor)}>新建版本</button>}</header>
-                {consumptionScope&&<small>本次只使用计划内首次发布的固定版本；新建版本与切换入口关闭。</small>}
+                {consumptionScope&&<small>{reviewedFundDraft?"沿用原固定 DAPI 与 XAPI 草稿。新建版本与切换入口关闭。":
+                  "本次只使用计划内首次发布的固定版本；新建版本与切换入口关闭。"}</small>}
                 {!consumptionScope&&showVersionEditor && <div className="service-create-panel">
                   <small>{selected.serviceType==="DAPI"?"复用当前已核验发布批次，不重新计算业务数据。":"保留原固定DAPI子版本，不跟随它们的最新版本。"}</small>
                   <div className="service-form-grid">
@@ -1571,7 +1575,7 @@ LIMIT :limit OFFSET :offset`}</pre>
           <button
             className="button"
             onClick={createXapi}
-            disabled={!canWrite || (consumptionScope ? !plannedXapiBody || xapiAlreadyExists : !composition.holdings || !composition.cash || !xapiName.trim() || !/^[a-z][a-z0-9-]{2,47}$/.test(xapiSlug.trim())) || !!busy || !!pendingDraft}
+            disabled={!canWrite || Boolean(reviewedFundDraft) || (consumptionScope ? !plannedXapiBody || xapiAlreadyExists : !composition.holdings || !composition.cash || !xapiName.trim() || !/^[a-z][a-z0-9-]{2,47}$/.test(xapiSlug.trim())) || !!busy || !!pendingDraft}
           >
             <Network size={15} />
             {isFundSource ? "创建基金组合 XAPI" : sourceContract?"创建客户分布XAPI":"创建持仓+现金XAPI"}

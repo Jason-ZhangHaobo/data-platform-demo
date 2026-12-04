@@ -186,8 +186,11 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
       {record.appsTruncated&&<p>已签发应用超过显示上限，以下仅展示已返回的记录。</p>}
       {!writable&&<p>{matches&&!consumptionWindowOpen(scope)?'该批次的消费窗口尚未开放或已到期，可查看已保存记录。':'查看本批历史记录。接口操作需要此批次的有效消费窗口。'}</p>}
       {matches&&record.catalog&&!target&&writable&&!requestId&&!record.truncated&&<>
-        {!versionsReady?<><h5>准备冻结计划中的接口</h5><p>{scope.plan.dapis.map(s=>s.name).join('、')} 和 {scope.plan.xapi.name}。查询测试通过后发布固定版本。</p>
-        <button type="button" className="button" disabled={!mayAct} onClick={()=>void mutate('prepare')}>准备本批接口</button></>:<>
+        {!versionsReady?<><h5>{scope.plan.reviewedFundDraft?'已审阅的基金 XAPI 草稿':'准备冻结计划中的接口'}</h5>
+        <p>{scope.plan.reviewedFundDraft?'沿用两个已发布的固定 DAPI。原草稿通过查询测试后发布同一版本。':
+          `${scope.plan.dapis.map(s=>s.name).join('、')} 和 ${scope.plan.xapi.name}。查询测试通过后发布固定版本。`}</p>
+        <button type="button" className="button" disabled={!mayAct} onClick={()=>void mutate('prepare')}>
+          {scope.plan.reviewedFundDraft?'测试并发布原草稿':'准备本批接口'}</button></>:<>
           <h5>测试应用 · {scope.plan.applicationName}</h5>
           {fund?<p>可委托 Agent 查询同一交易日的基金敞口，核对结果后撤销测试应用。</p>:
           pages&&[scope.plan.dapis[0],scope.plan.xapi].every(s=>s.rateLimitPerMinute>=pages.totalPages+1)?<>

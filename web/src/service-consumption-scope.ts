@@ -15,23 +15,23 @@ export function confirmedApplicationClosed(apps:{id:string;status:string;service
 }
 type Version = { id: string; sourceReleaseRunId?: string; sourcePackageDigest?: string; outputContractId?:string; fields?: string[];
   timeoutMs: number; rateLimitPerMinute: number; steps?: { alias: string; dapiId: string; dapiVersionId: string }[] };
-type Service = { id: string; name: string; slug: string; serviceType: string; status: string; pilotId?: string; currentVersion?: Version; publishedVersion?: Version };
+type Service = { id: string; name: string; slug: string; serviceType: string; status: string; pilotId?: string; authorizedPilotId?:string; currentVersion?: Version; publishedVersion?: Version };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 // UI projection only. Server-side scope checks remain authoritative.
 export function consumptionServices<T extends Service>(services:T[],scope?:ConsumptionScope):T[] {
   if(!scope)return services;
   if(!consumptionPlanAvailable(scope))return [];
-  const p=scope.plan;
+  const p=scope.plan,within=(s:Service)=>p.reviewedFundDraft?s.authorizedPilotId===scope.pilotId:s.pilotId===scope.pilotId;
   const dapis=services.filter(s=>{
     const definition=p.dapis.find(d=>d.slug===s.slug),v=s.currentVersion;
-    return s.pilotId===scope.pilotId&&s.serviceType==='DAPI'&&definition&&s.name===definition.name&&v&&
+    return within(s)&&s.serviceType==='DAPI'&&definition&&s.name===definition.name&&v&&
       v.sourceReleaseRunId===p.sourceReleaseRunId&&v.sourcePackageDigest===p.packageDigest&&v.outputContractId===p.outputContractId&&same(v.fields,definition.fields)&&
       v.timeoutMs===definition.timeoutMs&&v.rateLimitPerMinute===definition.rateLimitPerMinute&&(!s.publishedVersion||s.publishedVersion.id===v.id);
   });
   const xapis=services.filter(s=>{
     const v=s.currentVersion;
-    if(s.pilotId!==scope.pilotId||s.serviceType!=='XAPI'||s.slug!==p.xapi.slug||s.name!==p.xapi.name||!v||v.outputContractId!==p.outputContractId||v.timeoutMs!==p.xapi.timeoutMs||v.rateLimitPerMinute!==p.xapi.rateLimitPerMinute||!v.steps||v.steps.length!==2||s.publishedVersion&&s.publishedVersion.id!==v.id)return false;
+    if(!within(s)||s.serviceType!=='XAPI'||s.slug!==p.xapi.slug||s.name!==p.xapi.name||!v||v.outputContractId!==p.outputContractId||v.timeoutMs!==p.xapi.timeoutMs||v.rateLimitPerMinute!==p.xapi.rateLimitPerMinute||!v.steps||v.steps.length!==2||s.publishedVersion&&s.publishedVersion.id!==v.id)return false;
     return p.xapi.steps.every((step,index)=>{
       const child=dapis.find(d=>d.slug===step.dapiSlug&&d.status==='PUBLISHED'),actual=v.steps![index];
       return child?.publishedVersion&&actual.alias===step.alias&&actual.dapiId===child.id&&actual.dapiVersionId===child.publishedVersion.id;

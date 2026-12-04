@@ -1,5 +1,6 @@
 import { fundDapiContract } from "./fund-dapi-contract.mjs";
 import { serviceHash, serviceVersionConfigValid, dataServiceFields } from './data-services.mjs';
+import { readReviewedFundServiceDraft } from './reviewed-fund-service-draft.mjs';
 
 const scope = 'SERVICE_CONSUMPTION_ONLY';
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -37,11 +38,14 @@ export function publicServiceConfig(env) {
   try {
     if (typeof env.V2_PUBLIC_SERVICE_PLAN !== 'string' || env.V2_PUBLIC_SERVICE_PLAN.length > 8192) throw Error();
     plan = JSON.parse(env.V2_PUBLIC_SERVICE_PLAN);
-    const fund=plan?.outputContractId===fundId;
+    const fund=plan?.outputContractId===fundId,reviewed=plan?.reviewedFundDraft;
     if (fund && sourceKind!=="AGENT_TASK") throw Error();
     if (!["AGENT_TASK","MANUAL_DELIVERY"].includes(sourceKind) || env.V2_LOCAL_DEVELOPMENT !== 'false' || !Number.isFinite(startsAt) || !Number.isFinite(expiresAt) ||
         expiresAt <= startsAt || expiresAt - startsAt > 2 * 3600000 || email.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-        !keys(plan, [sourceKey, 'packageDigest', 'sourceReleaseRunId', 'dapis', 'xapi', 'applicationName', ...(fund?['outputContractId']:[])]) ||
+        !keys(plan, [sourceKey, 'packageDigest', 'sourceReleaseRunId', 'dapis', 'xapi', 'applicationName', ...(fund?['outputContractId']:[]), ...(reviewed?['reviewedFundDraft']:[])]) ||
+        reviewed&&(!fund||!keys(reviewed,['planId','proposalHash','serviceId','versionId','configHash'])||
+          ![reviewed.planId,reviewed.serviceId,reviewed.versionId].every(value=>typeof value==='string'&&uuid.test(value))||
+          ![reviewed.proposalHash,reviewed.configHash].every(value=>typeof value==='string'&&digest.test(value))) ||
         typeof plan[sourceKey] !== 'string' || !uuid.test(plan[sourceKey]) || typeof plan.packageDigest !== 'string' || !digest.test(plan.packageDigest) ||
         typeof plan.sourceReleaseRunId !== 'string' || !uuid.test(plan.sourceReleaseRunId) || !nameValid(plan.applicationName) ||
         !Array.isArray(plan.dapis) || plan.dapis.length !== 2 || plan.dapis.some(item =>
@@ -98,20 +102,33 @@ export function createServicePilotGuard({ config, store, project, source, detail
   };
   const specFor = item => item?.serviceType === 'DAPI' ? config.plan.dapis.find(spec => spec.slug === item.slug)
     : item?.serviceType === 'XAPI' && item.slug === config.plan.xapi.slug ? config.plan.xapi : undefined;
+  const selection=config.plan.reviewedFundDraft;
+  const reviewedDraft=()=>{
+    const run=sourceMatches(),owner=store.get('agent',config.plan.taskId,project)?.submittedBy;
+    const draft=readReviewedFundServiceDraft({store,project,selection,owner,sourceBinding:{taskId:config.plan.taskId,
+      packageDigest:run.packageDigest,releaseId:run.releaseId,sourceReleaseRunId:run.id}});
+    allowed(draft&&draft.service.currentVersionId===draft.version.id,'原基金草稿或已审阅的固定版本已变化');
+    return draft;
+  };
   const dapiFieldsMatch = (version, spec) => version.serviceType === 'DAPI' && version.sourceReleaseRunId === config.plan.sourceReleaseRunId &&
     version.sourceReleaseId === sourceMatches().releaseId && version.sourcePackageDigest === config.plan.packageDigest &&
     version.outputContractId===config.plan.outputContractId && same(version.fields, spec.fields) && version.timeoutMs === spec.timeoutMs && version.rateLimitPerMinute === spec.rateLimitPerMinute;
   const serviceById = id => {
     allowed(typeof id === 'string' && uuid.test(id));
     const item = detail(id), spec = specFor(item);
-    allowed(item?.id === id && item.pilotId === config.pilotId && item.scope === 'PRIVATE_CLOUD_TEST' && spec && item.name === spec.name);
+    allowed(item?.id === id && item.scope === 'PRIVATE_CLOUD_TEST' && spec && item.name === spec.name);
+    if(selection){
+      const {service,version,children}=reviewedDraft(),pinned=item.serviceType==='XAPI'
+        ? (service.id===id?version:undefined):children.find(child=>child.serviceId===id);
+      allowed(pinned&&pinned.id===item.currentVersionId&&pinned.configHash===item.currentVersion?.configHash);
+    }else allowed(item.pilotId===config.pilotId);
     return { item, spec };
   };
   const assertDapi = id => {
     const { item, spec } = serviceById(id); allowed(item.serviceType === 'DAPI');
     const version = item.currentVersion;
     allowed(version?.serviceId === item.id && version.id === item.currentVersionId && version.scope === 'PRIVATE_CLOUD_TEST' &&
-      version.versionNumber === 1 && serviceVersionConfigValid(version) && dapiFieldsMatch(version, spec));
+      (selection || version.versionNumber === 1) && serviceVersionConfigValid(version) && dapiFieldsMatch(version, spec));
     if (item.publishedVersionId) allowed(item.publishedVersion?.id === item.publishedVersionId && item.publishedVersionId === version.id &&
       serviceVersionConfigValid(item.publishedVersion) && dapiFieldsMatch(item.publishedVersion, spec));
     return item;
@@ -141,6 +158,7 @@ export function createServicePilotGuard({ config, store, project, source, detail
   };
   const assertCreate = (type, body) => {
     open(); sourceMatches();
+    check(!selection,'PUBLIC_SERVICE_SLOT_USED','此窗口已绑定原草稿和两个固定 DAPI，不再创建接口。');
     const spec = type === 'DAPI' ? config.plan.dapis.find(item => item.slug === body?.slug) : type === 'XAPI' ? config.plan.xapi : undefined;
     allowed(spec && keys(body, type === 'DAPI' ? ['name', 'slug', 'sourceReleaseRunId', 'fields', 'timeoutMs', 'rateLimitPerMinute']
       : ['name', 'slug', 'steps', 'timeoutMs', 'rateLimitPerMinute']));
@@ -183,7 +201,18 @@ export function createServicePilotGuard({ config, store, project, source, detail
         app.pilotStartsAt===config.startsAt),'调用应用的签发窗口与当前消费窗口不一致');
     return app;
   };
-  return { assertCreate, assertService, assertApplicationCreate, assertApplication, assertApplicationGrant,
+  const projectService = (item, actorId) => {
+    if(!selection || item.createdBy!==actorId || !specFor(item))return item;
+    try {assertService(item);return {...item,authorizedPilotId:config.pilotId};}
+    catch(error){if(![403,404,409,422].includes(error.status))throw error;return item;}
+  };
+  const assertServiceMutation = (item,action) => {
+    if(selection)allowed(item.id===selection.serviceId&&['test','publish'].includes(action),'此窗口只测试与发布原 XAPI 草稿。');
+    return assertService(item);
+  };
+  const reviewedApplicationVersions = selection ? serviceIds=>Object.fromEntries(serviceIds.map(id=>[id,assertService({id}).publishedVersionId])) : undefined;
+  return { assertCreate, assertService, assertServiceMutation, projectService, reviewedApplicationVersions, assertApplicationCreate, assertApplication, assertApplicationGrant,
     recordTags: Object.freeze({ pilotId: config.pilotId }),
-    applicationTags: Object.freeze({ pilotId: config.pilotId, pilotStartsAt:config.startsAt, expiresAt: new Date(config.expiresAt).toISOString() }) };
+    applicationTags: Object.freeze({ pilotId: config.pilotId, pilotStartsAt:config.startsAt, expiresAt: new Date(config.expiresAt).toISOString(),
+      ...(selection?{reviewedFundDraft:selection}:{}) }) };
 }
