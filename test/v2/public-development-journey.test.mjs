@@ -5278,7 +5278,12 @@ test('a derived scope rehearses only its new package under explicit background c
       rows:getContext(definition.contextId).expected,validation:{passed:true,contractId:family.id,
         regressions:family.contextIds.map(contextId=>({contextId,passed:true}))}};
     f.complete(job,result);
-    await fire(f.resultEvent(job.resultKey));
+    await f.restart();
+    assert.deepEqual(f.store.get('agent',created.body.id,PROJECT),waiting);
+    const developmentResult=f.resultEvent(job.resultKey);
+    await fire(developmentResult);
+    await fire(developmentResult);
+    assert.equal(f.wakes.length,3);
     const delegatedRehearsal=await fire(f.wakes[2]);
     assert.equal(delegatedRehearsal.rehearsalDispatch?.state,'QUEUED',JSON.stringify(delegatedRehearsal));
     assert.equal((await fire(f.wakes[3])).state,'BATCH_RESERVED');
@@ -5291,7 +5296,14 @@ test('a derived scope rehearses only its new package under explicit background c
     assert.equal(bundle.files['main.sql'],compileHoldingsRows(projection,{stockOnly:true}));
     assert.equal(Object.keys(bundle.files).length,8);
     f.complete(rehearsal,{...result,testSqlValidation:{passed:true,sqlHash:sha256(bundle.files['tests.sql'])}});
-    assert.equal((await fire(f.resultEvent(rehearsal.resultKey))).state,'REHEARSAL_SETTLED');
+    await f.restart();
+    assert.deepEqual(f.store.get('agent_delivery_task',delivery.id,PROJECT),delivery);
+    const rehearsalResult=f.resultEvent(rehearsal.resultKey);
+    assert.equal((await fire(rehearsalResult)).state,'REHEARSAL_SETTLED');
+    const reviewed=f.store.get('agent_delivery_task',delivery.id,PROJECT);
+    await f.restart();
+    await fire(rehearsalResult);
+    assert.deepEqual(f.store.get('agent_delivery_task',delivery.id,PROJECT),reviewed);
     assert.equal((await fire(f.wakes[3])).state,'REPLAYED');
     const verified=await f.call('/agent/deliveries/'+delivery.id);
     assert.equal(verified.body.stage,'AWAITING_ENGINEER_REVIEW');
