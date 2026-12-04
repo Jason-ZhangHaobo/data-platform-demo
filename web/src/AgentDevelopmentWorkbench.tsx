@@ -571,15 +571,20 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     }
   }
   async function delegateSavedTask() {
-    if (!task || !backgroundAction || backgroundDisabled || pendingBackground.current.has(task.id)) return;
-    const {id,version} = task, token = ++epoch.current;
-    pendingBackground.current.add(id);
-    setBusy(true);setError("");setNotice("正在提交并核对原任务的后台委托…");
-    let failure: string | undefined;
+    if (!task || !backgroundAction || backgroundDisabled) return;
+    const id=task.id;
     const prepareFiles=backgroundAction==="ENABLE"&&prepareFilesTask===id;
     const rehearseFiles=prepareFiles&&rehearseFilesTask===id;
     setPrepareFilesTask(undefined);
     setRehearseFilesTask(undefined);
+    await submitBackground(task,prepareFiles,rehearseFiles);
+  }
+  async function submitBackground({id,version}:Task,prepareFiles:boolean,rehearseFiles:boolean) {
+    if(pendingBackground.current.has(id))return;
+    const token=++epoch.current;
+    pendingBackground.current.add(id);
+    setBusy(true);setError("");setNotice("正在提交并核对原任务的后台委托…");
+    let failure: string | undefined;
     try { await api(`/agent/tasks/${id}/background`, {expectedVersion:version,...(prepareFiles?{prepareFiles:true}:{}),
       ...(rehearseFiles?{rehearseFiles:true}:{})}); }
     catch (cause) { if (cause instanceof Error) failure = cause.message; }
@@ -736,8 +741,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   }
   const fundExecutionBlocked = !ready || !canWrite || working || dirty || runPending || Boolean(message.trim()) ||
     manualUnconfirmed || Boolean(pendingSaveKey) || derivationActive;
-  async function startFundExecution(receipt: FundPreparationReceipt) {
-    if (fundExecutionBlocked) return;
+  const fundBackgroundAvailable = Boolean(fundPilotAvailable && backgroundAvailable && backgroundFileRehearsalAvailable);
+  async function startFundExecution(receipt: FundPreparationReceipt, rehearseInBackground: boolean) {
+    if (fundExecutionBlocked || rehearseInBackground && (!fundBackgroundAvailable || receipt.scope!=="PRIVATE_CLOUD_TEST")) return;
     const token = ++epoch.current;
     setBusy(true);
     setError("");
@@ -747,7 +753,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
           created.fundPreparation?.schemaDigest !== receipt.execution.schemaDigest ||
           created.fundPreparation?.assertionDigest !== receipt.execution.assertionDigest)
         throw Error("基金开发回执与已核对的输入或独立断言不一致。");
-      await acceptSubmissionReceipt(created, receipt.requestId, token, true);
+      await acceptSubmissionReceipt(created, receipt.requestId, token, !rehearseInBackground);
+      if (rehearseInBackground && alive.current && epoch.current===token && selectedId.current===created.id &&
+          agentBackgroundAction(created)==="ENABLE") await submitBackground(created,true,true);
     } catch (cause) {
       if (alive.current && epoch.current === token) setError((cause as Error).message + " 请先查询原请求，不另建任务。");
     } finally {
@@ -1022,7 +1030,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     {(localManualDelivery || fundPilotAvailable) && !readOnly && !taskOnly && !publicationTarget && fundContexts.length > 0 &&
       <Suspense fallback={<p role="status">正在加载基金准备…</p>}>
         <FundAgentPreparation api={api} contexts={fundContexts} canWrite={originalCanWrite} onDirty={setFundDirty}
-          onExecute={receipt=>void startFundExecution(receipt)} executionDisabled={fundExecutionBlocked}
+          onExecute={startFundExecution} backgroundRehearsalAvailable={fundBackgroundAvailable} executionDisabled={fundExecutionBlocked}
           executionNotice={!ready?readinessReason:dirty||message.trim()?"请先处理未保存的代码或需求。":undefined}
           executionRequestId={task?.fundPreparation?.requestId} />
       </Suspense>}
