@@ -9,7 +9,8 @@ const chatRequestId=/^chat-derive-v1-[a-f0-9]{64}$/;
 // advance, publication, retry or transfer of the parent's approval.
 export async function createContextDerivedTask(client,input){
  const keys=['derivation','contextId','message','requestId','confirm'];
- if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).length!==keys.length||!keys.every(key=>Object.hasOwn(input,key))||
+ if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(key=>key!=='rehearseFiles'&&!keys.includes(key))||
+    !keys.every(key=>Object.hasOwn(input,key))||input.rehearseFiles!==undefined&&input.rehearseFiles!==true||
     input.confirm!==true||!uuid.test(input.requestId??'')||typeof input.contextId!=='string'||!/^[a-z][a-z0-9-]{1,79}$/.test(input.contextId)||
     typeof input.message!=='string'||input.message.trim().length<4||input.message.trim().length>2000)throw Error('请确认新口径任务并提供原来源、目标口径、需求和唯一请求编号；不能指定执行者或继承批准');
  const derivation=validateAgentContextDerivation(input.derivation);
@@ -24,7 +25,8 @@ async function submitDerived(client,input,derivation,chatChange){
  let created;
  try {
    created=await client.request('/agent/tasks',{method:'POST',idempotencyKey:input.requestId,
-     body:{message:input.message.trim(),sql:revision.sql,contextId:input.contextId,language:'SPARK_SQL',derivation,...(chatChange?{chatChange}:{})}});
+     body:{message:input.message.trim(),sql:revision.sql,contextId:input.contextId,language:'SPARK_SQL',derivation,
+       ...(input.rehearseFiles?{background:true,rehearseFiles:true}:{}),...(chatChange?{chatChange}:{})}});
  } catch (error) {
    // Chat requests have a source-bound ledger and can reconcile an uncertain
    // write there. Validation or permission errors retain their original cause.
@@ -35,6 +37,7 @@ async function submitDerived(client,input,derivation,chatChange){
  if(!uuid.test(created?.id??'')||created.id===derivation.taskId||created.contextId!==input.contextId||created.language!=='SPARK_SQL'||created.initialSql!==revision.sql||
     created.sql!==undefined&&(typeof created.sql!=='string'||!created.sql.trim()||created.sql.length>20000)||
     !Number.isSafeInteger(created.version)||created.version<1||created.message!==input.message.trim()||!Array.isArray(created.attempts)||
+    Boolean(created.rehearsalRequested)!==Boolean(input.rehearseFiles)||
     !['QUEUED','RUNNING','SUCCEEDED','FAILED','VALIDATION_FAILED','CANCELLED','INTERRUPTED'].includes(created.status)||
     !source||typeof source!=='object'||Array.isArray(source)||Object.keys(source).length!==7||
     Object.entries(expected).some(([key,value])=>typeof value!=='string'||source[key]!==value))

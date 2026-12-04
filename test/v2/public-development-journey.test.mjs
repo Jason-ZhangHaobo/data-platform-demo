@@ -5214,6 +5214,80 @@ test('expired Worker readiness settles original Agent development, then resumes 
   });
 });
 
+test('a derived scope rehearses only its new package under explicit background consent',async t=>{
+  for(const exactWindow of [false,true]) await t.test(exactWindow?'saved task in exact window':'ordinary creation',async t=>{
+    const f=await fixture(t,{eventsEnabled:true,startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true});
+    const owner=(await f.call('/auth/session')).body.user.id,source=seedContextDerivation(f.store,PROJECT,{actorId:owner});
+    const [parent,revision,run]=[source.task,source.revision,source.run].map((item,i)=>f.store.get(['agent','revision','run'][i],item.id,PROJECT));
+    const definition=liveLifecyclePlan(11,{contractId:currentLiveLifecycleContract.id}).selectedCases.at(-1),key=randomUUID();
+    const body=agentContextDerivationBody({message:definition.request,sql:source.sql,contextId:definition.contextId,derivation:source.derivation});
+    const start=Math.max(f.now(),Date.parse(parent.createdAt)+1);
+    f.later(start-f.now());
+    f.env.V2_PUBLIC_DEVELOPMENT_STARTS_AT=new Date(start).toISOString();
+    f.env.V2_PUBLIC_DEVELOPMENT_EXPIRES_AT=new Date(start+3600000).toISOString();
+    if(exactWindow)f.env.V2_PUBLIC_DEVELOPMENT_REQUEST_DIGEST=developmentRequestDigest(sha256(key),sha256(JSON.stringify(body)));
+    await f.restart();
+    const delegated={...body,background:true,rehearseFiles:true};
+    if(exactWindow)assert.equal((await f.call('/agent/tasks',delegated,key)).body.code,'PUBLIC_DEVELOPMENT_REQUEST_ONLY');
+    else {
+      assert.equal((await f.call('/agent/tasks',{...delegated,background:false},key)).status,422);
+      assert.equal((await f.call('/agent/tasks',{...delegated,sql:'SELECT 0'},key)).body.code,'AGENT_CONTEXT_SOURCE_INVALID');
+    }
+    assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
+    const created=await f.call('/agent/tasks',exactWindow?body:delegated,key);
+    assert.equal(created.status,202,created.body.message);
+    assert.equal(created.body.requestBound,exactWindow||undefined);
+    const taskPath='/agent/tasks/'+created.body.id;
+    if(exactWindow){
+      const grant=await f.call(taskPath+'/background',{expectedVersion:created.body.version,prepareFiles:true,rehearseFiles:true});
+      assert.equal(grant.status,202,grant.body.message);
+      assert.equal(grant.body.rehearseFiles,true);
+    }else{
+      assert.equal(created.body.rehearsalRequested,true);
+      assert.equal(created.body.background.rehearseFiles,true);
+      assert.equal((await f.call('/agent/tasks',{...body,background:true},key)).status,409);
+    }
+    assert.equal(f.wakes.length,1);
+    await f.restart();
+    const fire=async event=>{
+      const response=await f.privateCall(event);
+      assert.equal(response.status,200,response.body.code??response.body.message);
+      return response.body;
+    };
+    await fire(f.wakes[0]);await fire(f.wakes[1]);
+    const waiting=f.store.get('agent',created.body.id,PROJECT);
+    assert.notEqual(waiting.runId,run.id);
+    const job=f.store.get('run',waiting.runId,PROJECT).remoteSubmission.prepared;
+    const family=validationFamilyForContext(definition.contextId);
+    const result={status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,durationMs:100,
+      rows:getContext(definition.contextId).expected,validation:{passed:true,contractId:family.id,
+        regressions:family.contextIds.map(contextId=>({contextId,passed:true}))}};
+    f.complete(job,result);
+    await fire(f.resultEvent(job.resultKey));
+    const delegatedRehearsal=await fire(f.wakes[2]);
+    assert.equal(delegatedRehearsal.rehearsalDispatch?.state,'QUEUED',JSON.stringify(delegatedRehearsal));
+    assert.equal((await fire(f.wakes[3])).state,'BATCH_RESERVED');
+    const [delivery]=f.store.list('agent_delivery_task',PROJECT);
+    const bundle=f.store.get('delivery_package',delivery.packageId,PROJECT),rehearsal=delivery.remoteSubmission.prepared;
+    assert.deepEqual(bundle.manifest.source.derivation,waiting.derivedFrom);
+    assert.equal(bundle.manifest.source.runId,waiting.runId);
+    assert.equal(bundle.manifest.source.revisionId,waiting.revisionId);
+    assert.equal(Object.keys(bundle.files).length,8);
+    f.complete(rehearsal,{...result,testSqlValidation:{passed:true,sqlHash:sha256(bundle.files['tests.sql'])}});
+    assert.equal((await fire(f.resultEvent(rehearsal.resultKey))).state,'REHEARSAL_SETTLED');
+    assert.equal((await fire(f.wakes[3])).state,'REPLAYED');
+    const verified=await f.call('/agent/deliveries/'+delivery.id);
+    assert.equal(verified.body.stage,'AWAITING_ENGINEER_REVIEW');
+    assert.equal(verified.body.verificationId,rehearsal.job.jobId);
+    assert.equal(verified.body.rehearsalInitiationEvidence.trigger,'SIGNED_BACKGROUND_EVENT');
+    assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:2});
+    assert.deepEqual([f.store.get('agent',parent.id,PROJECT),f.store.get('revision',revision.id,PROJECT),f.store.get('run',run.id,PROJECT)],
+      [parent,revision,run]);
+    assert.equal(f.store.list('release',PROJECT).length,0);
+    assert.equal(f.store.list('release_approval',PROJECT).length,0);
+  });
+});
+
 test('an invited exact window binds derivation from the parent through signed release and both consumer batches',async t=>{
   const f=await fixture(t,{startupPreflight:true,structuredRequirement:true,stableOrigin:true,contextualModel:true});
   const measure=process.env.SHUDUO_TEST_LOCAL_SPARK_DERIVATION==='true';

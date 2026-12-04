@@ -70,7 +70,7 @@ type Context = { id: string; name: string; definition: string; businessDate?:str
 type SyncSelection = import('../../src/v2/sync-sql-selection.mjs').SyncSqlSelection;
 type SyncInput = SyncSelection & {metadataVersionId:string;sourceRevisionId:string;rowCount:number;snapshotId:string;snapshotHash:string};
 type DevelopmentDriver = { attempt: number; modelTrigger: string; spark?: { runId: string; submissionTriggers: string[] } };
-type Task = { requestBound?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; startedAt?: string; code?: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; explanation?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
+type Task = { requestBound?:true; rehearsalRequested?:true; syncInput?: SyncInput; id: string; version: number; status: string; stage?: string; requirements?:unknown;clarification?:import('../../src/v2/sql-clarification-client.mjs').SqlClarification;humanClarified?:boolean;directAutonomousEligible?:boolean;clarificationOriginTaskId?:string;executionMode?: string; mode?:string;language?:string;fundPreparation?:FundExecutionBinding;sourceKind?:string;sourceAttribution?:unknown;manualContinuation?:import('../../src/v2/manual-continuation-binding.mjs').ManualContinuationBinding;assistedContinuation?:import('../../src/v2/assisted-continuation-binding.mjs').AssistedContinuationBinding;derivedFrom?:DerivedFrom; message: string; contextId: string; sql?: string; initialSql?: string; sourceRunId?: string; explanation?: string; error?: string; revisionId?: string; runId?: string; usedTokens?: number; createdAt?: string; recovery?: { modelLeaseExpiresAt?: string }; background?: {status:string;state?:string;delivery?:string;expiresAt:number;consumedEvents:number;maxEvents:number;code?:string;scopeBlocked?:boolean;prepareFiles?:boolean;rehearseFiles?:boolean;rehearsalDispatch?:{state:string};preparedDelivery?:{deliveryId:string;preparationTrigger?:string}}; developmentDrivers?: DevelopmentDriver[]; attempts: { attempt: number; status: string; startedAt?: string; code?: string; revisionId?: string; runId?: string; sourceRunId?: string; model?: string; explanation?: string; diagnostic?: {code:string;phase:string;httpStatus?:number;elapsedMs:number;requestMayHaveBeenSent:boolean} }[] };
 type Run = { syncInput?: SyncInput; id: string; status: string; agentTaskId?:string; contextId?:string; createdAt?: string; startedAt?: string; validationContractId?: string; validationDetails?:ValidationDetailsReport; syncOutputSchema?:unknown; revisionId?: string; revisionHash?: string; engine?: string; engineVersion?: string; mainSqlExecuted?:boolean;columnLineage?:unknown;testDouble?:boolean;sourceKind?:string;sourceAttribution?:unknown; rows?: Record<string, unknown>[]; columns?: { name: string; type: string }[]; error?: string; log?: string; stage?: string; validation?: { passed: boolean; contractId?:string; issues?: string[]; regressions?: { contextId: string; name: string; passed: boolean }[] } };
 type Api = <T>(path: string, body?: unknown, options?: { idempotencyKey?: string }) => Promise<T>;
 type FundTakeoverSource = { runId: string; revisionId: string; revisionHash: string };
@@ -102,7 +102,7 @@ type WorkbenchProps = {
   publicationReadAccess: PublicationReadAccess;
   invitedChatLink?:{current:string|undefined};
   onReturnToInvitedChat?:()=>void;
-  api: Api; contexts: Context[]; canWrite: boolean; canPublish?: boolean; publicationTarget?: PublicationTarget; ready: boolean; readinessReason?:string; loading: boolean; privatePreview: boolean; runtimeMode?: "LOCAL_DEVELOPMENT" | "PUBLIC_INVITATION"; backgroundAvailable?:boolean; fundPilotAvailable?:boolean; readOnly?:boolean; taskOnly?:boolean; targetTaskId?:string; onLogin: () => void; onDirtyChange: (dirty: boolean) => void; onOpenServices?: (source:ServiceSourceBinding) => void;
+  api: Api; contexts: Context[]; canWrite: boolean; canPublish?: boolean; publicationTarget?: PublicationTarget; ready: boolean; readinessReason?:string; loading: boolean; privatePreview: boolean; runtimeMode?: "LOCAL_DEVELOPMENT" | "PUBLIC_INVITATION"; backgroundAvailable?:boolean; backgroundFileRehearsalAvailable?:boolean; fundPilotAvailable?:boolean; readOnly?:boolean; taskOnly?:boolean; targetTaskId?:string; onLogin: () => void; onDirtyChange: (dirty: boolean) => void; onOpenServices?: (source:ServiceSourceBinding) => void;
   expectedSourceBinding?:ServiceSourceBinding;expectedManualSource?:import("./service-source-binding").StandaloneServiceSourceBinding;expectedSourceError?:string;
 };
 
@@ -117,7 +117,7 @@ export function AgentDevelopmentWorkbench(props: WorkbenchProps) {
   return <DevelopmentWorkspace {...props}/>;
 }
 
-function DevelopmentWorkspace({ api, contexts: availableContexts, initialContextId, canWrite:originalCanWrite, canPublish, publicationTarget, ready, readinessReason, loading, privatePreview, runtimeMode, backgroundAvailable=false, fundPilotAvailable=false, readOnly:requestedReadOnly=false, taskOnly=false, targetTaskId, expectedSourceBinding,expectedManualSource,expectedSourceError,onLogin, onDirtyChange, invitedChatLink, onReturnToInvitedChat, onOpenServices }: WorkbenchProps) {
+function DevelopmentWorkspace({ api, contexts: availableContexts, initialContextId, canWrite:originalCanWrite, canPublish, publicationTarget, ready, readinessReason, loading, privatePreview, runtimeMode, backgroundAvailable=false, backgroundFileRehearsalAvailable=false, fundPilotAvailable=false, readOnly:requestedReadOnly=false, taskOnly=false, targetTaskId, expectedSourceBinding,expectedManualSource,expectedSourceError,onLogin, onDirtyChange, invitedChatLink, onReturnToInvitedChat, onOpenServices }: WorkbenchProps) {
   const contexts=availableContexts.filter(context=>context.capabilities?.agentDevelopment!==false);
   const chatSource=typeof location==='undefined'?undefined:chatEditorSource(location.href);
   const invitedSource=typeof location==='undefined'?undefined:invitedEditorSource(location.href);
@@ -176,6 +176,8 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   const confirmedManualRevision = useRef<SavedRevision | undefined>(undefined);
   const [backgroundConsent,setBackgroundConsent]=useState(true);
   const [prepareFilesTask,setPrepareFilesTask]=useState<string>();
+  const [rehearseFilesTask,setRehearseFilesTask]=useState<string>();
+  const [derivationRehearsal,setDerivationRehearsal]=useState(false);
   const pendingBackground = useRef(new Set<string>());
   const [historyState,setHistoryState]=useState<"loading"|"loaded"|"deferred"|"error">("loading"),[historyError,setHistoryError]=useState("");
   const historyFlight=useRef<Promise<void>|undefined>(undefined),startupStarted=useRef(false);
@@ -298,7 +300,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   const resumeInput = task ? {task,canWrite,working,dirty,
     pendingResult:manualUnconfirmed||Boolean(pendingSaveKey)||Boolean(pendingAgentKey)||backgroundUnconfirmed,retryConsent} : undefined;
   const resumeReason = resumeInput ? agentResumeDecision(resumeInput).reason : undefined;
-  const filesPending = task?.status==="SUCCEEDED" && task.background?.prepareFiles===true && !task.background.preparedDelivery;
+  const filesPending = task?.status==="SUCCEEDED" && task.background?.prepareFiles===true &&
+    (!task.background.preparedDelivery||task.background.rehearseFiles===true&&
+      (!task.background.rehearsalDispatch||task.background.rehearsalDispatch.state==="DELIVERY_UNKNOWN"));
   const backgroundResumeInput = resumeInput && {...resumeInput,filesOnly:filesPending};
   const backgroundResumeReason = backgroundResumeInput ? agentResumeDecision(backgroundResumeInput).reason : undefined;
   const backgroundAction = task && backgroundAvailable && canWrite && agentBackgroundAction(task);
@@ -314,12 +318,15 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   const comparisonScopeVisible=!loading&&!working&&!dirty&&!taskReadFailure&&!returnSourceError&&!expectedSourceError&&
     runRead.state==="IDLE"&&(!taskOnly||task?.id===targetTaskId)&&(!publicationTarget||task?.id===publicationTarget.taskId);
   const derivationStartReason=contextDerivationAccessReason({...derivationAccess,unsentMessage:Boolean(message.trim())})||(!derivationReference?"请选择当前已成功核验的原生SQL Agent版本，人工版本与历史失败批次不适用。":"");
-  const derivationSubmitReason=derivationState!=="READY"?derivationError||"原冻结来源尚未核验，请等待或重新读取。":contextDerivationSubmitReason(derivationDraft,derivationSource,derivationAccess,ready,draft);
+  const derivationSubmitReason=derivationRehearsal&&(!backgroundConsent||!backgroundFileRehearsalAvailable)
+    ?"当前窗口未开放自动演练，可取消该选择后继续。"
+    :derivationState!=="READY"?derivationError||"原冻结来源尚未核验，请等待或重新读取。":contextDerivationSubmitReason(derivationDraft,derivationSource,derivationAccess,ready,draft);
   function accept(current: Task) {
     setTask(current); setTasks(old => [current, ...old.filter(t => t.id !== current.id)]);
   }
   async function restoreDerivation(selection:ContextDerivationDraft){
     const token=++epoch.current,key=JSON.stringify(selection);setAutomatic(false);setBusy(true);setError("");
+    setDerivationRehearsal(false);
     setDerivationActive(true);derivationActiveRef.current=true;setDerivationDraft(selection);derivationRef.current=selection;
     setDerivationSource(undefined);derivationSourceRef.current=undefined;setDerivationState("LOADING");setDerivationError("");
     selectedId.current=undefined;setTask(undefined);setRun(undefined);setDraft("");setBaseline("");setBaselineRevisionId(undefined);setDiff(false);setContextId(selection.targetContextId);
@@ -346,6 +353,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   function chooseDerivationTarget(targetContextId:string){
     if(!derivationDraft||derivationState!=="READY"||contextDerivationAccessReason(derivationAccess)||!contexts.some(context=>context.id===targetContextId))return;
     const selection={...derivationDraft,targetContextId};setDerivationDraft(selection);derivationRef.current=selection;setContextId(targetContextId);
+    setDerivationRehearsal(false);
     history.replaceState(null,"",contextDerivationLocation(location.href,selection));
   }
   async function exitDerivation(){
@@ -462,7 +470,7 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     if(!keepChatSource)clearInvitedEditorSource(clearChatEditorSource(url));
     if (url.searchParams.get("task") !== id) clearAgentArchivePin(url);
     if (id) url.searchParams.set("task", id); else url.searchParams.delete("task");
-    setDerivationActive(false);derivationActiveRef.current=false;setDerivationDraft(undefined);derivationRef.current=undefined;
+    setDerivationActive(false);derivationActiveRef.current=false;setDerivationDraft(undefined);derivationRef.current=undefined;setDerivationRehearsal(false);
     setDerivationSource(undefined);derivationSourceRef.current=undefined;setDerivationError("");
     url.searchParams.delete("revision"); url.searchParams.delete("run");
     url.searchParams.delete("run_request"); url.searchParams.delete("origin_task");
@@ -569,8 +577,11 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     setBusy(true);setError("");setNotice("正在提交并核对原任务的后台委托…");
     let failure: string | undefined;
     const prepareFiles=backgroundAction==="ENABLE"&&prepareFilesTask===id;
+    const rehearseFiles=prepareFiles&&rehearseFilesTask===id;
     setPrepareFilesTask(undefined);
-    try { await api(`/agent/tasks/${id}/background`, {expectedVersion:version,...(prepareFiles?{prepareFiles:true}:{})}); }
+    setRehearseFilesTask(undefined);
+    try { await api(`/agent/tasks/${id}/background`, {expectedVersion:version,...(prepareFiles?{prepareFiles:true}:{}),
+      ...(rehearseFiles?{rehearseFiles:true}:{})}); }
     catch (cause) { if (cause instanceof Error) failure = cause.message; }
     if (alive.current && epoch.current === token && selectedId.current === id) await selectTask(id,false,failure);
   }
@@ -674,6 +685,9 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
   async function acceptSubmissionReceipt(current:Task,key:string,token:number,continueOriginal:boolean){
     if(!alive.current||epoch.current!==token||agentSubmissionRequest(location.href)!==key)return;
     if(!agentTaskReceiptValid(current))throw Error("任务回执不完整或语言不匹配，保留原提交编号");
+    const originalBody=submissionController().expectedBody();
+    if(originalBody&&Boolean(originalBody.rehearseFiles)!==Boolean(current.rehearsalRequested))
+      throw Error("回执中的原包演练选择与本次委托不一致，保留原提交编号。");
     const requestedSync:SyncSelection|undefined=submissionController().expectedBody()?.syncInput;
     if(requestedSync){let same=false;try{same=current.contextId==='holdings-t1'&&JSON.stringify(syncSqlSelectionFromBinding(current.syncInput))===JSON.stringify(requestedSync)&&/^[a-f0-9]{64}$/.test(current.syncInput?.snapshotHash??'');}catch{}if(!same)throw Error('任务回执与所选完整快照不一致，保留原提交编号');}
     if(!manualContinuationReceiptMatches(current,submissionController().expectedBody()))throw Error("手工续改回执与原保存版本、意图或来源不一致，原编号保留。");
@@ -695,6 +709,10 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
     derivationAutomaticMessage.current=undefined;
     if(continueOriginal&&!agentTaskFinished(current.status)){
       setBusy(false);
+      if(current.rehearsalRequested&&current.background?.rehearseFiles!==true){
+        setNotice("原任务已保存，后台演练委托尚待核对。先读回原任务，再确认如何继续。");
+        return;
+      }
       setNotice(current.background?.status==="ACTIVE"?"需求已保存并委托云端事件后台；发布仍须审阅。":"需求已保存，将按已确认口径生成代码并执行独立校验。");
       void drive(current);return;
     }
@@ -743,7 +761,8 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
       if(derivationSubmitReason||!derivationDraft||!derivationSource||expectedRepairSourceId){setNotice(derivationSubmitReason||"口径变更不能混用失败修正来源。");return;}
       const token=++epoch.current;setBusy(true);setError("");
       try{
-        const body={...contextDerivationBody(derivationDraft,derivationSource,requestMessage),...(backgroundAvailable?{background:backgroundConsent}:{})};
+        const body={...contextDerivationBody(derivationDraft,derivationSource,requestMessage),...(backgroundAvailable?{background:backgroundConsent}:{}),
+          ...(derivationRehearsal?{rehearseFiles:true}:{})};
         const controller=submissionController(),created=await controller.submit(body),key=controller.snapshot().key;
         if(key)await acceptSubmissionReceipt(created,key,token,true);
       }catch(e){if(alive.current&&epoch.current===token)setError((e as Error).message+" 原来源与提交编号保留，不自动另建任务。");}
@@ -1085,15 +1104,27 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
             <div className="agent-dev-task-actions"><button className="button" disabled={busy} onClick={() => void selectTask(task.id, false)}><RefreshCw size={14} />{backgroundUnconfirmed ? "核对原后台委托" : durable ? "刷新原任务" : "刷新 / 恢复"}</button>
               {backgroundAction&&<button className="button primary" disabled={backgroundDisabled} onClick={()=>void delegateSavedTask()}>{backgroundAction==="REDRIVE"?"重新投递原唤醒":"委托后台继续"}</button>}
               {task.background?.status==="ACTIVE"&&<button className="button" disabled={!canWrite||busy||backgroundUnconfirmed} onClick={async()=>{epoch.current++;setAutomatic(false);setBusy(true);try{await api(`/agent/tasks/${task.id}/background/cancel`,{});setNotice("已停止后续后台推进；已提交步骤不会重复运行，待当前步骤确认后可人工接管。");await selectTask(task.id,false);}catch(e){setError((e as Error).message);}finally{setBusy(false);}}}><Square size={13}/>停止后台自动推进</button>}
-              {task.background&&(["NEEDS_CONFIRMATION","EXPIRED","PAUSED","CANCELLED"].includes(task.background.status)||task.background.scopeBlocked||Date.now()>=task.background.expiresAt)&&(!agentTaskFinished(task.status)||filesPending)&&<button className="button primary" title={backgroundResumeReason} disabled={Boolean(backgroundResumeReason)} onClick={()=>backgroundResumeInput&&submitAgentResume(backgroundResumeInput,{explain:setNotice,submit:async confirmModelRetry=>{setBusy(true);try{await api(`/agent/tasks/${task.id}/background/resume`,{expectedVersion:task.version,confirmModelRetry});setRetryConsent(false);setNotice(filesPending?"已续接原交付包准备，完成后可回查文件。":"已审阅并在当前窗口内恢复原任务云后台，最多15分钟；原次数与预算不清零，不自动发布。");await selectTask(task.id,false);}catch(e){setError((e as Error).message);}finally{setBusy(false);}}})}>{filesPending?"恢复原交付包准备":modelNotSent?"修复后恢复后台":"审阅并恢复云后台"}</button>}
+              {task.background&&(["NEEDS_CONFIRMATION","EXPIRED","PAUSED","CANCELLED"].includes(task.background.status)||task.background.scopeBlocked||Date.now()>=task.background.expiresAt)&&(!agentTaskFinished(task.status)||filesPending)&&<button className="button primary" title={backgroundResumeReason} disabled={Boolean(backgroundResumeReason)} onClick={()=>backgroundResumeInput&&submitAgentResume(backgroundResumeInput,{explain:setNotice,submit:async confirmModelRetry=>{setBusy(true);try{await api(`/agent/tasks/${task.id}/background/resume`,{expectedVersion:task.version,confirmModelRetry});setRetryConsent(false);setNotice(filesPending?"已续接原交付，可按原编号查看文件与演练回执。":"已审阅并在当前窗口内恢复原任务云后台，最多15分钟；原次数与预算不清零，不自动发布。");await selectTask(task.id,false);}catch(e){setError((e as Error).message);}finally{setBusy(false);}}})}>{filesPending?"恢复原交付":modelNotSent?"修复后恢复后台":"审阅并恢复云后台"}</button>}
               {!agentTaskFinished(task.status) && <button className={backgroundAction ? "button" : "button primary"} title={resumeReason} disabled={Boolean(resumeReason)} onClick={()=>resumeInput&&submitAgentResume(resumeInput,{explain:setNotice,submit:confirmModelRetry=>drive(task,confirmModelRetry,true)})}><Play size={14} />{modelNotSent ? "修复后重试原任务" : unknown ? "确认重试" : task.background?.status==="ACTIVE"?"查看后台进度":"继续任务"}</button>}
               {!agentTaskFinished(task.status) && <button className="button" disabled={!canWrite || busy || backgroundUnconfirmed} onClick={() => void stop()}><Square size={13} />停止</button>}
             </div>
-            {backgroundAction==="ENABLE"&&!backgroundDisabled&&<label className="agent-dev-consent">
-              <input type="checkbox" checked={prepareFilesTask===task.id} onChange={e=>setPrepareFilesTask(e.target.checked?task.id:undefined)}/>
-              核验成功后准备同版交付文件，演练与发布单独确认
-            </label>}
+            {backgroundAction==="ENABLE"&&!backgroundDisabled&&<>
+              <label className="agent-dev-consent">
+                <input type="checkbox" checked={prepareFilesTask===task.id} onChange={e=>{
+                  setPrepareFilesTask(e.target.checked?task.id:undefined);
+                  if(!e.target.checked)setRehearseFilesTask(undefined);
+                }}/>
+                核验成功后准备同版调度与部署文件
+              </label>
+              {prepareFilesTask===task.id&&(backgroundFileRehearsalAvailable||rehearseFilesTask===task.id)&&
+                <label className="agent-dev-consent">
+                  <input type="checkbox" checked={rehearseFilesTask===task.id} onChange={e=>setRehearseFilesTask(e.target.checked?task.id:undefined)}/>
+                  委托 Spark 演练原交付包一次，发布另行审阅
+                </label>}
+            </>}
             {task.background?.preparedDelivery&&<p role="status">交付包可查看 · {task.background.preparedDelivery.preparationTrigger==="SIGNED_BACKGROUND_EVENT"?"签名后台事件":"已存在的原交付"} · {task.background.preparedDelivery.deliveryId.slice(0,8)}</p>}
+            {task.background?.rehearsalDispatch&&<p role="status">{task.background.rehearsalDispatch.state==="REVIEW_REQUIRED"?"原包演练须核对后确认。":
+              task.background.rehearsalDispatch.state==="DELIVERY_UNKNOWN"?"原包演练投递待核对。":"原包演练已委托。可在交付记录查看同一批次。"} </p>}
             {backgroundUnconfirmed ? <p className="agent-dev-notice" role="status">{busy?"正在核对原任务的后台委托…":"后台委托结果待确认。请先核对原任务状态。"}</p> :
               !agentTaskFinished(task.status)&&resumeReason ? <p className="agent-dev-notice" role="status">{resumeReason}</p> :
               backgroundAction==="ENABLE"&&<p><small>沿当前已保存版本推进，最多 15 分钟、20 个事件。发布仍须审阅。</small></p>}
@@ -1101,7 +1132,13 @@ function DevelopmentWorkspace({ api, contexts: availableContexts, initialContext
           </>}
         </div>
         {frozenInput && task?.stage!=='REQUIREMENT_CLARIFICATION_REQUIRED' ? <p className="agent-dev-notice">可在代码区修改并运行同一份冻结输入。需要重新委托 Agent 时，请新建任务并确认完整需求与同步批次。</p> : fundScope ? <p className="agent-dev-notice">基金开发基于已保存的口径。{durable ? "修改交易日或需求时，须使用对应的受邀开发窗口。" : "需要调整业务需求时，请新建基金准备。"}</p> : task?.stage==='REQUIREMENT_CLARIFICATION_REQUIRED' ? <AgentClarificationReply answer={message} onChange={setMessage} onReply={()=>void answerClarification()} disabled={Boolean(clarificationReason)||taskOnly||readOnly||Boolean(publicationTarget)||!ready||!canWrite||working||dirty||runPending} reason={clarificationReason??(dirty?'请先处理当前代码编辑，回答不会替换未保存代码。':readinessReason)} background={backgroundAvailable&&!taskOnly&&!readOnly&&!publicationTarget?{checked:backgroundConsent,onChange:setBackgroundConsent}:undefined}/> : (
-        <form className="agent-dev-compose" onSubmit={e => { e.preventDefault(); void send(); }}><label htmlFor="agent-dev-message">{taskOnly ? "本窗口不创建新的需求任务" : derivationActive?"确认新口径任务的需求":task ? "基于当前代码提出下一次修改" : manualSuccessReady?"描述对手工版本的修改":"描述开发需求"}</label><textarea id="agent-dev-message" value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} placeholder="例如：计算客户总资产，检查现金是否被重复累计…" disabled={taskOnly||readOnly||Boolean(publicationTarget)||working} />{backgroundAvailable&&!taskOnly&&!readOnly&&!publicationTarget&&<label className="agent-dev-consent"><input type="checkbox" checked={backgroundConsent} disabled={working} onChange={e=>setBackgroundConsent(e.target.checked)}/>委托云后台推进本次开发（15分钟、最多20个事件；沿用模型与执行预算，不自动发布）</label>}<div><small>{taskOnly ? "使用上方原任务的继续／恢复操作，不会清零历史" : readOnly || publicationTarget ? "当前不会调用模型或开发计算" : syncSelectionPending ? "核对通过后才可使用该批次提交。" : derivationActive?"确认后才新建任务并调用模型与 Spark，原批准不继承":"本次将真实调用模型与隔离 Spark"}</small><button className="button primary" type="submit" disabled={taskOnly || !ready || !canWrite || working || runPending || Boolean(assistedChatReason) || syncSelectionPending || message.trim().length < 4 || derivationActive&&Boolean(derivationSubmitReason)}><Send size={14} />{derivationActive?"确认新建口径任务并验证":manualSuccessReady?"基于手工版本修改并验证":"按此口径生成并验证"}</button></div>{assistedChatReason&&<p role="status">{assistedChatReason}</p>}</form>
+        <form className="agent-dev-compose" onSubmit={e => { e.preventDefault(); void send(); }}><label htmlFor="agent-dev-message">{taskOnly ? "本窗口不创建新的需求任务" : derivationActive?"确认新口径任务的需求":task ? "基于当前代码提出下一次修改" : manualSuccessReady?"描述对手工版本的修改":"描述开发需求"}</label><textarea id="agent-dev-message" value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} placeholder="例如：计算客户总资产，检查现金是否被重复累计…" disabled={taskOnly||readOnly||Boolean(publicationTarget)||working} />{backgroundAvailable&&!taskOnly&&!readOnly&&!publicationTarget&&<label className="agent-dev-consent"><input type="checkbox" checked={backgroundConsent} disabled={working} onChange={e=>{setBackgroundConsent(e.target.checked);if(!e.target.checked)setDerivationRehearsal(false);}}/>委托云后台推进本次开发（15分钟、最多20个事件；沿用模型与执行预算，不自动发布）</label>}
+          {derivationActive&&backgroundConsent&&(backgroundFileRehearsalAvailable||derivationRehearsal)&&!taskOnly&&!readOnly&&
+            <label className="agent-dev-consent"><input type="checkbox" checked={derivationRehearsal} disabled={working}
+              onChange={e=>setDerivationRehearsal(e.target.checked)}/>
+              核验新口径后生成自己的调度和部署文件，并用 Spark 演练一次。发布另行审阅。
+            </label>}
+          <div><small>{taskOnly ? "使用上方原任务的继续／恢复操作，不会清零历史" : readOnly || publicationTarget ? "当前不会调用模型或开发计算" : syncSelectionPending ? "核对通过后才可使用该批次提交。" : derivationActive?"确认后才新建任务并调用模型与 Spark，原批准不继承":"本次将真实调用模型与隔离 Spark"}</small><button className="button primary" type="submit" disabled={taskOnly || !ready || !canWrite || working || runPending || Boolean(assistedChatReason) || syncSelectionPending || message.trim().length < 4 || derivationActive&&Boolean(derivationSubmitReason)}><Send size={14} />{derivationActive?"确认新建口径任务并验证":manualSuccessReady?"基于手工版本修改并验证":"按此口径生成并验证"}</button></div>{assistedChatReason&&<p role="status">{assistedChatReason}</p>}</form>
         )}
       </section>
       <section id="agent-code" className="agent-dev-artifacts"><header><div><FileCode2 size={16} /><strong>main.sql</strong><span>{dirty ? "修改待验证" : baselineRevisionId ? `版本 ${baselineRevisionId.slice(0,8)}` : "等待生成"}</span></div><div><button className="icon-button" aria-label="查看代码差异" disabled={!dirty && !task?.initialSql} title={!dirty && !task?.initialSql ? "没有原始草稿，不能重建历史差异" : "对照原始或未修改版本"} aria-pressed={diff} onClick={() => setDiff(!diff)}><GitCompareArrows size={16} /></button><button className="icon-button" disabled={working || !dirty} aria-label="撤销未保存修改" onClick={() => setDraft(baseline)}><Undo2 size={15} /></button></div></header>
