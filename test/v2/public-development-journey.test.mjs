@@ -36,6 +36,8 @@ import { compileHoldingsRows, holdingsSqlStagesProtocol } from '../../src/v2/hol
 import { fundDeliveryBinding } from '../../src/v2/fund-delivery.mjs';
 import { agentReviewEvidencePath, publicationHistoryDownloadPath, publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from '../../src/v2/publication-request.mjs';
 import { readPublicationHistoryAttachment } from '../../src/v2/publication-history-file.mjs';
+import { serviceAgentMonth } from '../../src/v2/private-service-agent-policy.mjs';
+import { readServiceAgentContext } from '../../src/v2/service-agent-context-client.mjs';
 import { validatePrivateApplicationRequest } from '../../src/v2/private-application.mjs';
 import { signSchedulerTick } from '../../src/v2/scheduler-tick.mjs';
 import { runConsumerAcceptance } from '../../scripts/verify-service-consumer.mjs';
@@ -4411,6 +4413,69 @@ async function fundReleaseJourney(t,{staged=false,reproduction}={}){
 }
 test('invited fund release binds one review to two signed batches and original monitoring',t=>fundReleaseJourney(t));
 
+async function assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,contractId}){
+  const task=f.store.get('agent',created.id,PROJECT),now=f.now(),sourceBinding={
+    taskId:created.id,packageDigest:pack.digest,releaseId,sourceReleaseRunId:ids[0],
+  };
+  const profile={id:randomUUID(),actorId:task.submittedBy,sourceBinding,startsAt:new Date(now-1000).toISOString(),
+    expiresAt:new Date(now+60000).toISOString(),maxPlans:1,maxModelCalls:1,requestTokenLimit:8000,tokenBudget:8000,maxModelCostCny:2,
+    bill:{month:serviceAgentMonth(now),observedAt:new Date(now).toISOString(),spendCny:12,unsettledReserveCny:10}};
+  const env={V2_LOCAL_DEVELOPMENT:'false',V2_PROVISIONING_ONLY:'true',V2_FC_PUBLIC_READ_ONLY:'true',V2_PRIVATE_SMOKE_ENABLED:'true',
+    V2_PRIVATE_DATA_SERVICES_ENABLED:'true',V2_ALLOW_INSECURE_PUBLIC_COOKIES:'true',V2_ACCOUNT_MONTHLY_SPEND_CNY:'12',
+    V2_MODEL:'fictional-fund-service-planner',V2_PRIVATE_SERVICE_AGENT_PROFILE:JSON.stringify(profile)};
+  const ingress=createFcIngress({publicHttpEnabled:true,publicReadOnly:true});
+  let modelCalls=0;
+  const app=createV2Server({root:f.directory,store:f.store,businessStore:f.businessStore,env,ingress,now:()=>now,
+    runner:()=>assert.fail('service planning must not run Spark'),servicePlanner:async({sourceContext,releaseRuns,services})=>{
+      modelCalls++;
+      assert.equal(sourceContext.validationContractId,contractId);
+      assert.deepEqual(releaseRuns.map(run=>run.id),[ids[0]]);
+      const byMetric=field=>services.find(item=>item.publishedVersion.fields.includes(field));
+      const steps=['exposure_amount','exposure_ratio'].map((field,index)=>{
+        const selected=byMetric(field);
+        return {alias:index===0?'amount':'ratio',dapiId:selected.id,dapiVersionId:selected.publishedVersion.id};
+      });
+      return {plan:{serviceType:'XAPI',name:'本批基金敞口接口',slug:'reviewed-fund-composition',steps,timeoutMs:1500,rateLimitPerMinute:20},
+        explanation:'按组合和交易日分组，保留金额与占比版本。',model:env.V2_MODEL,usage:{total_tokens:1000}};
+    }});
+  await new Promise((ok,fail)=>app.server.once('error',fail).listen(0,'127.0.0.1',ok));
+  const base='http://127.0.0.1:'+app.server.address().port;
+  env.V2_PUBLIC_ORIGIN=base;
+  let headers={};
+  async function call(path,body,status=200,key=randomUUID(),publicEntry=false){
+    const response=await fetch(base+'/api/v2'+path,{method:body?'POST':'GET',headers:{Origin:base,'Content-Type':'application/json',
+      'X-Shuduo-Client':'cli','Idempotency-Key':key,...headers,...(publicEntry?{}:ingress.internalHeaders)},
+      ...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(6000)});
+    const value=await response.json();
+    assert.equal(response.status,status,value.code??value.message);
+    return {value,cookies:response.headers.getSetCookie()};
+  }
+  try{
+    const login=await call('/auth/login',{email:'owner@example.invalid',password:'SyntheticJourney!2026'});
+    headers={Cookie:login.cookies.map(value=>value.split(';')[0]).join('; '),'X-CSRF-Token':login.value.csrfToken};
+    const metadata=await readServiceAgentContext({request:async path=>(await call(path)).value},{sourceBinding});
+    assert.equal(metadata.services.length,2);
+    assert.ok(!JSON.stringify(metadata).includes('portfolioGroups'));
+    const requestId=randomUUID(),route='/data-services/agent/plans',message='组合本批的基金金额和占比，按组合日期分组。';
+    await call(route,{message,sourceBinding},403,requestId,true);
+    await call(route,{message,sourceBinding:{...sourceBinding,sourceReleaseRunId:ids[1]}},403,requestId);
+    const saved=(await call(route,{message,sourceBinding},202,requestId)).value;
+    assert.equal(modelCalls,0);
+    const proposal=(await call(route+'/'+saved.id+'/advance',{expectedVersion:saved.version})).value;
+    assert.equal(proposal.status,'SUCCEEDED',proposal.errorCode);
+    assert.equal(modelCalls,1);
+    await call(route+'/'+saved.id+'/apply',{proposalHash:'0'.repeat(64)},409);
+    const {value:draft}=await call(route+'/'+saved.id+'/apply',{proposalHash:proposal.proposalHash});
+    assert.equal(draft.status,'DRAFT');
+    assert.equal(draft.currentVersion.outputContractId,contractId);
+    assert.equal(draft.currentVersion.joinKey,'portfolio_id');
+    assert.deepEqual(draft.currentVersion.steps,proposal.proposal.steps);
+    assert.equal((await call(route+'/'+saved.id+'/apply',{proposalHash:proposal.proposalHash})).value.id,draft.id);
+    await call('/data-services/xapis/'+draft.id+'/publish',{configHash:draft.currentVersion.configHash},403);
+    assert.equal(modelCalls,1);
+  }finally{app.server.closeAllConnections();await new Promise(ok=>app.server.close(ok));app.dispose();}
+}
+
 test('invited fund consumption serves both original batches with pinned and revoked grants',async t=>{
   const reproduction=fundLoopbackReproduction();
   const {f,context,created,pack,releaseId,ids,ownerViewHeaders,verificationId,monitoring}
@@ -4662,6 +4727,7 @@ test('invited fund consumption serves both original batches with pinned and revo
   assert.deepEqual(f.store.list('service_app',PROJECT),appsBefore);
   assert.deepEqual(f.queueCounts(),queueBefore);
   assert.deepEqual(f.counts(),{modelCalls:1,jobCreates:4});
+  await assertReviewedFundServiceDraft(f,{created,pack,releaseId,ids,contractId});
   if(reproduction){
     validateDeliveryPackage(pack,pack.digest);
     const save=(name,value)=>writeFileSync(join(reproduction.outputDir,name),JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});

@@ -21,6 +21,7 @@ import {storedServiceCallAttribution} from './service-consumption-attribution.mj
 import {invitedBatchPages,invitedBatchApplications} from './invited-batch-consumption.mjs';
 import {createAgentConsumptionWake,readAgentConsumptionReceipt,savedBatchConsumptionRequests} from './agent-consumption-wake.mjs';
 import {agentConsumptionPath,readAgentConsumption} from './agent-consumption-request.mjs';
+import {bindServicePlanProposal} from './service-plan-proposal.mjs';
 const uuid="[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const fail=(status,message,code="PRIVATE_SERVICE_ACCESS_DENIED")=>Object.assign(new Error(message),{status,code});
 
@@ -105,6 +106,14 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
   };
   const requireOwned=(a,item)=>{if(!owned(a,item))throw fail(403,"无权管理其他用户的数据服务");return item;};
   const sourceOwner=(a,run)=>{const release=get("release",run.releaseId),task=get(release.manualDeliveryTaskId?"manual_delivery_task":"agent",release.manualDeliveryTaskId??release.sourceAgentTaskId);if(!task || (a.role!=="ADMIN" && task.submittedBy!==a.user.id)||!manualReleaseOwned(a,release))throw fail(403,"无权使用该发布批次");};
+  const planningFields=run=>run.fundSource?fundDapiContract.fields.map(field=>field.name):
+    ['client_id','holding_market_value','available_cash','total_assets','security_count'];
+  const planningSnapshotMatches=(version,run)=>{
+    const snapshot=businessStore.snapshotEvidence(version.snapshotId);
+    return version.snapshotId===`release-run:${run.id}`&&snapshot?.integrityVerified&&snapshot.contentHash===version.snapshotHash&&
+      (run.fundSource?version.outputContractId===fundDapiContract.id&&version.sourceEvidence&&
+        serviceHash(version.sourceEvidence)===serviceHash(run.fundSource.evidence):version.outputContractId!==fundDapiContract.id);
+  };
   // This is a read-only authority adapter, not a model execution grant. Keep it
   // behind the same source/ownership checks as manual service development.
   const agentContext=(a,input)=>{
@@ -115,22 +124,21 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(pilotConfig&&((binding.manualDeliveryTaskId?pilotConfig.plan.manualDeliveryTaskId!==binding.manualDeliveryTaskId||pilotConfig.plan.taskId!==undefined:pilotConfig.plan.taskId!==binding.taskId||pilotConfig.plan.manualDeliveryTaskId!==undefined)||pilotConfig.plan.packageDigest!==binding.packageDigest||pilotConfig.plan.sourceReleaseRunId!==run.id))
       throw fail(403,'上下文不属于当前限定消费来源','PUBLIC_SERVICE_TARGET_MISMATCH');
     const bundle=get('delivery_package',run.packageId),origin=bundle.manifest.source,context=getContext(origin.contextId),family=validationFamilyForContext(origin.contextId);
-    if (origin.fundDevelopment)
-      throw fail(422,"基金接口使用已审阅的消费计划","FUND_AGENT_PLAN_UNSUPPORTED");
+    if (run.fundSource && get('agent',binding.taskId)?.submittedBy!==a.user.id)
+      throw fail(403,"基金接口规划须由原任务所属人操作","SERVICE_PLAN_SOURCE_OWNER");
     // getContext has a legacy default. A missing/unregistered manifest context
     // must never acquire that default or borrow a mutable Agent context instead.
     if(typeof origin.contextId!=='string'||context.id!==origin.contextId||family?.id!==origin.validationContractId||!family?.contextIds.includes(context.id))
       throw fail(409,'发布包业务口径未登记或与独立断言契约不一致','SERVICE_PLAN_CONTEXT_UNAVAILABLE');
-    const available=[];let unavailableServiceCount=0;
+    const fields=planningFields(run),available=[];let unavailableServiceCount=0;
     for(const item of store.list('data_service',project)){
       if(item.serviceType!=='DAPI'||item.scope!=='PRIVATE_CLOUD_TEST'||item.status!=='PUBLISHED'||!owned(a,item))continue;
       const version=get('data_service_version',item.publishedVersionId);
       if(!version||version.sourceReleaseRunId!==run.id||version.sourceReleaseId!==release.id||version.sourcePackageDigest!==binding.packageDigest)continue;
-      const snapshot=businessStore.snapshotEvidence(version.snapshotId);
       if(version.serviceId!==item.id||version.status!=='PUBLISHED'||!versionOwned(a,version)||!serviceVersionConfigValid(version)||
-        version.snapshotId!==`release-run:${run.id}`||!snapshot?.integrityVerified||snapshot.contentHash!==version.snapshotHash||
+        !planningSnapshotMatches(version,run)||
         !Array.isArray(version.fields)||version.fields.length<1||version.fields.length>5||new Set(version.fields).size!==version.fields.length||
-        version.fields.some(field=>!['client_id','holding_market_value','available_cash','total_assets','security_count'].includes(field))){unavailableServiceCount++;continue;}
+        version.fields.some(field=>!fields.includes(field))){unavailableServiceCount++;continue;}
       available.push({id:item.id,name:item.name,slug:item.slug,serviceType:'DAPI',status:'PUBLISHED',publishedVersion:{id:version.id,configHash:version.configHash,fields:[...version.fields]}});
     }
     const services=available.sort((a,b)=>a.id.localeCompare(b.id)).slice(0,100);
@@ -227,20 +235,34 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     ? createAgentConsumptionWake({...consumptionTransport,store,project,manager,authorize:authorizeConsumption,persist}):undefined;
   const readConsumptionJob=(req,requestId)=>readAgentConsumptionReceipt(store,project,actor(req).user.id,requestId);
   const assertPlanVersions=(actorId,binding,refs,current)=>{
-    const a=identity(actorId);
+    const a=identity(actorId),run=source(binding.sourceReleaseRunId);
     if(!Array.isArray(refs)||refs.length>100||new Set(refs.map(ref=>ref?.serviceId)).size!==refs.length)throw fail(409,'原规划固定版本记录不完整','SERVICE_PLAN_VERSION_CHANGED');
     for(const ref of refs){
-      const item=get('data_service',ref?.serviceId),v=get('data_service_version',ref?.versionId),snapshot=v&&businessStore.snapshotEvidence(v.snapshotId);
+      const item=get('data_service',ref?.serviceId),v=get('data_service_version',ref?.versionId);
       if(!item||!owned(a,item)||item.serviceType!=='DAPI'||!v||v.serviceId!==item.id||!versionOwned(a,v)||!serviceVersionConfigValid(v)||
         v.sourceReleaseRunId!==binding.sourceReleaseRunId||v.sourceReleaseId!==binding.releaseId||v.sourcePackageDigest!==binding.packageDigest||v.configHash!==ref.configHash||
-        serviceHash(v.fields)!==serviceHash(ref.fields)||!snapshot?.integrityVerified||snapshot.contentHash!==v.snapshotHash||
+        serviceHash(v.fields)!==serviceHash(ref.fields)||!planningSnapshotMatches(v,run)||
         current&&(item.status!=='PUBLISHED'||item.publishedVersionId!==v.id||v.status!=='PUBLISHED'))throw fail(409,'原规划DAPI固定版本、权限或快照已经变化','SERVICE_PLAN_VERSION_CHANGED');
     }
   };
+  const isFundPlan=context=>context.sourceContext.validationContractId===fundDapiContract.id;
+  const validateProposal=(value,context)=>{
+    if(isFundPlan(context)&&value?.serviceType!=='XAPI')
+      throw fail(422,'基金规划须组合原批次的金额与占比 DAPI','FUND_XAPI_PLAN_REQUIRED');
+    const proposal=manager.validateAgentPlan(value);
+    if(isFundPlan(context)){
+      const versions=bindServicePlanProposal(proposal,context);
+      if(versions.length!==2||!['exposure_amount','exposure_ratio'].every(field=>versions.some(version=>version.fields.includes(field))))
+        throw fail(422,'方案须引用同批次的金额与占比固定版本','FUND_XAPI_PLAN_REQUIRED');
+    }
+    return proposal;
+  };
   const agentPlanner=createDurableServiceAgent({store,project,config:agentConfig,now,modelLeaseMs,persist,planner,waitForModel,backgroundView,assertBudget:assertModelBudget,budgetOverview,
-    contextFor:(actorId,binding)=>agentContext(identity(actorId),binding),assertVersions:assertPlanVersions,validateProposal:value=>manager.validateAgentPlan(value),
+    contextFor:(actorId,binding)=>agentContext(identity(actorId),binding),assertVersions:assertPlanVersions,validateProposal,
     createDraft:(proposal,actorId)=>{
-      const {serviceType,...body}=proposal;checkInput(identity(actorId),serviceType,body);
+      const {serviceType,...body}=proposal,a=identity(actorId),context=agentContext(a,agentConfig.sourceBinding);
+      if(isFundPlan(context))validateProposal(proposal,context);
+      else checkInput(a,serviceType,body);
       const made=serviceType==='DAPI'?manager.createDapi(body):manager.createXapi(body);
       return store.update('data_service',made.id,project,{createdBy:actorId,scope:'PRIVATE_CLOUD_TEST'});
     },draftDetail:(id,actorId)=>service(identity(actorId),id)});

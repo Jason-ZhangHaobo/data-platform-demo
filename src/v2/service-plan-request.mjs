@@ -1,5 +1,9 @@
 // Shared request syntax only: no store, model, filesystem or execution imports.
 const common=['packageDigest','releaseId','sourceReleaseRunId'];
+export const fundServicePlanContractId='securities-fund-lookthrough-v1';
+export const servicePlanFields=contractId=>contractId===fundServicePlanContractId
+ ? ['portfolio_id','trade_date','asset_class','exposure_amount','exposure_ratio']
+ : ['client_id','holding_market_value','available_cash','total_assets','security_count'];
 const uuid=value=>typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const invalid=()=>Object.assign(Error('规划来源须包含确切任务或手工交付、包、发布与成功批次'),{status:422,code:'INVALID_SERVICE_PLAN_SOURCE'});
 const identity=input=>Object.hasOwn(input,'manualDeliveryTaskId')?'manualDeliveryTaskId':'taskId';

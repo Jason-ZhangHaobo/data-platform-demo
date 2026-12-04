@@ -15,3 +15,23 @@ test('source-bound provider prompt carries registered field meaning without data
  assert.match(prompt.contract.XAPI,/每步仅有 alias,dapiId,dapiVersionId/);
  assert.match(prompt.contract.XAPI,/同一候选的 id 和 versionId/);
 });
+
+test('fund planning binds the model-selected candidates to exact versions and fixed aliases',async()=>{
+ const definition={message:'组合本批的基金敞口金额和占比',releaseRuns:[{id:'fund-batch',releaseId:'fund-release'}],
+  sourceContext:{id:'fund-fixture',name:'基金敞口',definition:'按组合和交易日分组',validationContractId:'securities-fund-lookthrough-v1'},
+  services:['amount','ratio'].map(metric=>({id:'fund-'+metric,serviceType:'DAPI',status:'PUBLISHED',name:metric,
+    publishedVersion:{id:'fixed-'+metric,fields:['portfolio_id','trade_date','asset_class','exposure_'+metric]}}))};
+ const proposal={serviceType:'XAPI',name:'组合敞口查询',slug:'fund-exposure',amountCandidate:1,ratioCandidate:2};
+ const model=(reply)=>async(_url,options)=>{
+  const prompt=JSON.parse(JSON.parse(options.body).messages[1].content);
+  assert.deepEqual(prompt.availablePublishedDapis.map(x=>x.candidate),[1,2]);
+  assert.ok(prompt.availablePublishedDapis.every(x=>!Object.hasOwn(x,'versionId')&&!Object.hasOwn(x,'id')));
+  return Response.json({choices:[{message:{content:JSON.stringify(reply)}}]});
+ };
+ const env={DASHSCOPE_API_KEY:'synthetic-provider-key'};
+ const actual=await generateDataServicePlan(definition,env,model(proposal));
+ assert.deepEqual(actual.plan.steps,[{alias:'amount',dapiId:'fund-amount',dapiVersionId:'fixed-amount'},
+   {alias:'ratio',dapiId:'fund-ratio',dapiVersionId:'fixed-ratio'}]);
+ await assert.rejects(generateDataServicePlan(definition,env,model({...proposal,amountCandidate:2,ratioCandidate:1})),
+   {code:'MODEL_RESPONSE_INVALID'});
+});

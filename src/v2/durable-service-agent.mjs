@@ -152,7 +152,7 @@ export function createDurableServiceAgent({store,project,config,contextFor,asser
    assertServiceAgentActor(config,actorId,store,project);checkedContext(task,true);
    if(generated.model!==task.requestedModel)throw fail('SERVICE_AGENT_MODEL_CHANGED','模型身份与原窗口不一致');
    if(measured.spent>reserved)throw fail('SERVICE_AGENT_TOKEN_LIMIT','模型用量超过原预留');
-   const proposal=validateProposal(generated.plan),selectedVersions=bindServicePlanProposal(proposal,context);
+   const proposal=validateProposal(generated.plan,context),selectedVersions=bindServicePlanProposal(proposal,context);
    assertVersions(actorId,task.sourceBinding,selectedVersions,true);
    task=await finish(task,{...completed,status:'SUCCEEDED',stage:'SUCCEEDED',proposal,proposalHash:serviceHash(proposal),selectedVersions,
     explanation:typeof generated.explanation==='string'?generated.explanation.slice(0,1200):'',finishedAt:stamp()});

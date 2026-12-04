@@ -1,6 +1,8 @@
 import {sameServicePlanSource,validServicePlanSource} from './service-plan-source.ts';
 import type {ServicePlanSource,SourcePlan} from './service-plan-source.ts';
 import type {ServiceSourceBinding} from './service-source-binding.ts';
+import {fundServicePlanContractId,servicePlanFields} from '../../src/v2/service-plan-request.mjs';
+export {fundServicePlanContractId};
 
 export type ServicePlanningAccess={enabled:boolean;reason?:'BOUNDARY_CHANGED'|'NOT_STARTED'|'EXPIRED';id?:string;sourceBinding?:ServicePlanSource;model?:string;driver?:'EXPLICIT_ADVANCE'|'OSS_EVENTS';startsAt?:string;expiresAt?:string;maxPlans?:number;maxModelCalls?:number;tokenBudget?:number};
 type ServiceBackground={protocol:'shuduo-service-agent-event-driver/v1';taskId:string;status:string;expiresAt?:number;maxEvents?:number;consumedEvents?:number;delivery?:string;state?:string;code?:string;cloudDriverVerified:false;publicationAutomatic?:false;scopeBlocked?:boolean};
@@ -21,9 +23,8 @@ const date=(v:unknown):v is string=>typeof v==='string'&&Number.isFinite(Date.pa
 const record=(v:unknown):v is Record<string,any>=>Boolean(v&&typeof v==='object'&&!Array.isArray(v));
 const exact=(v:unknown,keys:string[])=>record(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
 const only=(v:unknown,keys:string[])=>record(v)&&Object.keys(v).every(k=>keys.includes(k));
-const fields=['client_id','holding_market_value','available_cash','total_assets','security_count'];
-const validFields=(v:unknown):v is string[]=>Array.isArray(v)&&v.length>=1&&v.length<=5&&new Set(v).size===v.length&&v.every(key=>fields.includes(key));
-const refValid=(v:unknown):v is VersionRef=>exact(v,['serviceId','versionId','configHash','fields'])&&uuid((v as VersionRef).serviceId)&&uuid((v as VersionRef).versionId)&&hash((v as VersionRef).configHash)&&validFields((v as VersionRef).fields);
+const validFields=(v:unknown,fields:string[]):v is string[]=>Array.isArray(v)&&v.length>=1&&v.length<=fields.length&&new Set(v).size===v.length&&v.every(key=>fields.includes(key));
+const refValid=(v:unknown,fields:string[]):v is VersionRef=>exact(v,['serviceId','versionId','configHash','fields'])&&uuid((v as VersionRef).serviceId)&&uuid((v as VersionRef).versionId)&&hash((v as VersionRef).configHash)&&validFields((v as VersionRef).fields,fields);
 const sameRef=(a:VersionRef,b:VersionRef)=>a.serviceId===b.serviceId&&a.versionId===b.versionId&&a.configHash===b.configHash&&JSON.stringify(a.fields)===JSON.stringify(b.fields);
 const allowed=['id','projectId','createdAt','updatedAt','version','message','sourceBinding','sourceContext','sourceKind','sourceAttribution','sourceRevisionId','sourceRunId','resourceVersions','resourcesTruncated','contextHash','requestId','pilotId','executionMode','scope','mode','requestedModel','executionWindow','completionScope','fullLifecycleE2E','agentIndependentE2E','publicDeployed','status','stage','attempts','usedTokens','requestTokenLimit','tokenBudget','maxAttempts','proposal','proposalHash','selectedVersions','explanation','finishedAt','error','errorCode','serviceId','appliedVersionId','appliedConfigHash','sourceCheck','sourceCheckCode','recovery','quota'];
 
@@ -40,10 +41,11 @@ export function checkedPrivateServicePlan(value:unknown,source:ServicePlanSource
    Date.parse(p.executionWindow.expiresAt)<=Date.parse(p.executionWindow.startsAt)||Date.parse(p.executionWindow.expiresAt)-Date.parse(p.executionWindow.startsAt)>7200000||
    !int(p.maxAttempts,1,3)||!int(p.requestTokenLimit,1024,24000)||!int(p.tokenBudget,p.requestTokenLimit,24000)||!int(p.usedTokens)||
    !exact(p.quota,['attemptsUsed','attemptLimit','usedTokens','tokenLimit'])||!int(p.quota.attemptsUsed)||p.quota.attemptLimit!==p.maxAttempts||!int(p.quota.usedTokens,p.usedTokens)||p.quota.tokenLimit!==p.tokenBudget)fail();
-  const context=p.sourceContext;
+  const context=p.sourceContext,fields=servicePlanFields(context?.validationContractId),fund=context?.validationContractId===fundServicePlanContractId;
   const stageStatus:Record<string,string>={READY_FOR_MODEL:'QUEUED',MODEL_IN_FLIGHT:'RUNNING',MODEL_OUTCOME_UNKNOWN:'INTERRUPTED',MODEL_NOT_SENT:'INTERRUPTED',SUCCEEDED:'SUCCEEDED',APPLIED:'APPLIED',FAILED:'FAILED',CANCELLED:'CANCELLED'};
   if(stageStatus[p.stage]!==p.status)fail();
-  if(!exact(context,['id','name','definition','validationContractId','metricLabels'])||!text(context.id,100)||!text(context.name,160)||!text(context.definition,2000)||!text(context.validationContractId,160)||!exact(context.metricLabels,fields)||fields.some(field=>!text(context.metricLabels[field],160)))fail();
+  if(!exact(context,['id','name','definition','validationContractId','metricLabels'])||!text(context.id,100)||!text(context.name,160)||!text(context.definition,2000)||!text(context.validationContractId,160)||
+   fund&&p.sourceKind!=='AGENT'||!exact(context.metricLabels,fields)||fields.some(field=>!text(context.metricLabels[field],160)))fail();
   const r=p.recovery;
   if(!only(r,['supported','driver','background','backgroundDispatcherVerified','confirmationRequired','modelLeaseExpiresAt','leaseExpired'])||r.supported!==true||!['EXPLICIT_ADVANCE','OSS_EVENTS'].includes(r.driver)||r.backgroundDispatcherVerified!==false||
    r.confirmationRequired!==(p.stage==='MODEL_OUTCOME_UNKNOWN')||typeof r.leaseExpired!=='boolean'||r.modelLeaseExpiresAt!==undefined&&!date(r.modelLeaseExpiresAt)||
@@ -65,14 +67,16 @@ export function checkedPrivateServicePlan(value:unknown,source:ServicePlanSource
    const d=a.diagnostic;if(d&&(!only(d,['code','phase','requestMayHaveBeenSent','httpStatus','networkCode','elapsedMs'])||!text(d.code,80)||!/^[A-Z0-9_]+$/.test(d.code)||
     !['PREPARE','REQUEST','RESPONSE','PARSE','LEASE'].includes(d.phase)||typeof d.requestMayHaveBeenSent!=='boolean'||!int(d.elapsedMs)||d.httpStatus!==undefined&&!int(d.httpStatus,100,599)||d.networkCode!==undefined&&!/^[A-Z0-9_]{1,80}$/.test(d.networkCode)))fail();
   }
-  if(p.attempts.reduce((sum,a)=>sum+a.usage.total_tokens,0)!==p.usedTokens||!Array.isArray(p.resourceVersions)||p.resourceVersions.length>100||!p.resourceVersions.every(refValid)||new Set(p.resourceVersions.map(ref=>ref.serviceId)).size!==p.resourceVersions.length)fail();
+  if(p.attempts.reduce((sum,a)=>sum+a.usage.total_tokens,0)!==p.usedTokens||!Array.isArray(p.resourceVersions)||p.resourceVersions.length>100||!p.resourceVersions.every(ref=>refValid(ref,fields))||new Set(p.resourceVersions.map(ref=>ref.serviceId)).size!==p.resourceVersions.length)fail();
   const proposal=p.proposal;
   if(['SUCCEEDED','APPLIED'].includes(p.status)&&(!proposal||!hash(p.proposalHash)))fail();
   if(proposal){
    if(!only(proposal,proposal.serviceType==='DAPI'?['serviceType','name','slug','timeoutMs','rateLimitPerMinute','sourceReleaseRunId','fields']:['serviceType','name','slug','timeoutMs','rateLimitPerMinute','steps'])||
     !['DAPI','XAPI'].includes(proposal.serviceType)||!text(proposal.name,80)||!text(proposal.slug,48)||!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(proposal.slug)||!int(proposal.timeoutMs,100,5000)||!int(proposal.rateLimitPerMinute,1,600)||
-    !Array.isArray(p.selectedVersions)||!p.selectedVersions.every(refValid)||p.selectedVersions.some(ref=>!p.resourceVersions.some(original=>sameRef(ref,original))))fail();
-   if(proposal.serviceType==='DAPI'&&(proposal.sourceReleaseRunId!==source.sourceReleaseRunId||!validFields(proposal.fields)||!proposal.fields.includes('client_id')||p.selectedVersions!.length!==0))fail();
+    !Array.isArray(p.selectedVersions)||!p.selectedVersions.every(ref=>refValid(ref,fields))||p.selectedVersions.some(ref=>!p.resourceVersions.some(original=>sameRef(ref,original))))fail();
+   if(fund&&(proposal.serviceType!=='XAPI'||p.selectedVersions!.length!==2||
+     !['exposure_amount','exposure_ratio'].every(field=>p.selectedVersions!.some(version=>version.fields.includes(field)))))fail();
+   if(proposal.serviceType==='DAPI'&&(proposal.sourceReleaseRunId!==source.sourceReleaseRunId||!validFields(proposal.fields,fields)||!proposal.fields.includes('client_id')||p.selectedVersions!.length!==0))fail();
    if(proposal.serviceType==='XAPI'&&(!Array.isArray(proposal.steps)||proposal.steps.length<2||proposal.steps.length>5||new Set(proposal.steps.map(step=>step.alias)).size!==proposal.steps.length||
     p.selectedVersions!.length!==proposal.steps.length||proposal.steps.some(step=>!exact(step,['alias','dapiId','dapiVersionId'])||!/^[a-z][a-z0-9_]{1,29}$/.test(step.alias)||!p.selectedVersions!.some(ref=>ref.serviceId===step.dapiId&&ref.versionId===step.dapiVersionId))))fail();
   }
