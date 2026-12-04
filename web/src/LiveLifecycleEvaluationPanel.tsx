@@ -26,6 +26,13 @@ type EvaluationCase = {
   servicesUrl?: string;
   execution?: Execution;
 };
+type CloudCase = {caseId:string;status:string;stage?:string;
+  monitoringObservation?:{observedAt:string;batches:{status:string;stage?:string}[]};
+  stageEvidence?:{
+    outcome:string;executionEvidence:string;intervention:string;ownerAdvanceRecorded:boolean;
+    approval:{status:string;waitMs?:number};stages:{phase:string;origin:string;matched:boolean}[];
+  };
+};
 type Overview = {
   runs: {id:string; startedAt:string; caseLimit:number}[];
   selectedId: string | null;
@@ -40,9 +47,9 @@ type Overview = {
   invitedCloud?: {status:"UNCONFIRMED"} | {
     status:"VERIFIED"; caseCount:number; verifiedCaseCount:number; directAutonomousSuccesses:number;
     directAutonomousCompletionRate:number|null; targetRequired:number; targetRate:number; nextCaseId:string|null;
+    directAutonomousProgress:{settled:number;unconfirmedCompleted:number;additionalRequired:number;highestPossible:number;reachable:boolean};
     publicationAttachmentCheck?:{caseId:string;maxBytes:number};
-    cases:{caseId:string;status:string;stage?:string;
-      monitoringObservation?:{observedAt:string;batches:{status:string;stage?:string}[]}}[];
+    cases:CloudCase[];
   };
 };
 type Api = <T>(path: string,body?:unknown) => Promise<T>;
@@ -82,6 +89,37 @@ const observedBatchStatus: Record<string,string> = {
   SUBMITTING:"提交待确认", WAITING_FOR_WORKER_RESULT:"等待 Worker 结果",
   WORKER_RESULT_UNCONFIRMED:"结果待核对", UNCONFIRMED:"运行阶段待确认",
 };
+const cloudPhaseLabel:Record<string,string>={
+  requirements:"需求理解",code:"代码生成",sparkDebugging:"Spark 调试",deliveryFiles:"调度与部署文件",
+  fileRehearsal:"文件演练",publication:"发布发起",schedulingAndMonitoring:"批次调度与监控",authorizedConsumption:"授权消费",
+};
+const cloudOriginLabel:Record<string,string>={
+  STRUCTURED_MODEL_RESULT:"已保存结构化模型结果",SIGNED_BACKGROUND_EVENT:"签名后台事件",
+  OWNER_ADVANCE:"任务所属人主动推进",PRIVATE_TICK:"私有调度发起",MULTIPLE_DRIVERS_RECORDED:"记录了多种触发来源",
+  OWNER_RECONCILIATION:"任务所属人主动核对",INVITED_SESSION_CONFIRMATION:"受邀工程师发起发布",
+  SIGNED_PUBLICATION_WAKE:"签名后台发布委托",FC_TIMER_AND_SIGNED_WORKER_RESULT:"FC 定时触发与签名 Worker 回执",
+  SIGNED_AGENT_AND_INDEPENDENT_HTTP:"签名 Agent 查询与独立 HTTP",AUTHENTICATED_HTTP_CALLER_UNCONFIRMED:"HTTP 认证已核对，发起者待确认",
+  MATCHED_RESULTS_CALLER_UNCONFIRMED:"结果已核对，发起者待确认",ORIGIN_UNCONFIRMED:"原触发来源待核对",EVIDENCE_PENDING:"待原阶段回执",
+};
+const cloudAutonomousOutcome:Record<string,string>={
+  VERIFIED:"计入直接自主完成",UNCONFIRMED:"正式链路已通过，自主来源待核对",OWNER_ADVANCE:"记录了所属人主动推进",
+  SETTLED_FAILURE:"原案例失败已结算",PENDING:"原案例待结算",
+};
+const cloudInterventionLabel:Record<string,string>={
+  NO_RESCUE_RECORDED:"未记录人工救援",ENGINEER_RESCUE:"已有工程师救援记录",BUSINESS_CLARIFICATION:"已有业务澄清记录",
+  NON_NATIVE_SOURCE:"来自独立人工交付",UNCONFIRMED:"人工介入归因待核对",
+};
+function stageSourceStatus(stage:{matched:boolean;origin:string}){
+  if(stage.matched)return "来源符合";
+  if(["OWNER_ADVANCE","OWNER_RECONCILIATION","INVITED_SESSION_CONFIRMATION"].includes(stage.origin))return "人工发起";
+  if(["PRIVATE_TICK","MULTIPLE_DRIVERS_RECORDED"].includes(stage.origin))return "其他触发来源";
+  return stage.origin==="EVIDENCE_PENDING"?"待回执":"来源待核对";
+}
+function approvalWaitLabel(milliseconds:number){
+  if(milliseconds<60000)return `${(milliseconds/1000).toLocaleString("zh-CN",{maximumFractionDigits:1})} 秒`;
+  const minutes=Math.floor(milliseconds/60000),hours=Math.floor(minutes/60);
+  return hours>0?`${hours} 小时 ${minutes%60} 分钟`:`${minutes} 分钟`;
+}
 type PublicationAttachmentResult={
   caseId:string;evidenceScope:string;authenticatedReadbackRequired:boolean;
   monitoring:"MATCHED"|"NEEDS_ATTENTION"|"UNCONFIRMED";openAlerts:number;
@@ -134,6 +172,36 @@ function PublicationAttachmentCheck({api,caseId,maxBytes}:{api:Api;caseId:string
   </section>;
 }
 
+function InvitedStageEvidence({cases,nextCaseId,label}:{cases:CloudCase[];nextCaseId:string|null;label:(id:string)=>string}){
+  const [picked,setPicked]=useState<string>();
+  const available=cases.filter(row=>row.stageEvidence);
+  const row=available.find(item=>item.caseId===picked)??available.find(item=>item.caseId===nextCaseId)??available[0];
+  const evidence=row?.stageEvidence;
+  if(!evidence)return null;
+  const matched=evidence.stages.filter(stage=>stage.matched).length;
+  return <section className="ops-stage-evidence-v2" aria-label="正式自主执行证据">
+    <div><h5>各阶段执行来源</h5><label>正式案例<select value={row.caseId} onChange={event=>setPicked(event.target.value)}>
+      {available.map(item=><option key={item.caseId} value={item.caseId}>{label(item.caseId)}</option>)}
+    </select></label></div>
+    <p><strong>{cloudAutonomousOutcome[evidence.outcome]??"自主结果待核对"}</strong> · <span><b className="ops-stage-count-v2">{matched} / {evidence.stages.length}</b> 个阶段符合来源要求</span></p>
+    <ul className="ops-stage-grid-v2" aria-label="八阶段来源核对">
+      {evidence.stages.map(stage=><li key={stage.phase}>
+        <strong>{cloudPhaseLabel[stage.phase]??"原阶段"}</strong>
+        <span className={stage.matched?"pill success":"pill"}>{stageSourceStatus(stage)}</span>
+        {!["ORIGIN_UNCONFIRMED","EVIDENCE_PENDING"].includes(stage.origin)&&
+          <span className="ops-stage-origin-v2">{cloudOriginLabel[stage.origin]??"原触发来源待核对"}</span>}
+      </li>)}
+    </ul>
+    <p>{evidence.approval.status==="RECORDED"?"工程师审批已登记":"工程师审批待核对"}
+      {typeof evidence.approval.waitMs==="number"&&` · 等待 ${approvalWaitLabel(evidence.approval.waitMs)}`}
+      {" · "}{cloudInterventionLabel[evidence.intervention]??"人工介入归因待核对"}
+      {evidence.ownerAdvanceRecorded&&" · 已记录任务所属人推进"}
+      {evidence.executionEvidence==="TEST_HARNESS"&&" · 测试记录"}
+      {evidence.executionEvidence==="UNCONFIRMED"&&" · 记录来源待核对"}
+    </p>
+  </section>;
+}
+
 function InvitedCloudReceipts({overview,api}:{overview:Overview;api:Api}) {
   const cloud=overview.invitedCloud;
   if (!cloud) return null;
@@ -145,6 +213,7 @@ function InvitedCloudReceipts({overview,api}:{overview:Overview;api:Api}) {
   const label=(id:string)=>catalog.get(id)?.context ?? "冻结案例";
   const state=(row:typeof cloud.cases[number])=>row.stage
     ? formalStages[row.stage]??"阶段待核对" : formalStatuses[row.status]??"证据未确认";
+  const scoring=cloud.directAutonomousProgress;
   return <section aria-label="正式受邀云端回执">
     <h4>正式受邀云端回执</h4>
     <p>已保存的正式回执，经本机离线核验。</p>
@@ -154,6 +223,9 @@ function InvitedCloudReceipts({overview,api}:{overview:Overview;api:Api}) {
       <div><span>自主完成率</span><strong>{cloud.directAutonomousCompletionRate===null?"未测全":`${Math.round(cloud.directAutonomousCompletionRate*100)}%`}</strong></div>
       <div><span>自主完成目标 {Math.round(cloud.targetRate*100)}%</span><strong>{cloud.targetRequired} / {cloud.caseCount}</strong></div>
     </div>
+    {scoring&&<p>自主结果已判定 {scoring.settled} / {cloud.caseCount} 例 · 达到目标还需 {scoring.additionalRequired} 例自主通过
+      {scoring.unconfirmedCompleted>0&&` · ${scoring.unconfirmedCompleted} 例正式链路已通过，自主来源待核对`}
+      {!scoring.reachable&&` · 按当前已结算结果最多可通过 ${scoring.highestPossible} 例`}</p>}
     {next&&<p><strong>续接 · {label(next.caseId)}</strong> · {state(next)}</p>}
     {next?.monitoringObservation&&<p>
       留存回读 {new Date(next.monitoringObservation.observedAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}
@@ -163,6 +235,10 @@ function InvitedCloudReceipts({overview,api}:{overview:Overview;api:Api}) {
     </p>}
     {next&&cloud.publicationAttachmentCheck?.caseId===next.caseId&&
       <PublicationAttachmentCheck key={next.caseId} api={api} {...cloud.publicationAttachmentCheck}/>}
+    {cloud.cases.some(row=>row.stageEvidence)&&<details>
+      <summary>查看各阶段自主执行证据</summary>
+      <InvitedStageEvidence cases={cloud.cases} nextCaseId={cloud.nextCaseId} label={label}/>
+    </details>}
     <details><summary>查看 {cloud.caseCount} 例正式回执状态</summary><div className="ops-live-table-v2">
       <table aria-label="正式受邀云端逐例回执"><thead><tr><th scope="col">案例</th><th scope="col">留存状态</th></tr></thead>
         <tbody>{cloud.cases.map(row=><tr key={row.caseId}><th scope="row">{label(row.caseId)}<small>

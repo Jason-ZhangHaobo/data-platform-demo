@@ -113,10 +113,19 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   assert.equal(official.verifiedCaseCount,1);
   assert.equal(official.directAutonomousCompletionRate,null);
   assert.equal(official.targetRequired,17);
-  assert.deepEqual(official.cases[0],{caseId:firstDefinition.id,status:"CLOUD_CHAIN_VERIFIED"});
+  const {stageEvidence,...reviewed}=official.cases[0];
+  assert.deepEqual(reviewed,{caseId:firstDefinition.id,status:"CLOUD_CHAIN_VERIFIED"});
+  assert.deepEqual(official.directAutonomousProgress,{settled:0,unconfirmedCompleted:1,additionalRequired:17,highestPossible:20,reachable:true});
+  assert.equal(stageEvidence.outcome,"UNCONFIRMED");
+  assert.deepEqual(stageEvidence.approval,{status:"RECORDED",waitMs:2000});
+  assert.deepEqual(stageEvidence.stages.filter(stage=>stage.matched),
+    [{phase:"requirements",origin:"STRUCTURED_MODEL_RESULT",matched:true}]);
+  assert.equal(stageEvidence.stages.length,8);
+  assert.deepEqual(stageEvidence.stages.at(-1),{phase:"authorizedConsumption",origin:"MATCHED_RESULTS_CALLER_UNCONFIRMED",matched:false});
   assert.deepEqual(official.cases.find(candidate=>candidate.caseId===child.id),{caseId:child.id,status:"SOURCE_VERIFIED"});
   const projection=JSON.stringify(official);
-  for(const privateValue of [actorId,state.origin,checkpoint,item.taskId,publication.id,publication.packageDigest,receipt.completionDigest])
+  for(const privateValue of [actorId,state.origin,checkpoint,item.taskId,item.code.revisionId,item.code.runId,publication.id,
+    publication.packageDigest,publication.approvalId,receipt.completionDigest])
     assert.equal(projection.includes(privateValue),false);
   write(completionPath,{...receipt,completionDigest:"c".repeat(64)});
   assert.deepEqual(await invitedCloudEvaluationOverview(manifest),{status:"UNCONFIRMED"});
@@ -129,6 +138,10 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   const waitingItem=waiting.outcomes[0], waitingPublication=waitingItem.actions.publication;
   delete waitingItem.consumption;
   delete waitingPublication.monitoring;
+  waitingPublication.initiationEvidence={trigger:"INVITED_SESSION_CONFIRMATION",originalRequestDigest:sha256("original-request"),
+    acceptedAt:moment(4),taskId:waitingItem.taskId,revisionId:waitingItem.code.revisionId,developmentRunId:waitingItem.code.runId,
+    releaseId:waitingPublication.id,approvalId:waitingPublication.approvalId,packageDigest:waitingPublication.packageDigest,
+    reviewDigest:waitingPublication.reviewDigest};
   waitingPublication.monitoringObservation={releaseId:publication.id,observedAt:moment(5),
     batches:[{id:publication.batchIds[0],status:"SUCCEEDED"},
       {id:publication.batchIds[1],status:"RUNNING",stage:"WORKER_RESULT_UNCONFIRMED"}]};
@@ -137,8 +150,12 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   write(manifest,{checkpoint:waitingPath});
   const waitingView=await invitedCloudEvaluationOverview(manifest);
   assert.equal(waitingView.verifiedCaseCount,0);
-  assert.deepEqual(waitingView.cases[0],{caseId:firstDefinition.id,status:"ORIGINAL_CHECKPOINT",stage:"MONITORING_PENDING",
+  const {stageEvidence:waitingEvidence,...waitingCase}=waitingView.cases[0];
+  assert.deepEqual(waitingCase,{caseId:firstDefinition.id,status:"ORIGINAL_CHECKPOINT",stage:"MONITORING_PENDING",
     monitoringObservation:{observedAt:moment(5),batches:[{status:"SUCCEEDED"},{status:"RUNNING",stage:"WORKER_RESULT_UNCONFIRMED"}]}});
+  assert.equal(waitingEvidence.outcome,"PENDING");
+  assert.deepEqual(waitingEvidence.stages[5],{phase:"publication",origin:"INVITED_SESSION_CONFIRMATION",matched:false});
+  assert.deepEqual(waitingEvidence.stages[6],{phase:"schedulingAndMonitoring",origin:"EVIDENCE_PENDING",matched:false});
   assert.equal(JSON.stringify(waitingView).includes(publication.id),false);
   for (const batchId of publication.batchIds) assert.equal(JSON.stringify(waitingView).includes(batchId),false);
   const observed=waitingPublication.monitoringObservation;
@@ -153,7 +170,7 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   write(waitingPath,waiting);
   const failedView=await invitedCloudEvaluationOverview(manifest);
   assert.equal(failedView.verifiedCaseCount,0);
-  assert.deepEqual(failedView.cases[0],{caseId:firstDefinition.id,status:"ORIGINAL_CHECKPOINT",stage:"PUBLICATION_FAILURE_UNSETTLED",
+  assert.deepEqual(failedView.cases[0],{caseId:firstDefinition.id,status:"ORIGINAL_CHECKPOINT",stage:"PUBLICATION_FAILURE_UNSETTLED",stageEvidence:waitingEvidence,
     monitoringObservation:{observedAt:moment(5),batches:[{status:"FAILED"},{status:"SUCCEEDED"}]}});
   assert.equal(JSON.stringify(failedView).includes("failureConfirmed"),false);
   waitingPublication.monitoringObservation.batches.reverse();
