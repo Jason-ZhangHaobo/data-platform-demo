@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDeliveryPackage, validateDeliveryPackage, deliveryFiles, sha256, computeManifestDigest, unpackDeliveryPackage, resolveDeliverySchedule } from '../../src/v2/delivery.mjs';
@@ -15,6 +15,8 @@ import { fundRequirementScope } from '../../src/v2/fund-requirement-contract.mjs
 import { deliverySourceSelection } from '../../web/src/delivery-source.ts';
 import { createV2Server, PROJECT } from '../../src/v2/server.mjs';
 import { MetadataStore } from '../../src/v2/store.mjs';
+import { BusinessQueryStore } from '../../src/v2/data-services.mjs';
+import { runtimeConfig } from '../../src/v2/spark.mjs';
 import { LocalArtifactStore } from '../../src/v2/artifact-store.mjs';
 import { loadDeliveryDirectory } from '../../src/v2/delivery.mjs';
 import { resolvePublishedReportSource } from '../../src/v2/published-report-source.mjs';
@@ -239,32 +241,44 @@ test('a saved local fund package can resume once before any file runner began', 
   assert.equal(store.list('agent_delivery_task',PROJECT).length,1);
 });
 
-async function publicationFixture(t, {actualSpark = false, durable = false} = {}) {
+async function publicationFixture(t, {actualSpark = false, durable = false, nativeSpark = false} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'fund-publication-'));
+  const nativeRuntime = nativeSpark ? runtimeConfig() : undefined;
+  const sparkRoot = join(root, 'spark'), sparkArtifacts = join(sparkRoot, '.v2-artifacts');
+  if (nativeRuntime) {
+    assert.ok(nativeRuntime.available,'The actual fund acceptance requires a local Spark runtime.');
+    symlinkSync(join(nativeRuntime.root,'src'),join(root,'src'));
+  }
   const database = durable ? join(root,'metadata.sqlite') : ':memory:';
-  let store = new MetadataStore(database);
+  let clock = Date.parse('2026-09-11T01:00:00Z'), releaseCalls = 0, businessStore;
+  const openStore = () => new MetadataStore(database,{now:()=>clock});
+  let store = openStore();
   const input = fixture();
-  const revision = store.create('revision', PROJECT, { ...input.revision, projectId: PROJECT });
-  const source = store.create('run', PROJECT, { ...input.run, projectId: PROJECT, revisionId: revision.id });
-  let clock = Date.parse('2026-09-11T01:00:00Z'), releaseCalls = 0;
+  const env = { V2_LOCAL_DEVELOPMENT:'true', V2_RELEASE_SCHEDULER_MODE:'LOCAL_TIMER',
+    ...(nativeRuntime&&{JAVA_HOME:nativeRuntime.javaHome,V2_PYTHON:nativeRuntime.python,
+      PYTHONPATH:nativeRuntime.pythonPath,V2_ARTIFACT_ROOT:sparkRoot,V2_RETAIN_SPARK_ARTIFACTS:'true'}) };
   const replayFiles = args => {
     const { bundle } = loadDeliveryDirectory(args.directory, args.expectedDigest);
     return verifyDeliveryDirectory(args, { runner: async () => ({ ...input.run, executionEvidenceMode: 'LOCAL_SPARK_PROCESS',
       testSqlValidation: { passed: true, sqlHash: sha256(bundle.files['tests.sql']) } }) });
   };
-  const buildApp = () => createV2Server({ root, store, artifactStore: new LocalArtifactStore(join(root, 'objects')),
-    env: { V2_LOCAL_DEVELOPMENT: 'true', V2_RELEASE_SCHEDULER_MODE: 'LOCAL_TIMER' }, now: () => clock,
-    setTimer: () => ({ unref() {} }), clearTimer: () => {}, deliveryRunner: replayFiles,
-    releaseRunner: args => {
-      releaseCalls++;
-      return actualSpark ? verifyDeliveryDirectory(args) : replayFiles(args);
-    } });
+  const buildApp = () => {
+    if(nativeRuntime)businessStore=new BusinessQueryStore(join(root,'business.sqlite'));
+    return createV2Server({ root, store, businessStore, artifactStore:new LocalArtifactStore(join(root,'objects')), env,
+      now:()=>clock, setTimer:()=>({unref(){}}), clearTimer:()=>{},
+      ...(!nativeRuntime&&{deliveryRunner:replayFiles,releaseRunner:args=>{
+        releaseCalls++;
+        return actualSpark ? verifyDeliveryDirectory(args) : replayFiles(args);
+      }}),
+    });
+  };
   let app = buildApp();
   const listen = () => new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const closeServer = async () => {
     app.releaseScheduler.shutdown();
     app.server.closeAllConnections();
     await new Promise(resolve => app.server.close(resolve));
+    businessStore?.close();
     store.close();
   };
   await listen();
@@ -273,25 +287,49 @@ async function publicationFixture(t, {actualSpark = false, durable = false} = {}
     rmSync(root, { recursive: true, force: true });
   });
   let request = 0;
-  const call = async (path, body) => {
+  const call = async (path, body, {key, headers} = {}) => {
     const base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
     const r = await fetch(base + path, { method: body ? 'POST' : 'GET',
-      headers: { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', 'idempotency-key': `fund-test-${++request}` },
+      headers: { 'content-type':'application/json', 'x-shuduo-client':'workbench',
+        'idempotency-key':key??`fund-test-${++request}`, ...headers },
       ...(body ? { body: JSON.stringify(body) } : {}) });
     return { status: r.status, body: await r.json(), cacheControl: r.headers.get('cache-control') };
   };
+  const waitSucceeded = async path => {
+    const deadline=Date.now()+(nativeRuntime?90_000:3_000);
+    let result;
+    do {
+      result=(await call(path)).body;
+      if(!['QUEUED','RUNNING'].includes(result.status))break;
+      await new Promise(resolve=>setTimeout(resolve,nativeRuntime?150:10));
+    } while(Date.now()<deadline);
+    assert.equal(result.status,'SUCCEEDED',result.error);
+    return result;
+  };
+  let source;
+  if(nativeRuntime){
+    const {status,body:revision}=await call('/revisions',{contextId:fundContext().id,sql:fundReferenceSql});
+    assert.equal(status,201,revision.message);
+    const started=await call('/runs',{revisionId:revision.id});
+    assert.equal(started.status,202,started.body.message);
+    source=await waitSucceeded('/runs/'+started.body.id);
+    assert.equal(source.engine,'Apache Spark');
+    assert.equal(source.mainSqlExecuted,true);
+    assert.equal(source.validation.passed,true);
+  }else{
+    const revision=store.create('revision',PROJECT,input.revision);
+    source=store.create('run',PROJECT,{...input.run,revisionId:revision.id});
+  }
   const created = await call('/delivery/packages', { sourceRunId: source.id, name: '合成基金发布测试夹具' });
   assert.equal(created.status, 201);
   const bundle = created.body, path = `/delivery/packages/${bundle.id}`;
   const accepted = await call(path + '/verify', { scheduledFor: '2026-09-11T09:00:00+08:00' });
   assert.equal(accepted.status, 202);
-  let verification;
-  for (let n = 0; n < 30; n++) {
-    verification = (await call(`/delivery/verifications/${accepted.body.id}`)).body;
-    if (verification.status === 'SUCCEEDED') break;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.equal(verification.status, 'SUCCEEDED');
+  const verification=await waitSucceeded('/delivery/verifications/'+accepted.body.id);
+  const countSpark=()=>existsSync(sparkArtifacts)?readdirSync(sparkArtifacts,{withFileTypes:true})
+    .filter(entry=>entry.isDirectory()&&existsSync(join(sparkArtifacts,entry.name,'output.json'))).length:0;
+  const preparedSparkRuns=nativeRuntime?countSpark():0;
+  if(nativeRuntime)assert.equal(preparedSparkRuns,2);
   const reviewInput = { packageDigest: bundle.digest, verificationId: verification.id, reviewNote: '仅用于合成测试夹具',
     attestations: { code: true, assertions: true, deliveryFiles: true, localScope: true } };
   const approve = (reviewId, fundConsent) => call(path + '/approve', { packageDigest: bundle.digest, reviewId, fundConsent });
@@ -300,12 +338,12 @@ async function publicationFixture(t, {actualSpark = false, durable = false} = {}
   const reopen = async () => {
     assert.ok(durable);
     await closeServer();
-    store = new MetadataStore(database);
+    store = openStore();
     app = buildApp();
     await listen();
   };
   return { get app(){return app;}, get store(){return store;}, bundle, path, verification, reviewInput, approve, consent, call, root, reopen,
-    calls: () => releaseCalls, at: time => { clock = Date.parse(time); } };
+    calls:()=>nativeRuntime?countSpark()-preparedSparkRuns:releaseCalls, at:time=>{clock=Date.parse(time);} };
 }
 
 test('fixture fund publication requires exact evidence and one explicit two-batch approval', async t => {
@@ -514,6 +552,135 @@ test('a changed fund settlement cannot complete the original batch on restart', 
   assert.equal(event.releaseRunId,first.id);
   assert.equal(f.store.get('release',release.id,PROJECT).health,'CRITICAL');
   assert.equal(f.calls(),1);
+});
+
+test('recovered native Spark fund batches support pinned DAPI and XAPI after restart', {
+  skip:process.env.SHUDUO_TEST_RECOVERED_FUND_CONSUMPTION!=='true',
+}, async t => {
+  const {f,release,first,second,receipt}=await interruptFundMonitoring(t,{nativeSpark:true});
+  const query=new URLSearchParams({release_id:release.id,package_digest:f.bundle.digest});
+  const source=batchId=>f.call('/data-services/fund-sources/'+batchId+'?'+query);
+  assert.equal((await source(first.id)).status,409);
+  await f.reopen();
+  assert.equal(f.calls(),1);
+  assert.deepEqual((await f.call('/data-services/fund-sources')).body,[]);
+  assert.equal((await source(first.id)).status,409);
+  assert.equal((await f.call('/data-services/dapis',{
+    name:'核对尚未齐备的基金批次',slug:'recovered-fund-pending',sourceReleaseRunId:first.id,
+  })).status,409);
+
+  f.at(second.scheduledTriggerAt);
+  assert.equal((await f.app.releaseScheduler.executeRun(second.id)).status,'SUCCEEDED');
+  await f.reopen();
+  assert.equal(f.calls(),2);
+  const expected=fundContext().expected;
+  const keys=['portfolio_id','trade_date','asset_class'];
+  const project=(row,fields)=>Object.fromEntries(fields.map(field=>[field,row[field]]));
+  const order=rows=>[...rows].sort((a,b)=>JSON.stringify(keys.map(key=>a[key])).localeCompare(JSON.stringify(keys.map(key=>b[key]))));
+  const checkedBatchIds=[first.id,second.id];
+  const catalog=await f.call('/data-services/fund-sources');
+  assert.equal(catalog.status,200);
+  assert.deepEqual(catalog.body.map(item=>item.id).sort(),[...checkedBatchIds].sort());
+  const publish=async (type,input)=>{
+    const path='/data-services/'+type;
+    const draft=await f.call(path,input);
+    assert.equal(draft.status,201,draft.body.message);
+    const servicePath=path+'/'+draft.body.id;
+    assert.equal((await f.call(servicePath+'/test',{})).status,200);
+    const result=await f.call(servicePath+'/publish',{configHash:draft.body.currentVersion.configHash});
+    assert.equal(result.status,200,result.body.message);
+    return {...result.body,slug:input.slug};
+  };
+  const versions=[];
+  for(const [index,batchId] of checkedBatchIds.entries()){
+    const saved=await source(batchId);
+    assert.equal(saved.status,200,saved.body.message);
+    assert.equal(saved.body.engineClassification,'LOCAL_SPARK_PROCESS');
+    assert.equal(saved.body.eligibleForService,true);
+    assert.deepEqual(saved.body.batches.map(batch=>batch.id),checkedBatchIds);
+    assert.equal(saved.body.batches[0].finishedAt,receipt.outcome.finishedAt);
+    const createDapi=(kind,field)=>publish('dapis',{name:'基金恢复批次 '+kind,
+      slug:`recovered-fund-${kind}-${index+1}`,sourceReleaseRunId:batchId,fields:[field]});
+    versions.push({amount:await createDapi('amount','exposure_amount'),ratio:await createDapi('ratio','exposure_ratio')});
+  }
+  const step=(alias,{service,version})=>({alias,dapiId:service.id,dapiVersionId:version.id});
+  const crossed=await f.call('/data-services/xapis',{name:'不同批次的基金组合',slug:'recovered-fund-crossed',
+    steps:[step('amount',versions[0].amount),step('ratio',versions[1].ratio)]});
+  assert.equal(crossed.status,422);
+  for(const [index,services] of versions.entries()){
+    services.composition=await publish('xapis',{name:'基金恢复批次组合',slug:`recovered-fund-composition-${index+1}`,
+      steps:[step('amount',services.amount),step('ratio',services.ratio)]});
+  }
+
+  const observed=[];
+  for(const [index,{amount,ratio,composition}] of versions.entries()){
+    const granted=[amount,composition];
+    const issued=await f.call('/data-services/applications',{name:`本机基金恢复核验 ${index+1}`,ttlSeconds:60,
+      serviceIds:granted.map(({service})=>service.id),
+      expectedVersionGrants:Object.fromEntries(granted.map(({service,version})=>[service.id,version.id])),
+    },{key:randomUUID()});
+    assert.equal(issued.status,201,issued.body.message);
+    const {application,token}=issued.body;
+    assert.ok(typeof token==='string' && token.length>0);
+    const invoke=(type,{slug},page,pageSize)=>f.call(`/open/${type}/${slug}?page=${page}&page_size=${pageSize}`,
+      undefined,{headers:{authorization:'Bearer '+token}});
+    try {
+      assert.equal((await invoke('dapis',ratio,1,4)).status,403);
+      assert.equal((await invoke('xapis',versions[1-index].composition,1,1)).status,403);
+      const amounts=[],exposures=[],callIds=[];
+      for(const page of [1,2]){
+        const dapi=await invoke('dapis',amount,page,4);
+        assert.equal(dapi.status,200,dapi.body.message);
+        assert.equal(dapi.body.service.versionId,amount.version.id);
+        assert.equal(dapi.body.resultContract.paginationUnit,'FUND_EXPOSURE_ROWS');
+        assert.equal(dapi.body.pagination.total,7);
+        amounts.push(...dapi.body.data);
+
+        const xapi=await invoke('xapis',composition,page,1);
+        assert.equal(xapi.status,200,xapi.body.message);
+        assert.equal(xapi.body.service.versionId,composition.version.id);
+        assert.deepEqual(xapi.body.service.steps.map(value=>value.dapiVersionId),[amount.version.id,ratio.version.id]);
+        assert.equal(xapi.body.resultContract.paginationUnit,'PORTFOLIO_DATE_GROUPS');
+        assert.equal(xapi.body.pagination.total,2);
+        assert.equal(xapi.body.data.length,1);
+        const [group]=xapi.body.data;
+        exposures.push(...group.exposures.map(row=>({portfolio_id:group.portfolio_id,trade_date:group.trade_date,
+          asset_class:row.asset_class,...row.amount,...row.ratio})));
+        callIds.push({id:dapi.body.callId,serviceId:amount.service.id,versionId:amount.version.id},
+          {id:xapi.body.callId,serviceId:composition.service.id,versionId:composition.version.id});
+      }
+      assert.deepEqual(order(amounts),order(expected.map(row=>project(row,[...keys,'exposure_amount']))));
+      assert.deepEqual(order(exposures),order(expected.map(row=>project(row,[...keys,'exposure_amount','exposure_ratio']))));
+      observed.push({applicationId:application.id,callIds});
+    } finally {
+      assert.equal((await f.call('/data-services/applications/'+application.id+'/revoke',{})).status,200);
+    }
+    assert.equal((await invoke('dapis',amount,1,4)).status,401);
+    assert.equal((await invoke('xapis',composition,1,1)).status,401);
+  }
+  await f.reopen();
+  assert.equal(f.calls(),2);
+  const applications=(await f.call('/data-services/applications')).body;
+  const calls=(await f.call('/data-services/calls')).body;
+  for(const {applicationId,callIds} of observed){
+    assert.equal(applications.find(item=>item.id===applicationId)?.status,'REVOKED');
+    for(const entry of callIds){
+      const original=calls.find(item=>item.id===entry.id);
+      assert.equal(original?.applicationId,applicationId);
+      assert.equal(original.serviceId,entry.serviceId);
+      assert.equal(original.serviceVersionId,entry.versionId);
+      const historical=await f.app.dataServices.recheckFundCall(entry.serviceId,entry.id);
+      assert.equal(historical.verified,true);
+      assert.equal(historical.independentResultVerified,true);
+      assert.equal(historical.versionId,entry.versionId);
+    }
+  }
+  assert.equal((await f.call('/data-services/calls')).body.length,calls.length);
+  assert.equal(f.store.list('service_app',PROJECT).length,2);
+  assert.equal(f.store.list('monitor_event',PROJECT).filter(event=>event.releaseId===release.id).length,2);
+  t.diagnostic(JSON.stringify({scope:'LOCAL_NATIVE_FUND_RECOVERY',preparationSparkRuns:2,scheduledSparkRuns:f.calls(),
+    originalBatches:checkedBatchIds.length,recoveredFirstBatch:true,releasedExposureRowsPerBatch:7,
+    checkedConsumerPages:observed.flatMap(item=>item.callIds).length,revokedApplications:observed.length}));
 });
 
 test('a fund fixture with a changed batch date never calls the runner', async t => {
