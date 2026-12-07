@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDeliveryPackage, validateDeliveryPackage, deliveryFiles, sha256, computeManifestDigest, unpackDeliveryPackage, resolveDeliverySchedule } from '../../src/v2/delivery.mjs';
@@ -239,9 +239,10 @@ test('a saved local fund package can resume once before any file runner began', 
   assert.equal(store.list('agent_delivery_task',PROJECT).length,1);
 });
 
-async function publicationFixture(t) {
+async function publicationFixture(t, {actualSpark = false, durable = false} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'fund-publication-'));
-  const store = new MetadataStore(':memory:');
+  const database = durable ? join(root,'metadata.sqlite') : ':memory:';
+  let store = new MetadataStore(database);
   const input = fixture();
   const revision = store.create('revision', PROJECT, { ...input.revision, projectId: PROJECT });
   const source = store.create('run', PROJECT, { ...input.run, projectId: PROJECT, revisionId: revision.id });
@@ -251,20 +252,29 @@ async function publicationFixture(t) {
     return verifyDeliveryDirectory(args, { runner: async () => ({ ...input.run, executionEvidenceMode: 'LOCAL_SPARK_PROCESS',
       testSqlValidation: { passed: true, sqlHash: sha256(bundle.files['tests.sql']) } }) });
   };
-  const app = createV2Server({ root, store, artifactStore: new LocalArtifactStore(join(root, 'objects')),
+  const buildApp = () => createV2Server({ root, store, artifactStore: new LocalArtifactStore(join(root, 'objects')),
     env: { V2_LOCAL_DEVELOPMENT: 'true', V2_RELEASE_SCHEDULER_MODE: 'LOCAL_TIMER' }, now: () => clock,
     setTimer: () => ({ unref() {} }), clearTimer: () => {}, deliveryRunner: replayFiles,
-    releaseRunner: args => { releaseCalls++; return replayFiles(args); } });
-  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
+    releaseRunner: args => {
+      releaseCalls++;
+      return actualSpark ? verifyDeliveryDirectory(args) : replayFiles(args);
+    } });
+  let app = buildApp();
+  const listen = () => new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const closeServer = async () => {
+    app.releaseScheduler.shutdown();
     app.server.closeAllConnections();
     await new Promise(resolve => app.server.close(resolve));
     store.close();
+  };
+  await listen();
+  t.after(async () => {
+    await closeServer();
     rmSync(root, { recursive: true, force: true });
   });
-  const base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
   let request = 0;
   const call = async (path, body) => {
+    const base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
     const r = await fetch(base + path, { method: body ? 'POST' : 'GET',
       headers: { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', 'idempotency-key': `fund-test-${++request}` },
       ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -287,7 +297,14 @@ async function publicationFixture(t) {
   const approve = (reviewId, fundConsent) => call(path + '/approve', { packageDigest: bundle.digest, reviewId, fundConsent });
   const consent = { scope: 'LOCAL_TEST_RELEASE', packageDigest: bundle.digest, verificationId: verification.id,
     businessDate: '2026-09-10', scheduleSpec: { triggerAfterSeconds: 1, intervalSeconds: 1, runCount: 2 }, confirmFrozenFictionalData: true };
-  return { app, bundle, path, verification, reviewInput, approve, consent, call, store,
+  const reopen = async () => {
+    assert.ok(durable);
+    await closeServer();
+    store = new MetadataStore(database);
+    app = buildApp();
+    await listen();
+  };
+  return { get app(){return app;}, get store(){return store;}, bundle, path, verification, reviewInput, approve, consent, call, root, reopen,
     calls: () => releaseCalls, at: time => { clock = Date.parse(time); } };
 }
 
@@ -332,6 +349,86 @@ test('fixture fund publication requires exact evidence and one explicit two-batc
     source: reportSource }), { code: 'REPORT_SOURCE_OWNER' });
   assert.throws(() => resolvePublishedReportSource({ store: f.store, project: PROJECT, actorId: 'engineer',
     source: reportSource }), { code: 'FUND_REPORT_SOURCE_UNPROVEN' });
+});
+
+test('a fund approval and both batches commit together and replay resumes the same pair after timer failure', async t => {
+  const f = await publicationFixture(t, {durable:true,actualSpark:process.env.SHUDUO_TEST_LOCAL_FUND_ATOMIC_SPARK==='true'});
+  const review = await f.call(f.path + '/review', f.reviewInput);
+  const {body:approval} = await f.approve(review.body.id, f.consent);
+  const prior = f.store.create('release', PROJECT, {status:'ACTIVE_LOCAL', packageId:f.bundle.id});
+  const request = {approvalId:approval.id, ...f.consent.scheduleSpec};
+  const originalCreate = f.store.create;
+  let newRuns = 0;
+  f.store.create = function(kind,...args) {
+    if(kind==='release_run'&&++newRuns===2)throw Error('Fictional second batch commit failure');
+    return originalCreate.call(this,kind,...args);
+  };
+  try { assert.equal((await f.call('/releases',request)).status,500); }
+  finally { f.store.create=originalCreate; }
+  assert.equal(newRuns,2);
+  assert.deepEqual(f.store.list('release',PROJECT),[prior]);
+  assert.equal(f.store.list('release_run',PROJECT).length,0);
+  assert.equal(f.store.get('release_approval',approval.id,PROJECT).consumedByReleaseId,undefined);
+  assert.deepEqual(readdirSync(join(f.root,'.v2-artifacts','releases')),[]);
+  assert.equal(f.calls(),0);
+
+  const scheduler = f.app.releaseScheduler, originalSchedule = scheduler.schedule;
+  scheduler.schedule = () => { throw Error('Fictional interruption after commit'); };
+  try { assert.equal((await f.call('/releases',request)).status,500); }
+  finally { scheduler.schedule=originalSchedule; }
+  const releaseId=f.store.get('release_approval',approval.id,PROJECT).consumedByReleaseId;
+  const priorAfter=f.store.get('release',prior.id,PROJECT);
+  assert.equal(priorAfter.status,'SUPERSEDED_LOCAL');
+  assert.equal(priorAfter.supersededByReleaseId,releaseId);
+  const runs=()=>f.store.list('release_run',PROJECT).filter(run=>run.releaseId===releaseId).sort((a,b)=>a.sequence-b.sequence);
+  const originalRuns=runs();
+  assert.deepEqual(originalRuns.map(run=>[run.sequence,run.status]),[[1,'SCHEDULED'],[2,'SCHEDULED']]);
+  assert.equal(f.calls(),0);
+  assert.equal(scheduler.timers.size,0);
+  const rearmed=[];
+  scheduler.schedule = run => {
+    rearmed.push(run.sequence);
+    originalSchedule.call(scheduler,run);
+  };
+  try { assert.equal((await f.call('/releases',request)).status,200); }
+  finally { scheduler.schedule=originalSchedule; }
+  assert.deepEqual(rearmed,[1,2]);
+  assert.deepEqual(runs(),originalRuns);
+  await f.reopen();
+  const restartedScheduler=f.app.releaseScheduler;
+  assert.equal(restartedScheduler.timers.size,2);
+  const replay=await f.call('/releases',request);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.id,releaseId);
+  assert.deepEqual(runs(),originalRuns);
+  assert.equal(restartedScheduler.timers.size,2);
+  for(const run of originalRuns){
+    f.at(run.scheduledTriggerAt);
+    const finished=await restartedScheduler.executeRun(run.id);
+    assert.equal(finished.status,'SUCCEEDED');
+    assert.equal(finished.validation.passed,true);
+    assert.equal(finished.testSqlValidation.passed,true);
+    assert.equal(finished.rows.length,7);
+  }
+  assert.equal(f.calls(),2);
+  assert.equal(f.store.get('release',releaseId,PROJECT).health,'HEALTHY');
+  assert.equal(f.store.list('monitor_event',PROJECT).filter(event=>event.releaseId===releaseId&&event.type==='BATCH_SUCCEEDED').length,2);
+});
+
+test('a historically incomplete fund publication is reported without replacing its approval or scheduling a batch', async t => {
+  const f = await publicationFixture(t);
+  const review = await f.call(f.path + '/review', f.reviewInput);
+  const {body:approval} = await f.approve(review.body.id, f.consent);
+  const release = f.store.create('release', PROJECT, {status:'ACTIVE_LOCAL', approvalId:approval.id,
+    packageId:f.bundle.id, packageDigest:f.bundle.digest, scheduleSpec:f.consent.scheduleSpec});
+  f.store.update('release_approval',approval.id,PROJECT,{consumedByReleaseId:release.id});
+  const response=await f.call('/releases',{approvalId:approval.id,...f.consent.scheduleSpec});
+  assert.equal(response.status,409);
+  assert.equal(response.body.code,'FUND_PUBLICATION_COMMIT_INCOMPLETE');
+  assert.deepEqual(f.store.list('release',PROJECT),[release]);
+  assert.equal(f.store.list('release_run',PROJECT).length,0);
+  assert.equal(f.store.get('release_approval',approval.id,PROJECT).consumedByReleaseId,release.id);
+  assert.equal(f.calls(),0);
 });
 
 test('a fund fixture with a changed batch date never calls the runner', async t => {

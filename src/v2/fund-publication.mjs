@@ -1,5 +1,8 @@
 import { isDeepStrictEqual as same } from "node:util";
-import { resolveDeliverySchedule, sha256, validateDeliveryPackage } from "./delivery.mjs";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { resolveDeliverySchedule, sha256, unpackDeliveryPackage, validateDeliveryPackage } from "./delivery.mjs";
+import { sameLocalPublicationLane } from "./distribution-publication.mjs";
 import { fundAgentAttributionKind, verifiedFundRun } from "./fund-delivery.mjs";
 import { verifyFundSignedDelivery } from "./fund-signed-delivery.mjs";
 import { isFundContext } from "./fund-contexts.mjs";
@@ -91,6 +94,69 @@ export function assertFundRelease({ bundle, verification, review, approval, spec
       approval.sourceSqlHash !== bundle.manifest.source.sqlHash || !same(approval.fundConsent.scheduleSpec, spec) ||
       bundle.manifest.source.attribution?.kind === fundAgentAttributionKind &&
       approval.approver?.id !== bundle.manifest.source.attribution.actorId) throw fail();
+}
+
+export function activateLocalFundRelease({store, project, bundle, plan, approval, verification, review, spec, artifact,
+  localClassicSpark, schedulerMode, fundSignedExecution, parent, now, timeUnitMs}) {
+  const approvalEvidence = {bundle, verification, review, approval, spec, localClassicSpark, schedulerMode, fundSignedExecution};
+  assertFundRelease(approvalEvidence);
+  const {source} = plan;
+  const signature = sha256(JSON.stringify({approvalId:approval.id, packageId:bundle.id, packageDigest:bundle.digest, artifact, spec}));
+  const key = `${project}:fund-release:${approval.id}`;
+  let created;
+  let result;
+  try {
+    result = approval.consumedByReleaseId ? {id:approval.consumedByReleaseId, replayed:true} :
+      store.deduplicate(key, signature, () => {
+        if (store.get("delivery_package", bundle.id, project)?.version !== bundle.version ||
+            !same(store.get("release_approval", approval.id, project), approval) ||
+            !same(store.get("delivery_review", review.id, project), review) ||
+            !same(store.get("delivery_verification", verification.id, project), verification)) throw fail();
+        const businessScheduledFor = verification.occurrence.scheduledFor;
+        created = store.create("release", project, {
+          approvalId:approval.id, packageId:bundle.id, packageDigest:bundle.digest, artifact,
+          sourceRevisionId:source.revisionId, sourceCodeHash:source.sqlHash, sourceSqlHash:source.sqlHash,
+          fundLookthrough:source.fundLookthrough, status:"ACTIVE_LOCAL", health:"OBSERVING",
+          environment:plan.deployment.environment, adapter:plan.deployment.adapter, scheduleSpec:spec,
+          businessScheduledFor, publicDeployed:false, fullLifecycleE2E:false,
+        });
+        const artifactDirectory = unpackDeliveryPackage(bundle, join(parent, created.id), bundle.digest);
+        const nowMs = now(), activatedAt = new Date(nowMs).toISOString();
+        for (const previous of store.list("release", project)) {
+          if (previous.id !== created.id && !previous.chatPublication && previous.status === "ACTIVE_LOCAL" &&
+              sameLocalPublicationLane(store.get("delivery_package", previous.packageId, project), bundle)) {
+            store.update("release", previous.id, project, {status:"SUPERSEDED_LOCAL",
+              supersededByReleaseId:created.id, supersededAt:activatedAt});
+          }
+        }
+        const batches = plannedLocalRuns({releaseId:created.id, packageId:bundle.id, packageDigest:bundle.digest,
+          businessScheduledFor, spec, nowMs, timeUnitMs}).map(batch => store.create("release_run", project, batch));
+        const committedApproval = store.update("release_approval", approval.id, project, {
+          consumedByReleaseId:created.id, consumedAt:activatedAt,
+        });
+        const release = store.update("release", created.id, project, {artifactDirectory, activatedAt});
+        assertFundBatch({...approvalEvidence, approval:committedApproval, release, run:batches[0], batches, timeUnitMs});
+        return release;
+      });
+  } catch (error) {
+    if (created) {
+      try {
+        if (!store.get("release", created.id, project)) rmSync(join(parent, created.id), {recursive:true, force:true});
+      } catch { /* Keep staged files if the commit outcome cannot be established. */ }
+    }
+    throw error;
+  }
+  const release = store.get("release", result.id, project);
+  const batches = store.list("release_run", project).filter(batch => batch.releaseId === result.id)
+    .sort((first, second) => first.sequence - second.sequence);
+  const committedApproval = store.get("release_approval", approval.id, project);
+  if (!release?.artifactDirectory || release.approvalId !== approval.id || !same(release.scheduleSpec, spec) ||
+      committedApproval?.consumedByReleaseId !== result.id || batches.length !== 2)
+    throw Object.assign(new Error("原基金发布尚无完整的两批记录，请核对原发布"), {
+      status:409, code:"FUND_PUBLICATION_COMMIT_INCOMPLETE",
+    });
+  assertFundBatch({...approvalEvidence, approval:committedApproval, release, run:batches[0], batches, timeUnitMs});
+  return {release, batches, replayed:result.replayed};
 }
 
 export function assertFundBatch({ bundle, verification, review, approval, release, run, batches, localClassicSpark, schedulerMode, timeUnitMs, fundSignedExecution }) {
