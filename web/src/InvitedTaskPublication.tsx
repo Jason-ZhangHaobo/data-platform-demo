@@ -21,13 +21,14 @@ type Source=InvitedEditorSource & {runId:string};
 type Props={source:Source;workflow:Workflow;access:InvitedStartWindow;verified:boolean;api:Api};
 const InvitedBatchConsumption=lazy(()=>import('./InvitedBatchConsumption'));
 const SqlColumnLineagePanel=lazy(()=>import('./SqlColumnLineagePanel').then(module=>({default:module.SqlColumnLineagePanel})));
+const PublicationReceiptReview=lazy(()=>import('./PublicationReceiptReview'));
 type SavedApproval=ReturnType<typeof checkedExactPublicationApproval>;
 type Saved={history:Publication;approval?:SavedApproval;requestFound:boolean};
 type Review={preflight:CloudPublicationPreflight;window:PublicationTarget};
 const labels:Record<string,string>={SCHEDULED:'等待调度',QUEUED:'已排队',RUNNING:'运行中',SUCCEEDED:'成功',FAILED:'失败',CANCELLED:'已取消',INTERRUPTED:'已中断'};
 const beijing=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 
-function PublicationBatches({history,source,current}:{history:Publication;source:Source;current:boolean}){
+function PublicationBatches({history,source,current,api}:{history:Publication;source:Source;current:boolean;api:Api}){
   const {release,runs,alerts}=history;
   if(!release)return null;
   const {pair,complete}=invitedPublicationMonitor(history);
@@ -35,6 +36,9 @@ function PublicationBatches({history,source,current}:{history:Publication;source
     taskId:source.taskId,releaseId:release.id,revisionId:source.revisionId,firstBatchId:pair.firstBatchId,secondBatchId:pair.secondBatchId,
     source:{runId:source.runId,packageDigest:release.packageDigest,verificationId:release.verificationId,reviewDigest:release.reviewDigest}}:undefined;
   const downloadHref=current&&target&&publicationHistoryExportHref(target);
+  const receiptTarget=downloadHref&&target&&release.packageId?{
+    ...target, attachmentIdentity:{packageId:release.packageId,revisionHash:source.revisionHash},
+  }:undefined;
   return <div className="invited-batch-history" aria-label="原发布的两个批次">
     <p role="status">{!current?'以下为上次确认的原批次记录。':complete?'两个测试批次均已完成并通过监控核验':pair?.triggered!==undefined?
       `发布已登记，调度器已触发 ${pair.triggered} / 2 批。`:'发布已登记，调度依据待核对。'}</p>
@@ -62,6 +66,10 @@ function PublicationBatches({history,source,current}:{history:Publication;source
       {downloadHref&&<a className="button" href={downloadHref} download><Download size={14}/>下载原两批回执</a>}
       <a className="button" href={publicationMonitorHref(target)}>在运维监控查看原批次</a>
     </div>}
+    {receiptTarget&&<Suspense fallback={null}>
+      <PublicationReceiptReview key={JSON.stringify([receiptTarget,release.status,history.monitoringVerified,
+        runs.map(batch=>[batch.status,batch.schedulerTriggered])])} api={api} target={receiptTarget}/>
+    </Suspense>}
   </div>;
 }
 
@@ -213,7 +221,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     {!saved&&!readError&&<p role="status">正在读取原发布记录…</p>}
     {error&&<p role="alert">{error}</p>}
     {readError&&<p role="alert">原发布监控暂未确认。{readError} 可刷新原记录。</p>}
-    {release&&saved?<PublicationBatches history={saved.history} source={source} current={!readError}/>:saved&&!readError&&<>
+    {release&&saved?<PublicationBatches history={saved.history} source={source} current={!readError} api={api}/>:saved&&!readError&&<>
       <p role="status">{reading?'正在核对原发布请求…':approvalProgress.notice}</p>
       {mayReview&&!review&&approvalProgress.action&&<button ref={reviewButton} type="button" className="button primary" onClick={()=>void openReview()}>{approvalProgress.action}</button>}
       {!review&&!activeWindow()&&<p>{verified?'发布操作须进入此包及演练的受邀发布窗口。':'原开发或签名演练依据尚待核对。'}</p>}

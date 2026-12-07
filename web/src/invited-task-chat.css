@@ -53,6 +53,7 @@
 .invited-consumption-overview li{display:grid;gap:4px;padding:9px 12px;border:1px solid #dce6dc;border-radius:8px;background:#f7faf7;font-size:13px}
 .invited-consumption-overview li[data-status="COMPLETE"]{color:#244b37}
 .invited-consumption-overview li[data-status="UNCONFIRMED"] strong{color:#924a29}
+.invited-receipt-review{margin-block:12px;min-width:0}
 .invited-consumption button[aria-pressed="true"]{background:#244b37;color:white;border-color:#244b37}
 .invited-consumption label{display:block;font-size:13px;margin:12px 0}
 .invited-consumption input[type=checkbox]{vertical-align:middle;margin-inline-end:6px}
