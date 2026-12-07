@@ -446,6 +446,19 @@ CLI 用 `shuduo services sources --agent-task-id ID --package-digest SHA256 --re
 
 绑定签名的基金发布在列出消费来源、执行接口查询和复核历史调用时，均从可信运行环境复核原签名。原签名缺失或损坏时，来源目录隐藏对应批次，查询无法使用该发布。复用两个已保存的签名发布批次，在隔离本机以虚构应用授权核对 DAPI 七行、XAPI 两页共七条敞口、跨批次拒绝及调用回执。撤销应用后，CLI、MCP 和重启后的 API 可重新核对已保存的原调用。全程复用保存的 Spark 结果。
 
+### 从恢复的原基金批次继续授权消费
+
+隔离本机用固定基金 SQL 完成真实 Spark 开发及原包演练。通过测试审阅发布两批。第一批取得结果后模拟监控写入失败，重开原应用后恢复该批。第二批未完成前，来源目录保持不可用，试图创建 DAPI 返回 409。两批完成后，目录接纳同一发布的两个原批次。
+
+分别从两批发布固定版本的金额、占比 DAPI 和组合 XAPI。跨批次编排、越权调用及另一批的令牌均被拒。每批两页 DAPI 和两页 XAPI，共八次分页核对通过。每批的七条敞口与独立业务预期一致。撤销两个短期应用后重新打开 SQLite，按原调用编号和版本独立验证八份历史回执。两批 Spark 各执行一次。这组验收使用本机固定 SQL、虚构数据和测试审阅。
+
+本机需已安装 Spark。
+
+```sh
+SHUDUO_TEST_RECOVERED_FUND_CONSUMPTION=true \
+  node --test --test-name-pattern 'recovered native Spark fund batches' test/v2/fund-delivery.test.mjs
+```
+
 ## 复核已保存的基金 Agent 端到端证据
 
 命令以只读方式打开同一隔离项目保存的元数据和业务快照。输入原准备请求、Agent 任务、包摘要、发布及历史调用编号。DAPI 和 XAPI 均需提供覆盖完整结果的原分页调用，可重复传入相应选项。
