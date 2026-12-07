@@ -321,6 +321,17 @@ SHUDUO_TEST_LOCAL_FUND_ATOMIC_SPARK=true V2_RETAIN_SPARK_ARTIFACTS=false \
   node --test --test-name-pattern 'both batches commit together' test/v2/fund-delivery.test.mjs
 ```
 
+#### 基金原 Spark 结果的监控恢复
+
+Spark 返回后，本机调度器先持久化与原批准、发布、交付包及批次绑定的结果。批次终态、监控事件和发布健康状态一起提交。监控写入失败时，重开应用可从同一份已保存结果继续结算。回执缺失或校验失败的批次按结果待确认处理。
+
+隔离实测第一批实际 Spark 执行结束后注入监控写入失败。关闭应用并重开 SQLite 后，原批次的结果、完成时间和独立校验保持一致，监控事件补齐一次。第一批累计执行一次，第二批按计划执行一次。两批各七条敞口，发布健康。另在测试中修改保存的结果，重启后原批次显示待确认。
+
+```sh
+SHUDUO_TEST_LOCAL_FUND_SETTLEMENT_SPARK=true V2_RETAIN_SPARK_ARTIFACTS=false \
+  node --test --test-name-pattern 'saved fund result rebuilds' test/v2/fund-delivery.test.mjs
+```
+
 ### 受邀基金开发与隔离核验
 
 先为获准的受邀账号核对一个基金交易日、需求和原请求编号。开发窗口绑定规范化提交摘要，工作台使用带 `fund_prepare_request` 的原链接打开基金准备。确认后，Agent 从登记表和结构化口径生成 SQL，Worker 核对原业务日、输入和输出契约。页面显示同一代码版本、Spark 运行和独立校验。进入只读后，原所属人仍可回看。

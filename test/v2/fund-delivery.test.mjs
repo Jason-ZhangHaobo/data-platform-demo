@@ -431,6 +431,91 @@ test('a historically incomplete fund publication is reported without replacing i
   assert.equal(f.calls(),0);
 });
 
+async function interruptFundMonitoring(t, options) {
+  const f = await publicationFixture(t,{...options,durable:true});
+  const review = await f.call(f.path + '/review',f.reviewInput);
+  const {body:approval} = await f.approve(review.body.id,f.consent);
+  const publication = await f.call('/releases',{approvalId:approval.id,...f.consent.scheduleSpec});
+  assert.equal(publication.status,201);
+  const release = publication.body;
+  const [first,second] = f.store.list('release_run',PROJECT).filter(row=>row.releaseId===release.id)
+    .sort((a,b)=>a.sequence-b.sequence);
+  const create = f.store.create;
+  let fault = false;
+  f.store.create = function(kind,project,value) {
+    if(kind==='monitor_event'&&value.releaseRunId===first.id&&!fault){
+      fault=true;
+      throw new Error('Fictional monitoring write failure after Spark');
+    }
+    return create.call(this,kind,project,value);
+  };
+  f.at(first.scheduledTriggerAt);
+  try { await assert.rejects(f.app.releaseScheduler.executeRun(first.id),/monitoring write failure/); }
+  finally { f.store.create=create; }
+  assert.equal(fault,true);
+  assert.equal(f.calls(),1);
+  assert.equal(f.store.get('release_run',first.id,PROJECT).status,'RUNNING');
+  assert.equal(f.store.list('monitor_event',PROJECT).length,0);
+  assert.equal(f.store.list('monitor_alert',PROJECT).length,0);
+  const [receipt]=f.store.list('local_fund_batch_result',PROJECT);
+  assert.equal(receipt.status,'READY');
+  assert.equal(receipt.claim.batchId,first.id);
+  assert.equal(receipt.outcome.status,'SUCCEEDED');
+  return {f,release,first,second,receipt};
+}
+
+test('a saved fund result rebuilds monitoring after restart without rerunning its original Spark batch', async t => {
+  const {f,release,first,second,receipt} = await interruptFundMonitoring(t,{
+    actualSpark:process.env.SHUDUO_TEST_LOCAL_FUND_SETTLEMENT_SPARK==='true',
+  });
+  await f.reopen();
+  const settled=await f.call('/release/runs/'+first.id);
+  assert.equal(settled.status,200);
+  assert.equal(settled.body.status,'SUCCEEDED');
+  assert.equal(settled.body.resultUnknown,undefined);
+  assert.equal(settled.body.startedAt,receipt.outcome.startedAt);
+  assert.equal(settled.body.finishedAt,receipt.outcome.finishedAt);
+  assert.deepEqual(settled.body.rows,receipt.outcome.rows);
+  assert.equal(settled.body.rows.length,7);
+  assert.equal(settled.body.testSqlValidation.passed,true);
+  assert.equal(f.calls(),1);
+  assert.equal(f.app.releaseScheduler.timers.has(first.id),false);
+  assert.equal(f.app.releaseScheduler.timers.has(second.id),true);
+  assert.equal(f.store.list('monitor_alert',PROJECT).length,0);
+  assert.equal(f.store.get('local_fund_batch_result',receipt.id,PROJECT).outcome,undefined);
+
+  f.at(second.scheduledTriggerAt);
+  const finished=await f.app.releaseScheduler.executeRun(second.id);
+  assert.equal(finished.status,'SUCCEEDED');
+  assert.equal(finished.testSqlValidation.passed,true);
+  assert.equal(f.calls(),2);
+  assert.equal(f.store.get('release',release.id,PROJECT).health,'HEALTHY');
+  await f.reopen();
+  const events=f.store.list('monitor_event',PROJECT).filter(event=>event.releaseId===release.id);
+  assert.deepEqual(events.map(event=>event.releaseRunId).sort(),[first.id,second.id].sort());
+  assert.ok(events.every(event=>event.type==='BATCH_SUCCEEDED'));
+  assert.equal(f.store.list('monitor_alert',PROJECT).length,0);
+  assert.equal(f.app.releaseScheduler.timers.size,0);
+  assert.equal(f.calls(),2);
+});
+
+test('a changed fund settlement cannot complete the original batch on restart', async t => {
+  const {f,release,first,receipt} = await interruptFundMonitoring(t);
+  f.store.update('local_fund_batch_result',receipt.id,PROJECT,{
+    outcome:{...receipt.outcome,rows:receipt.outcome.rows.slice(1)},
+  });
+  await f.reopen();
+  const run=f.store.get('release_run',first.id,PROJECT);
+  assert.equal(run.status,'INTERRUPTED');
+  assert.equal(run.resultUnknown,true);
+  assert.equal(f.app.releaseScheduler.timers.has(first.id),false);
+  const [event]=f.store.list('monitor_event',PROJECT);
+  assert.equal(event.type,'BATCH_RESULT_UNKNOWN');
+  assert.equal(event.releaseRunId,first.id);
+  assert.equal(f.store.get('release',release.id,PROJECT).health,'CRITICAL');
+  assert.equal(f.calls(),1);
+});
+
 test('a fund fixture with a changed batch date never calls the runner', async t => {
   const f = await publicationFixture(t);
   const review = await f.call(f.path + '/review', f.reviewInput);

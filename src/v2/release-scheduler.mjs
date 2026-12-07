@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { validationWithoutRawComparisons } from "./validation-details.mjs";
 import { syncSqlOutputSchemaCode } from "./sync-sql-input.mjs";
 
@@ -11,6 +12,23 @@ const terminal = new Set([
 ]);
 const MAX_TIMER_DELAY = 2_147_000_000;
 export const localReleaseUnknownResultCode = "LOCAL_RELEASE_RESULT_UNKNOWN";
+const fundResultRecord = "local_fund_batch_result";
+const fundResultHash = (claim, outcome) =>
+  createHash("sha256").update(JSON.stringify({claim, outcome})).digest("hex");
+
+function localFundClaim(run, release) {
+  if (!release?.fundLookthrough || release.status !== "ACTIVE_LOCAL" || release.publicDeployed !== false ||
+      run?.releaseId !== release.id || run.packageId !== release.packageId || run.packageDigest !== release.packageDigest ||
+      run.mode !== "LOCAL_SCHEDULED_RELEASE" || run.clockMode !== "WALL_CLOCK_TIMER" ||
+      run.schedulerTriggered !== true || !Number.isFinite(Date.parse(run.triggeredAt)) ||
+      !["RUNNING", "INTERRUPTED"].includes(run.status) || run.resultUnknown === true) return;
+  return {
+    batchId:run.id, releaseId:release.id, approvalId:release.approvalId, packageId:run.packageId,
+    packageDigest:run.packageDigest, sequence:run.sequence, triggeredAt:run.triggeredAt,
+    scheduledTriggerAt:run.scheduledTriggerAt, businessScheduledFor:run.businessScheduledFor,
+    sourceRevisionId:release.sourceRevisionId, sourceCodeHash:release.sourceCodeHash,
+  };
+}
 const durableProfile = (leaseMs) => ({
   mode: "CLOUD_DURABLE_SCHEDULE",
   clockMode: "EXTERNAL_DURABLE_TICK",
@@ -130,12 +148,73 @@ export class LocalReleaseScheduler {
   start() {
     if (this.closed) return;
     const saved=this.store.list("release_run",this.project);
-    for (const run of saved) if (run.status==="INTERRUPTED") this.#recordInterruptedResult(run);
+    for (const run of saved) {
+      if (run.status !== "INTERRUPTED") continue;
+      const release = this.store.get("release", run.releaseId, this.project);
+      const claim = localFundClaim(run, release);
+      const receiptId = claim && this.store.deduplicatedId(this.#fundResultKey(run.id));
+      const receipt = receiptId && this.store.get(fundResultRecord, receiptId, this.project);
+      if (this.#matchesFundResult(claim, receipt)) {
+        try { this.#settleFundResult(receipt, run, release); }
+        catch { console.error("本机基金批次结果已保存，监控结算待恢复"); }
+      } else {
+        this.#recordInterruptedResult(run);
+      }
+    }
     // Overdue timers all receive a zero delay. Restore them in scheduled order
     // so the serial execution queue preserves the original batch sequence.
     const scheduled=saved.filter(run=>run.status==="SCHEDULED").sort((a,b)=>
       Date.parse(a.scheduledTriggerAt)-Date.parse(b.scheduledTriggerAt) || (a.sequence??0)-(b.sequence??0));
     for (const run of scheduled) this.schedule(run);
+  }
+
+  #fundResultKey(runId) {
+    return `${this.project}:local-fund-batch-result:${runId}`;
+  }
+
+  #matchesFundResult(claim, receipt) {
+    if (!claim || receipt?.status !== "READY" || !receipt.outcome ||
+        JSON.stringify(receipt.claim) !== JSON.stringify(claim) ||
+        !terminal.has(receipt.outcome.status) || receipt.outcome.status === "INTERRUPTED" ||
+        !(Date.parse(receipt.outcome.finishedAt) >= Date.parse(claim.triggeredAt))) return false;
+    return receipt.digest === fundResultHash(claim, receipt.outcome) &&
+      this.packageFor(claim.packageId)?.digest === claim.packageDigest;
+  }
+
+  #settleFundResult(receipt, run, release) {
+    return this.store.transaction(() => {
+      const current = this.store.get("release_run", run.id, this.project);
+      const currentRelease = this.store.get("release", release.id, this.project);
+      const pending = this.store.get(fundResultRecord, receipt.id, this.project);
+      if (!this.#matchesFundResult(localFundClaim(current, currentRelease), pending))
+        throw Error("原基金批次结果或发布已变化");
+      if (Date.parse(pending.outcome.finishedAt) > this.now())
+        throw Error("本机时钟早于原基金批次完成时间");
+      const finished = this.store.update("release_run", run.id, this.project, {
+        error:undefined, ...pending.outcome,
+      });
+      this.#recordMonitoring(finished, currentRelease);
+      this.store.update(fundResultRecord, receipt.id, this.project, {status:"SETTLED", outcome:undefined});
+      return finished;
+    });
+  }
+
+  async #finishBatch(run, release, outcome) {
+    const current = this.store.get("release_run", run.id, this.project);
+    const claim = localFundClaim(current, release);
+    let finished;
+    if (claim) {
+      const digest = fundResultHash(claim, outcome);
+      const saved = this.store.deduplicate(this.#fundResultKey(run.id), digest, () =>
+        this.store.create(fundResultRecord, this.project, {status:"READY", claim, outcome, digest}));
+      const receipt = this.store.get(fundResultRecord, saved.id, this.project);
+      finished = this.#settleFundResult(receipt, current, release);
+    } else {
+      finished = this.store.update("release_run", run.id, this.project, outcome);
+      this.#recordMonitoring(finished, release);
+    }
+    await this.persist();
+    return finished;
   }
 
   #recordInterruptedResult(run) {
@@ -276,7 +355,7 @@ export class LocalReleaseScheduler {
     this.controllers.set(run.id, controller);
     // A durable scheduler must persist the claim before any side effect. If the
     // process dies afterwards, a later tick can recover the expired lease.
-    let claimPersisted = false;
+    let claimPersisted = false, settlingLocalFund = false;
     const stopped=()=>controller.signal.aborted||!allowedReleaseStatuses.includes(this.store.get('release',release.id,this.project)?.status);
     const cancelBeforeRun=async()=>{
       const current=this.store.get('release_run',id,this.project);
@@ -310,7 +389,8 @@ export class LocalReleaseScheduler {
         throw new Error("发布执行器返回无效状态");
       if (release.syncInput || release.chatPublication) this.assertRunSource({run,release,packageItem});
       const result = this.assertRunResult({ packageItem, result:output, run }) ?? output;
-      const finished = this.store.update("release_run", id, this.project, {
+      settlingLocalFund = Boolean(localFundClaim(this.store.get("release_run", id, this.project), release));
+      return await this.#finishBatch(run, release, {
         ...result,
         ...(release.fundLookthrough ? { executionEvidenceMode: this.fundExecutionEvidenceMode, startedAt: executionStartedAt } : {}),
         status: result.status,
@@ -326,11 +406,8 @@ export class LocalReleaseScheduler {
           profile.notice ??
           "由本机墙上时钟调度器触发并执行；属于本机测试发布，不是公网或生产部署。",
       });
-      await this.#recordMonitoring(finished, release);
-      await this.persist();
-      return finished;
     } catch (error) {
-      if (!claimPersisted) throw error;
+      if (!claimPersisted || settlingLocalFund) throw error;
       if(scoped&&controller.signal.aborted)return await cancelBeforeRun();
       return this.#finishFailure(run, release, error.message, profile);
     } finally {
@@ -338,8 +415,8 @@ export class LocalReleaseScheduler {
     }
   }
 
-  async #finishFailure(run, release, message, profile = {}) {
-    const failed = this.store.update("release_run", run.id, this.project, {
+  #finishFailure(run, release, message, profile = {}) {
+    return this.#finishBatch(run, release, {
       status: "FAILED",
       error: String(message).slice(0, 3000),
       mode: profile.mode ?? "LOCAL_SCHEDULED_RELEASE",
@@ -351,12 +428,9 @@ export class LocalReleaseScheduler {
       leaseExpiresAt: null,
       finishedAt: new Date(this.now()).toISOString(),
     });
-    await this.#recordMonitoring(failed, release);
-    await this.persist();
-    return failed;
   }
 
-  async #recordMonitoring(run, release) {
+  #recordMonitoring(run, release) {
     const success = run.status === "SUCCEEDED";
     const schemaFailed = Boolean(release.syncInput && run.status === "FAILED" && run.errorCode === syncSqlOutputSchemaCode);
     this.store.create("monitor_event", this.project, {
