@@ -114,7 +114,7 @@ import { fundExecutionBody, parseFundExecutionPreflightPath } from "./fund-prepa
 import { fundExecutionPreflight } from "./fund-execution-preflight.mjs";
 import { fundAgentAttributionKind, fundAgentDeliveryAttribution, fundDevelopmentBinding, fundSqlReviewForPackage, verifiedFundRun } from "./fund-delivery.mjs";
 import { fundAgentServiceSources, fundConsumptionSelection, resolveFundConsumptionSource } from "./fund-consumption-source.mjs";
-import { assertFundAgentMonitoring, assertFundBatch, assertFundConsent, assertFundRehearsal, assertFundRelease, fundAgentPublicationPreflight, fundSignedRehearsalDigest } from "./fund-publication.mjs";
+import { activateLocalFundRelease, assertFundAgentMonitoring, assertFundBatch, assertFundConsent, assertFundRehearsal, fundAgentPublicationPreflight, fundSignedRehearsalDigest } from "./fund-publication.mjs";
 import { runSpark, runtimeConfig } from "./spark.mjs";
 import {
   pythonRuntimeConfig,
@@ -6450,12 +6450,28 @@ export function createV2Server(options = {}) {
             releaseScheduler.schedule(run);
           return json(res, replayed ? 200 : 201, expose(release));
         }
-        const fundRelease = Boolean(plan.source.fundLookthrough);
-        if (fundRelease) assertFundRelease({ bundle: item, approval: latestApproval, spec,
-          verification: get("delivery_verification", latestApproval.rehearsalId), review: get("delivery_review", latestApproval.reviewId),
-          localClassicSpark, schedulerMode: releaseSchedulerMode, fundSignedExecution:fundSignedExecutionFor(item) });
+        if (plan.source.fundLookthrough) {
+          text(req.headers["idempotency-key"], 1, 100);
+          const bundle = get("delivery_package", item.id);
+          if (bundle.digest !== item.digest || !isDeepStrictEqual(bundle.manifest, item.manifest))
+            throw fail(409, "已审阅的原基金交付包已变化");
+          const parent = join(root, ".v2-artifacts", "releases");
+          mkdirSync(parent, {recursive:true});
+          const {release,batches,replayed} = activateLocalFundRelease({store, project:PROJECT, bundle, plan, approval:latestApproval,
+            verification:get("delivery_verification", latestApproval.rehearsalId), review:get("delivery_review", latestApproval.reviewId),
+            spec, artifact, localClassicSpark, schedulerMode:releaseSchedulerMode, fundSignedExecution:fundSignedExecutionFor(bundle),
+            parent, now:options.now ?? Date.now, timeUnitMs:releaseTimeUnitMs});
+          if (release.status === "ACTIVE_LOCAL") {
+            for (const previous of store.list("release", PROJECT)) {
+              if (previous.status === "SUPERSEDED_LOCAL" && previous.supersededByReleaseId === release.id)
+                releaseScheduler.cancelRelease(previous.id, "已由新发布版本替代");
+            }
+            for (const batch of batches) releaseScheduler.schedule(batch);
+          }
+          return json(res, replayed ? 200 : 201, expose(release));
+        }
         if(plan.source.outputContract)assertDistributionRelease({bundle:item,verification:latestApproval.rehearsalId?store.get('delivery_verification',latestApproval.rehearsalId,PROJECT):undefined,review:latestApproval.reviewId?store.get('delivery_review',latestApproval.reviewId,PROJECT):undefined,approval:latestApproval,spec,local,schedulerMode:releaseSchedulerMode});
-        const consumedReleaseId=plan.source.outputContract || fundRelease ? latestApproval.consumedByReleaseId : approval.consumedByReleaseId;
+        const consumedReleaseId=plan.source.outputContract ? latestApproval.consumedByReleaseId : approval.consumedByReleaseId;
         if (
           approval.status !== "APPROVED" ||
           approval.packageDigest !== item.digest ||
@@ -6482,7 +6498,7 @@ export function createV2Server(options = {}) {
             nextTradingDay + "T" + plan.schedule.at + "+08:00",
           key = text(req.headers["idempotency-key"], 1, 100),
           dedup = store.deduplicate(
-            fundRelease ? PROJECT + ":fund-release:" + approval.id : plan.source.outputContract ? PROJECT+":distribution-release:"+approval.id : PROJECT + ":release:" + key,
+            plan.source.outputContract ? PROJECT+":distribution-release:"+approval.id : PROJECT + ":release:" + key,
             hash(
               JSON.stringify({
                 approvalId: approval.id,
@@ -6505,7 +6521,6 @@ export function createV2Server(options = {}) {
                   ? { sourceSqlHash: item.manifest.source.sqlHash }
                   : {}),
                 ...(plan.source.outputContract?{outputContract:plan.source.outputContract}:{}),
-                ...(fundRelease ? { fundLookthrough: plan.source.fundLookthrough } : {}),
                 status: "DEPLOYING",
                 health: "PENDING",
                 environment: plan.deployment.environment,
