@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createV2Server, PROJECT } from '../../src/v2/server.mjs';
 import { MetadataStore } from '../../src/v2/store.mjs';
+import { AuthManager } from '../../src/v2/auth.mjs';
 import { LocalArtifactStore } from '../../src/v2/artifact-store.mjs';
 import { createFcIngress } from '../../src/v2/fc-ingress.mjs';
 import { createDeliveryPackage, sha256 } from '../../src/v2/delivery.mjs';
@@ -20,7 +21,7 @@ import { BusinessQueryStore } from '../../src/v2/data-services.mjs';
 import { consumerDigest } from '../../src/v2/consumer-source.mjs';
 import { agentCallHistoryHref, agentCallHistoryTarget, readAgentCallHistory } from '../../web/src/agent-call-history.ts';
 
-async function fixture(t) {
+async function fixture(t,{exactReview=false}={}) {
   const directory = mkdtempSync(join(tmpdir(), 'shuduo-publication-journey-'));
   const artifactStore = new LocalArtifactStore(join(directory, 'artifacts'));
   const objects = new Map(), identities = {};
@@ -44,22 +45,40 @@ async function fixture(t) {
     read: prepared => queue.readPreparedResult(prepared), cancel: prepared => queue.cancelPrepared(prepared) };
   const validation = { passed: true, contractId: validationContractId,
     regressions: contextIds.map(contextId => ({ contextId, passed: true })) };
-  const revision = store.create('revision', PROJECT, { sql: referenceSql, hash: sha256(referenceSql), contextId: 'holdings-t1' });
-  const sourceRun = store.create('run', PROJECT, { revisionId: revision.id, revisionHash: revision.hash,
+  const owner=exactReview&&new AuthManager({store,project:PROJECT,env:{}}).bootstrapAdmin({
+    email:'owner@example.invalid',password:'SyntheticPublication!2026',displayName:'虚构审阅工程师',
+  });
+  let agent = store.create('agent',PROJECT,{status:'SUCCEEDED',mode:'LIVE_MODEL',executionMode:'DURABLE_SQL_AGENT_V1',
+    ...(exactReview&&{submittedBy:owner.id,language:'SPARK_SQL',contextId:'holdings-t1',usedTokens:100,
+      sql:referenceSql,message:'使用虚构证券数据核对客户持仓与现金'}),
+  });
+  const revision = store.create('revision', PROJECT, { sql: referenceSql, hash: sha256(referenceSql), contextId: 'holdings-t1',
+    ...(exactReview&&{source:'LIVE_MODEL',author:owner.id}) });
+  let sourceRun = store.create('run', PROJECT, { revisionId: revision.id, revisionHash: revision.hash,
     status: 'SUCCEEDED', engine: 'Apache Spark', engineVersion: '3.5.9', mainSqlExecuted: true,
     isolation: 'FUNCTION_PROCESS', validation, rows: getContext('holdings-t1').expected,
-    log: 'Synthetic saved execution fixture; no real Spark was run.' });
-  let agent = store.create('agent', PROJECT, { status: 'SUCCEEDED', mode: 'LIVE_MODEL', executionMode: 'DURABLE_SQL_AGENT_V1',
-    attempts: [{ status: 'SUCCEEDED', model: 'synthetic-publication-contract-fixture', revisionId: revision.id, runId: sourceRun.id }] });
-  agent = store.update('agent', agent.id, PROJECT, { createdAt: new Date(now - 86400000).toISOString() });
+    log:'Synthetic saved execution fixture; no real Spark was run.',
+    ...(exactReview&&{agentTaskId:agent.id,contextId:'holdings-t1',mode:'DURABLE_REMOTE_SUBMISSION'}) });
+  const prepare=(id,testSql)=>queue.prepare({sql:referenceSql,testSql,context:getContext('holdings-t1'),
+    validationContexts:contextIds.map(id=>getContext(id))},id);
+  if(exactReview)sourceRun=store.update('run',sourceRun.id,PROJECT,{remoteSubmission:{prepared:prepare(sourceRun.id),submitted:true}});
+  agent = store.update('agent', agent.id, PROJECT, { createdAt: new Date(now - 86400000).toISOString(),
+    attempts:[{status:'SUCCEEDED',model:exactReview?'acceptance-coder':'synthetic-publication-contract-fixture',
+      revisionId:revision.id,runId:sourceRun.id}] });
+  const delivery=store.create('agent_delivery_task',PROJECT,{sourceAgentTaskId:agent.id,sourceRevisionId:revision.id,
+    sourceRunId:sourceRun.id,status:'SUCCEEDED',actualExecution:true,
+    ...(exactReview&&{mode:'DURABLE_AGENT_DELIVERY_V1',submittedBy:owner.id,sourceSqlHash:revision.hash,stage:'AWAITING_ENGINEER_REVIEW'})});
   const bundle = createDeliveryPackage({ run: sourceRun, revision });
   const artifact = await artifactStore.put('delivery-package', bundle.digest, bundle);
-  const item = store.create('delivery_package', PROJECT, { ...bundle, artifact, sourceRunId: sourceRun.id });
+  const item = store.create('delivery_package', PROJECT, { ...bundle, artifact, sourceRunId: sourceRun.id,
+    ...(exactReview&&{agentDeliveryTaskId:delivery.id}) });
   const verification = store.create('delivery_verification', PROJECT, { packageId: item.id, packageDigest: item.digest,
     status: 'SUCCEEDED', engine: 'Apache Spark', engineVersion: '3.5.9', mainSqlExecuted: true,
-    testSqlValidation: { passed: true, sqlHash: sha256(item.files['tests.sql']) }, validation });
-  store.create('agent_delivery_task', PROJECT, { sourceAgentTaskId: agent.id, packageId: item.id, packageDigest: item.digest,
-    sourceRevisionId: revision.id, sourceRunId: sourceRun.id, status: 'SUCCEEDED', actualExecution: true, verificationId: verification.id });
+    testSqlValidation: { passed: true, sqlHash: sha256(item.files['tests.sql']) }, validation,
+    ...(exactReview&&{agentDeliveryTaskId:delivery.id,mode:'CLOUD_ISOLATED_FILE_REHEARSAL',isolation:'FUNCTION_PROCESS',
+      actualExecution:true,finishedAt:new Date(now-1000).toISOString()}) });
+  store.update('agent_delivery_task',delivery.id,PROJECT,{packageId:item.id,packageDigest:item.digest,verificationId:verification.id,
+    ...(exactReview&&{remoteSubmission:{prepared:prepare(verification.id,item.files['tests.sql']),submitted:true}})});
   const otherAgent = store.create('agent', PROJECT, { ...agent, createdAt: undefined });
   const secret = 'synthetic-publication-timer-key-only-123456789', triggerName = 'shuduo-release-local-contract';
   const env = { V2_LOCAL_DEVELOPMENT: 'false', V2_HOST: '127.0.0.1', V2_PROVISIONING_ONLY: 'true',
@@ -71,8 +90,8 @@ async function fixture(t) {
     V2_PUBLIC_PUBLICATION_STARTS_AT: new Date(now - 1000).toISOString(),
     V2_PUBLIC_PUBLICATION_EXPIRES_AT: new Date(now + 3600000).toISOString(),
     V2_PRIVATE_RELEASE_ENABLED: 'true', V2_SCHEDULER_TICK_SECRET: secret,
-    // One historical source run plus exactly two new publication batches.
-    V2_PRIVATE_RELEASE_TRIGGER_NAMES: triggerName, V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT: '3' };
+    // The exact fixture also registers a remote rehearsal in its budget.
+    V2_PRIVATE_RELEASE_TRIGGER_NAMES: triggerName, V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT: exactReview?'4':'3' };
   const close = async () => {
     if (app) { app.server.closeAllConnections(); await new Promise(resolve => app.server.close(resolve)); app.businessStore.close(); app = undefined; }
     if (store) { store.close(); store = undefined; }
@@ -111,16 +130,20 @@ async function fixture(t) {
     return { status: response.status, body: await response.json(), cookies: response.headers.getSetCookie(),
       cacheControl: response.headers.get('cache-control') };
   };
-  const tick = async (releaseId, sequence, extra = {}) => {
+  const timerEvent = (releaseId, sequence, lifetimeMs = 120000) => {
     const timestamp = String(now), nonce = `synthetic-publication-event-${sequence}`;
-    const body = JSON.stringify({ releaseId, triggerName, expiresAt: now + 120000 });
+    const body = JSON.stringify({ releaseId, triggerName, expiresAt: now + lifetimeMs });
     const payload = JSON.stringify({ operation: 'PRIVATE_RELEASE_TIMER_V1', timestamp, nonce, body,
       signature: signSchedulerTick({ sharedSecret: secret, timestamp, nonce, body }) });
+    return {triggerName,triggerTime:new Date(now).toISOString(),payload};
+  };
+  const deliverTimer = async event => {
     const response = await fetch(base + '/invoke', { method: 'POST', signal: AbortSignal.timeout(5000),
       headers: { 'content-type': 'application/octet-stream', 'x-fc-control-path': '/invoke' },
-      body: JSON.stringify({ triggerName, triggerTime: new Date(now).toISOString(), payload, ...extra }) });
+      body: JSON.stringify(event) });
     return { status: response.status, body: await response.json() };
   };
+  const tick = (releaseId,sequence,extra={})=>deliverTimer({...timerEvent(releaseId,sequence),...extra});
   const complete = prepared => {
     const input = JSON.parse(prepared.job.body);
     objects.set(prepared.resultKey, JSON.stringify(createQueuedSparkResult(prepared.job, {
@@ -136,7 +159,7 @@ async function fixture(t) {
     assert.equal(logged.status, 200);
     identities[identity] = { cookie: logged.cookies.map(cookie => cookie.split(';')[0]).join('; '), 'x-csrf-token': logged.body.csrfToken };
   }
-  return { call, tick, complete, env, agent, item, verification, otherAgent,
+  return { call, tick, timerEvent, deliverTimer, complete, env, agent, item, verification, otherAgent, artifactStore,
     path: `/agent/tasks/${agent.id}/publication`,
     body: { packageDigest: item.digest, verificationId: verification.id,
       attestations: { code: true, assertions: true, deliveryFiles: true, cloudScope: true } },
@@ -519,6 +542,82 @@ test('one reviewed publication survives controller restart with two stable exter
   for (const kind of ['release', 'release_approval', 'delivery_review']) assert.equal(f.store.list(kind, PROJECT).length, 1);
   assert.equal(f.store.list('release_run', PROJECT).length, 2);
   assert.deepEqual(f.counts(), { modelCalls: 0, jobCreates: 2, submitCalls: 2 });
+});
+
+async function interruptScheduledClaim(t) {
+  const f=await fixture(t,{exactReview:true});
+  const selection={sourceKind:'AGENT',sourceRunId:f.item.sourceRunId,packageDigest:f.item.digest,verificationId:f.verification.id};
+  const preflight=await f.call(f.path+'/preflight?'+new URLSearchParams(selection));
+  assert.equal(preflight.status,200,preflight.body.message);
+  const published=await f.call(f.path,{...f.body,...selection,reviewDigest:preflight.body.reviewDigest});
+  assert.equal(published.status,202);
+  const releaseId=published.body.release.id, batchIds=published.body.runs.map(run=>run.id);
+  const event=f.timerEvent(releaseId,1);
+  const verify=f.artifactStore.verify;
+  f.artifactStore.verify=async()=>{throw Error('Synthetic restart before signed batch claim');};
+  try { assert.equal((await f.deliverTimer(event)).status,500); }
+  finally { f.artifactStore.verify=verify; }
+  assert.ok(f.store.list('release_run',PROJECT).every(run=>run.status==='SCHEDULED'));
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0,submitCalls:0});
+  const [stored]=f.store.list('cloud_release_tick',PROJECT);
+  assert.equal(stored.status,'RUNNING');
+  assert.equal(stored.plannedBatchId,batchIds[0]);
+  assert.equal(stored.batchId,undefined);
+  await f.restart();
+  return {f,releaseId,batchIds,event,stored};
+}
+
+test('an unfinished original signed timer resumes its planned batch after reopening the controller', async t=>{
+  const {f,releaseId,batchIds,event,stored}=await interruptScheduledClaim(t);
+  const renewed=f.timerEvent(releaseId,1,150000);
+  assert.equal((await f.deliverTimer(renewed)).status,409);
+  assert.deepEqual(f.store.get('cloud_release_tick',stored.id,PROJECT),stored);
+  f.advance();
+  const resumed=await f.deliverTimer(event);
+  assert.equal(resumed.status,200);
+  assert.equal(resumed.body.replayed,true);
+  const first=f.store.get('release_run',batchIds[0],PROJECT);
+  assert.equal(first.status,'RUNNING');
+  assert.equal(f.store.get('cloud_release_tick',stored.id,PROJECT).batchId,first.id);
+  assert.equal(f.store.get('release_run',batchIds[1],PROJECT).status,'SCHEDULED');
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:1,submitCalls:1});
+
+  f.complete(first.remoteSubmission.prepared);
+  const replay=await f.deliverTimer(event);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.succeeded,1);
+  assert.equal(f.store.get('release_run',batchIds[1],PROJECT).status,'SCHEDULED');
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:1,submitCalls:1});
+  assert.equal((await f.tick(releaseId,2)).status,200);
+  assert.equal(f.store.get('release_run',batchIds[1],PROJECT).status,'RUNNING');
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:2,submitCalls:2});
+});
+
+test('an unclaimed signed timer cannot move to another batch or survive signature expiry', async t=>{
+  const {f,releaseId,batchIds,event,stored}=await interruptScheduledClaim(t);
+  assert.equal((await f.tick(releaseId,2)).status,200);
+  const first=f.store.get('release_run',batchIds[0],PROJECT);
+  f.complete(first.remoteSubmission.prepared);
+  f.advance();
+  assert.equal((await f.deliverTimer(event)).status,200);
+  assert.equal(f.store.get('cloud_release_tick',stored.id,PROJECT).batchId,undefined);
+  assert.equal(f.store.get('release_run',batchIds[1],PROJECT).status,'SCHEDULED');
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:1,submitCalls:1});
+
+  const next=f.timerEvent(releaseId,3,30000), verify=f.artifactStore.verify;
+  f.artifactStore.verify=async function(...args){
+    const result=await verify.apply(this,args);
+    f.advance();
+    return result;
+  };
+  let expired;
+  try { expired=await f.deliverTimer(next); }
+  finally { f.artifactStore.verify=verify; }
+  assert.equal(expired.status,401);
+  assert.equal(expired.body.code,'PRIVATE_RELEASE_TIMER_INVALID');
+  assert.equal((await f.deliverTimer(next)).status,401);
+  assert.equal(f.store.get('release_run',batchIds[1],PROJECT).status,'SCHEDULED');
+  assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:1,submitCalls:1});
 });
 
 test('expired publication window rejects new publication and new Spark while late original evidence remains readable', async t => {

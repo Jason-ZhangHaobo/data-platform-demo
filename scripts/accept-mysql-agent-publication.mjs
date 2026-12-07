@@ -302,7 +302,7 @@ export async function verifyMysqlAgentPublication() {
       V2_PUBLIC_PUBLICATION_EXPIRES_AT:new Date(initial+3600000).toISOString(),V2_PRIVATE_RELEASE_TRIGGER_NAMES:triggerName,
       // Only this disposable fixture: one saved development run, one saved rehearsal and two queued batches.
       V2_SCHEDULER_TICK_SECRET:timerSecret,V2_MONTHLY_REMOTE_SPARK_RUN_LIMIT:"4"};
-    const boot=async (at,{readOnly=false,expiredWorker=false,servicePlan}={})=>{
+    const boot=async (at,{readOnly=false,expiredWorker=false,servicePlan,interruptBeforeBatchClaim=false}={})=>{
       if(instance){
         const abrupt=!readOnly||expiredWorker;
         await instance.stop(abrupt);
@@ -310,7 +310,7 @@ export async function verifyMysqlAgentPublication() {
         if(abrupt)abruptRestarts++;
       }
       instance=await startFixture(join(root,"agent-"+(pids.size+1)),objects,env,
-        {at,readOnly,expiredWorker,servicePlan,artifacts,queueDirectory},entryPoint);
+        {at,readOnly,expiredWorker,servicePlan,artifacts,queueDirectory,interruptBeforeBatchClaim},entryPoint);
       assert.ok(!pids.has(instance.pid));pids.add(instance.pid);
       return "http://127.0.0.1:"+instance.port;
     };
@@ -375,7 +375,7 @@ export async function verifyMysqlAgentPublication() {
     assert.equal(accepted.publication_wake[0].id,queued.background.wakeId);
     assert.equal(accepted.publication_wake[0].state,"RELEASED");
     assert.equal(accepted.publication_wake[0].releaseId,release.id);
-    await boot(initial+2000);
+    await boot(initial+2000,{interruptBeforeBatchClaim:true});
     const released=await read(original);
     assert.equal(released.release.id,release.id);
     assert.deepEqual(released.runs.map(item=>item.id),batchIds);
@@ -388,11 +388,22 @@ export async function verifyMysqlAgentPublication() {
     const invoke=(event,status=200,controlPath="/invoke")=>call("/invoke",status,
       {body:event,headers:{"Content-Type":"application/octet-stream","X-Fc-Control-Path":controlPath}});
     const firstEvent=timerEvent(release.id,initial+2000,1);
-    await invoke(firstEvent);
+    const createdJobs=async()=> (await readdir(queueDirectory)).filter(name=>name.startsWith(queueConfig.jobPrefix.replaceAll("/","-")+"-"));
+    await assert.rejects(invoke(firstEvent),{name:"TypeError"});
+    const beforeClaim=await records("cloud_release_tick","release_run");
+    assert.equal(beforeClaim.cloud_release_tick.length,1);
+    const [savedTimer]=beforeClaim.cloud_release_tick;
+    assert.equal(savedTimer.status,"RUNNING");
+    assert.equal(savedTimer.plannedBatchId,batchIds[0]);
+    assert.equal(savedTimer.batchId,undefined);
+    assert.ok(beforeClaim.release_run.every(item=>item.status==="SCHEDULED"));
+    assert.equal((await createdJobs()).length,0);
+    await boot(initial+2000);
+    assert.equal((await invoke(firstEvent)).value.replayed,true);
+    assert.equal((await records("cloud_release_tick")).cloud_release_tick[0].batchId,batchIds[0]);
     const claimed=await records("release_run");
     const first=claimed.release_run.find(item=>item.id===batchIds[0]);
     assert.equal(first.status,"RUNNING");
-    const createdJobs=async()=> (await readdir(queueDirectory)).filter(name=>name.startsWith(queueConfig.jobPrefix.replaceAll("/","-")+"-"));
     assert.equal((await createdJobs()).length,1);
     await boot(initial+62000);
     await completeFixtureResult(queueDirectory,first,initial+62000);
@@ -500,6 +511,7 @@ export async function verifyMysqlAgentPublication() {
     assert.deepEqual(await records(...kinds),committed);
     return {mysqlAgentPublicationRecovery:true,mysqlVersion:version,cloudRuntimeProcesses:pids.size,abruptRestarts,
       lostApprovalResponseRecovered:true,lostReleaseResponseRecovered:true,wakeCommittedWithRelease:true,wakeReplayDidNotWrite:true,readyBatches:batchIds.length,
+      originalUnclaimedTimerRecovered:true,
       originalReviewCount:1,originalReleaseCount:1,monitorEvents:2,queueJobs:2,readOnlyOwnerReceipt:true,
       cliMcpReceiptMatch:true,lateWorkerResultSettled:true,expiredWorkerReadinessVerified:true,
       wrongBatchResultRejected:true,duplicateResultNoWrite:true,schedulingClosedDuringSettlement:true,
@@ -515,7 +527,7 @@ export async function verifyMysqlAgentPublication() {
 
 if(process.argv[1]===entryPoint){
   const [instanceRoot,objects,raw]=process.argv.slice(2);
-  const {at,readOnly,expiredWorker,servicePlan,artifacts,queueDirectory}=JSON.parse(raw);
+  const {at,readOnly,expiredWorker,servicePlan,artifacts,queueDirectory,interruptBeforeBatchClaim}=JSON.parse(raw);
   const started=Date.now();
   const now=servicePlan?()=>at+Date.now()-started:()=>at,queue=fixtureQueue(queueDirectory,now);
   const runner=async()=>{throw Error("Fixture must not execute Spark");};
@@ -553,7 +565,10 @@ if(process.argv[1]===entryPoint){
         assert.equal(wake.releaseId,release.id);
         assert.equal(readKind("release_run").filter(item=>item.releaseId===release.id).length,2);
       }
-      return compareAndSwap(project,revision,payload);
+      const saved=await compareAndSwap(project,revision,payload);
+      if(interruptBeforeBatchClaim && readKind("cloud_release_tick").some(tick=>
+        tick.status==="RUNNING" && tick.plannedBatchId && !tick.batchId)) process.kill(process.pid,"SIGKILL");
+      return saved;
     };
     return backend;
   };

@@ -544,29 +544,52 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
   }
   async function tickExact(release, input, old) {
     exactReceipt(release);
-    const {releaseId,requestId,triggerName,triggerTime}=input;
-    // Completing the timer request does not mean its Worker has returned.
-    // Replays can read the batch this event claimed, even after an empty read.
-    if (old) return replayExactTick(releaseId,old);
-    const key = `${project}:cloud-release-tick:${requestId}`;
-    const saved = store.deduplicate(key,hash(JSON.stringify({releaseId,triggerName,triggerTime})),()=>
-      store.create("cloud_release_tick",project,{requestId,releaseId,triggerName,triggerTime,status:"RUNNING"}));
-    const event = get("cloud_release_tick",saved.id);
-    if (saved.replayed) return replayExactTick(releaseId,event);
-    await persist();
+    const {releaseId,requestId,triggerName,triggerTime,validUntil}=input;
     const releaseRuns = () => store.list("release_run",project).filter(run=>run.releaseId===releaseId);
+    const key = `${project}:cloud-release-tick:${requestId}`;
+    const signature=hash(JSON.stringify({releaseId,triggerName,triggerTime}));
+    const saved = old ? {id:old.id,replayed:true} : store.deduplicate(key,signature,()=>{
+        const receivedAt=now();
+        const planned=releaseRuns().filter(run=>run.status==="SCHEDULED" && Date.parse(run.scheduledTriggerAt)<=receivedAt)
+          .sort((a,b)=>a.sequence-b.sequence)[0];
+        return store.create("cloud_release_tick",project,{requestId,releaseId,triggerName,triggerTime,status:"RUNNING",
+          plannedBatchId:planned?.id??null,validUntil});
+      });
+    const event = get("cloud_release_tick",saved.id);
+    if (Number.isSafeInteger(event.validUntil) && event.validUntil!==validUntil)
+      throw fail(409,"同一签名编号不能替换原定时器有效期");
+    // An authenticated replay can only claim the original planned batch if
+    // no claim or completion was saved. Claimed ticks can only read the job.
+    if (saved.replayed && (event.status!=="RUNNING" || event.batchId || !event.plannedBatchId ||
+        !Number.isSafeInteger(event.validUntil))) return replayExactTick(releaseId,event);
+    if (store.deduplicatedId(key,signature)!==event.id)
+      throw fail(409,"原调度事件的保存记录未能核对");
+    const assertTimerFresh=()=>{
+      if (Number.isSafeInteger(event.validUntil) && now()>event.validUntil)
+        throw Object.assign(fail(401,"原发布定时事件已过期"),{code:"PRIVATE_RELEASE_TIMER_INVALID"});
+    };
+    const complete=async()=>{
+      const summary=await finishTick(releaseId,event);
+      return saved.replayed?{replayed:true,...summary}:summary;
+    };
+    await persist();
     for (const run of releaseRuns().filter(run=>run.status==="RUNNING")) await reconcile(run,{passive:true});
-    // Only a fresh signed event reaches the claim. A pending earlier batch
-    // keeps the queue serial.
+    const latestEvent=get("cloud_release_tick",event.id);
+    if (latestEvent.batchId || latestEvent.status==="COMPLETED") return replayExactTick(releaseId,latestEvent);
+    // Keep batches serial and do not substitute a different due batch.
     const all=releaseRuns();
     const selected = !all.some(run=>run.status==="RUNNING") &&
-      all.filter(run=>run.status==="SCHEDULED" && Date.parse(run.scheduledTriggerAt)<=now())
-        .sort((a,b)=>a.sequence-b.sequence)[0];
-    if (!selected) return finishTick(releaseId,event);
+      all.find(run=>run.id===event.plannedBatchId && run.status==="SCHEDULED" && Date.parse(run.scheduledTriggerAt)<=now());
+    if (!selected) return complete();
     const {item} = exactTickSource(get("release",releaseId)), plan=await ensure(item);
     const current=get("release_run",selected.id), active=get("release",releaseId);
+    const beforeClaim=get("cloud_release_tick",event.id);
+    if (beforeClaim.batchId || beforeClaim.status==="COMPLETED") return replayExactTick(releaseId,beforeClaim);
+    if (beforeClaim.status!=="RUNNING" || beforeClaim.plannedBatchId!==current.id)
+      throw fail(409,"原调度事件的计划批次已变化");
     if (active.status==="CANCELLED" || current.status!=="SCHEDULED" || releaseRuns().some(run=>run.status==="RUNNING"))
-      return finishTick(releaseId,event);
+      return complete();
+    assertTimerFresh();
     assertExecutionScope(active);
     exactTickSource(active);
     assertBudget();
@@ -581,21 +604,22 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
       store.update("cloud_release_tick",event.id,project,{batchId:current.id});
       return claim;
     });
-    if (reserved.replayed) return finishTick(releaseId,event);
+    if (reserved.replayed) return complete();
     await persist();
     const claimed=get("release_run",current.id), latest=get("release",releaseId);
-    if (latest.status==="CANCELLED" || terminal.has(claimed.status)) return finishTick(releaseId,event);
+    if (latest.status==="CANCELLED" || terminal.has(claimed.status)) return complete();
     if (claimed.version!==current.version+1 || get("cloud_release_tick",event.id).batchId!==current.id)
       throw fail(409,"原调度批次已变化");
+    assertTimerFresh();
     assertExecutionScope(latest);
     exactTickSource(latest);
     await runner.submit(claimed.remoteSubmission.prepared,{retry:false});
     const acknowledged=get("release_run",current.id);
     if (!terminal.has(acknowledged.status) && get("release",releaseId).status!=="CANCELLED")
       patch("release_run",acknowledged,{stage:"WAITING_FOR_WORKER_RESULT",remoteSubmission:{...acknowledged.remoteSubmission,submitted:true}});
-    return finishTick(releaseId,event);
+    return complete();
   }
-  async function tick({ releaseId, requestId, triggerName, triggerTime }) {
+  async function tick({ releaseId, requestId, triggerName, triggerTime, validUntil }) {
     if (!enabled) throw fail(503, "云端发布驱动未启用");
     let release = get("release", releaseId);
     if (release.mode !== cloudPublicationMode || (standaloneManual?typeof release.manualDeliveryTaskId!=="string"||release.sourceAgentTaskId!==undefined:release.manualDeliveryTaskId!==undefined) || !["WAITING_SCHEDULER", "RUNNING_CLOUD_TEST", "ACTIVE_CLOUD_TEST", "COMPLETED_CLOUD_TEST"].includes(release.status)) throw fail(409, "发布版本已失效");
@@ -604,7 +628,7 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     if (old && old.releaseId !== release.id) throw fail(409, "同一事件不能调用另一发布版本");
     if (old && release.reviewDigest && (old.triggerName!==triggerName || old.triggerTime!==triggerTime))
       throw fail(409,"同一签名编号不能替换调度时间或触发器");
-    if (release.reviewDigest) return tickExact(release,{releaseId,requestId,triggerName,triggerTime},old);
+    if (release.reviewDigest) return tickExact(release,{releaseId,requestId,triggerName,triggerTime,validUntil},old);
     if (old?.status === "COMPLETED") return { replayed: true, ...old.summary };
     const event = old ?? store.create("cloud_release_tick", project, { requestId, releaseId, triggerName, triggerTime, status: "RUNNING" });
     if (event.releaseId !== release.id) throw fail(409, "同一事件不能调用另一发布版本");

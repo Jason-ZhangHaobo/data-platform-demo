@@ -14,5 +14,6 @@ export function validatePrivateReleaseTimer(event, config, now=Date.now()) {
   let envelope, body;
   try { envelope=JSON.parse(event.payload); body=JSON.parse(envelope.body); } catch { throw fail(); }
   if (Object.keys(envelope).some(k=>!["operation","timestamp","nonce","body","signature"].includes(k)) || envelope.operation!=="PRIVATE_RELEASE_TIMER_V1" || Object.keys(body).length!==3 || !/^[a-f0-9-]{36}$/.test(body.releaseId??"") || body.triggerName!==event.triggerName || !Number.isSafeInteger(body.expiresAt) || now>body.expiresAt || now<Number(envelope.timestamp)-1000 || body.expiresAt-Number(envelope.timestamp)>10*60000 || body.expiresAt<Number(envelope.timestamp) || Math.abs(Date.parse(event.triggerTime)-Number(envelope.timestamp))>180000 || !verifySchedulerTick({sharedSecret:config.secret,timestamp:envelope.timestamp,nonce:envelope.nonce,body:envelope.body,signature:envelope.signature,now,maxSkewMs:180000})) throw fail();
-  return {releaseId:body.releaseId,requestId:createHash("sha256").update(envelope.nonce).digest("hex"),triggerName:event.triggerName,triggerTime:event.triggerTime};
+  return {releaseId:body.releaseId,requestId:createHash("sha256").update(envelope.nonce).digest("hex"),
+    triggerName:event.triggerName,triggerTime:event.triggerTime,validUntil:Math.min(body.expiresAt,Number(envelope.timestamp)+180000)};
 }
