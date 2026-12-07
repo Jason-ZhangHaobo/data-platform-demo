@@ -101,7 +101,7 @@ export function batchServiceHistoryTarget(href:string) {
 type SavedRelease = {
   id?: string; sourceAgentTaskId?: string; sourceRevisionId?: string;
   sourceRunId?: string; scope?: string; sourceKind?: string; reviewDigest?: string;
-  packageId?: string; packageDigest?: string; verificationId?:string; runCount?: number;
+  packageId?: string; packageDigest?: string; verificationId?:string; sourceCodeHash?:string; runCount?: number;
   status?: string; health?: string; fundBusinessDate?:string;
   failureEvidence?: {status?: unknown; batches?: unknown};
   monitoringEvidence?: {status?:unknown; batches?:unknown};
@@ -158,6 +158,7 @@ export async function readOpsPublication(api: Reader, target: MonitorTarget) {
     events[0].eventId!==events[1].eventId;
   const failure=readFailureEvidence(release,[first,second]);
   const source=uuid(release.verificationId)?{runId:release.sourceRunId,packageDigest:release.packageDigest,verificationId:release.verificationId,reviewDigest:release.reviewDigest}:undefined;
+  const attachmentIdentity=hash(release.sourceCodeHash)?{packageId:release.packageId,revisionHash:release.sourceCodeHash}:undefined;
   const batches = [first, second].map((batch,index) => {
     const {id, sequence, status, schedulerTriggered} = batch;
     const pendingLabel = privateReleasePendingLabel(batch);
@@ -170,7 +171,7 @@ export async function readOpsPublication(api: Reader, target: MonitorTarget) {
     return {id, sequence, status, schedulerTriggered, ...(pendingLabel ? {pendingLabel} : {}),
       ...(workerResult?{workerResult}:{}), serviceHref, reportSource};
   });
-  return {status:release.status, health:release.health, batches, source, ...(release.fundBusinessDate?{fund:true}:{}),
+  return {status:release.status, health:release.health, batches, source, attachmentIdentity, ...(release.fundBusinessDate?{fund:true}:{}),
     ...(savedHealthy ? {monitoringVerified} : {}),...(failure?{failureSettlement:failure.status}:{})};
 }
 

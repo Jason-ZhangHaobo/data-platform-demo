@@ -4,6 +4,7 @@ import {opsPublicationTarget, originalTaskFromIncompletePublicationHref, publica
 import {createPublicationReader, observePublication} from "./publication-read";
 const OpsBatchReportPanel = lazy(async () => ({default:(await import("./OpsBatchReportPanel")).OpsBatchReportPanel}));
 const SqlColumnLineagePanel = lazy(async () => ({default:(await import("./SqlColumnLineagePanel")).SqlColumnLineagePanel}));
+const PublicationReceiptReview = lazy(() => import("./PublicationReceiptReview"));
 
 type Api = <T>(path: string) => Promise<T>;
 type Evidence = Awaited<ReturnType<typeof readOpsPublication>>;
@@ -99,6 +100,8 @@ export function OpsPublicationPanel({api, access, onLogin, agent = false}: {
   const originalTask = target === null && agent ? originalTaskFromIncompletePublicationHref(location) : undefined;
   const publication = target && evidence?.source ? {...target,source:evidence.source} : undefined;
   const downloadHref = publication && publicationHistoryExportHref(publication);
+  const receiptTarget = downloadHref && publication && evidence?.attachmentIdentity
+    ? {...publication, attachmentIdentity:evidence.attachmentIdentity} : undefined;
   const activeSelection=selected?.key===key?selected:undefined;
   const activeLineage=lineage?.selection===activeSelection?lineage:undefined;
   const lineagePanelId=agent?"agent-publication-batch-lineage":"ops-publication-batch-lineage";
@@ -149,6 +152,9 @@ export function OpsPublicationPanel({api, access, onLogin, agent = false}: {
           {evidence.source && <a className="button" href={publicationMonitorHref({...target,source:evidence.source},!agent)}>{agent?"返回运维查看原批次":"查看原任务的发布证据"}</a>}
           {agent && <a className="button" href={"/v2/?module=agent-center&task="+target.taskId}>打开当前任务</a>}
         </div>
+        {receiptTarget && <Suspense fallback={null}><PublicationReceiptReview
+          key={JSON.stringify([key, evidence.status, evidence.monitoringVerified, evidence.batches])}
+          api={api} target={receiptTarget}/></Suspense>}
         {report?.reportSource && report.sequence !== undefined &&
           <Suspense fallback={<p role="status">正在加载批次报表…</p>}><OpsBatchReportPanel key={report.id} api={api} source={report.reportSource} sequence={report.sequence} serviceHref={report.serviceHref} /></Suspense>}
         {report && !report.reportSource && <p role="status">整次发布及两个批次通过核验后可读取此报表。</p>}

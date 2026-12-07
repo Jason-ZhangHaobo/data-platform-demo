@@ -12,6 +12,7 @@ import {publicationHistoryExport,publicationConsumptionProtocol} from '../../src
 import {readPublicationHistoryAttachment} from '../../src/v2/publication-history-file.mjs';
 import {fundPublicationPairStatus,publicationAgentConsumptionProtocol} from '../../src/v2/publication-consumption-check.mjs';
 import {readFundPublicationPagination} from '../../web/src/fund-publication-pagination.ts';
+import {readPublicationReceipt} from '../../web/src/publication-receipt-review.ts';
 
 const taskId='00000000-0000-4000-8000-000000000001',runId='00000000-0000-4000-8000-000000000002',verificationId='00000000-0000-4000-8000-000000000003',releaseId='00000000-0000-4000-8000-000000000004';
 const manual={sourceKind:'MANUAL',sourceRunId:runId,packageDigest:'a'.repeat(64),verificationId};
@@ -109,6 +110,40 @@ function attachmentClient(body, requests, override={}) {
       'content-disposition':`attachment; filename="shuduo-publication-${releaseId}.json"`,...override}});
   }});
 }
+
+test('the workbench reads the same original attachment as the CLI and preserves the exact batch outcome',async()=>{
+  const completed=attachmentFixture(), waiting=attachmentFixture({waiting:true});
+  const target={taskId,releaseId,revisionId:completed.release.sourceRevisionId,
+    firstBatchId:completed.runs[0].id,secondBatchId:completed.runs[1].id,
+    source:{runId,verificationId,packageDigest:selection.packageDigest,reviewDigest:completed.release.reviewDigest},
+    attachmentIdentity:{packageId:completed.release.packageId,revisionHash:completed.release.sourceCodeHash}};
+  const expectedPath=publicationHistoryDownloadPath(taskId,selection);
+  const read=value=>readPublicationReceipt(async(path,...rest)=>{
+    assert.equal(path,expectedPath);
+    assert.deepEqual(rest,[]);
+    return value;
+  },target);
+  const ready=await read(completed);
+  assert.equal(ready.monitoring,'MATCHED');
+  assert.deepEqual(ready.batches.map(batch=>batch.sequence),[1,2]);
+  assert.deepEqual(ready.consumption.batches.map(batch=>batch.services.map(service=>service.observedCalls)),[[1,0],[1,0]]);
+  const pending=await read(waiting);
+  assert.equal(pending.monitoring,'UNCONFIRMED');
+  assert.deepEqual(pending.batches.map(batch=>batch.schedulerTriggered),[false,false]);
+  assert.equal(pending.consumption,undefined);
+
+  for(const change of [
+    value=>{value.release.sourceCodeHash='9'.repeat(64);},
+    value=>{value.release.reviewDigest='9'.repeat(64);},
+    value=>{value.runs[0].id=fixtureId(40);},
+    value=>{value.runs[1].triggeredAt=value.runs[0].triggeredAt;},
+    value=>{value.consumption.batches[0].batchId=value.runs[1].id;},
+  ]){
+    const changed=structuredClone(completed);
+    change(changed);
+    await assert.rejects(read(changed),/未能对应/);
+  }
+});
 
 test('CLI saves exact attachment bytes and MCP reads the same verified attachment without writes',async t=>{
   const root=mkdtempSync(join(tmpdir(),'shuduo-publication-attachment-'));
