@@ -129,6 +129,76 @@ test("early public shell and catalog are readable while the application module i
   assert.equal(session.readOnly,true);
 });
 
+test("an unreachable MySQL keeps only the public preview and restores the original session after one shared retry", {timeout:8000}, async t=>{
+  const options=fixture(t), metadata=new MemorySnapshotBackend(), retry=Promise.withResolvers();
+  const seed=await ReplicatedMetadataStore.open({backend:metadata,project:PROJECT,autoFlush:false});
+  const auth=new AuthManager({store:seed,project:PROJECT,env:{}});
+  const credentials={email:"outage-owner@example.invalid",password:"SyntheticStartup!2026"};
+  const owner=auth.bootstrapAdmin({...credentials,displayName:"虚构持仓开发者"});
+  const task=seed.create("agent",PROJECT,{submittedBy:owner.id,status:"SUCCEEDED",message:"虚构持仓"});
+  const {cookies}=auth.sessionResponse(auth.login(credentials),true);
+  await seed.closeReplicated();
+  let time=0,opens=0;
+  const unavailable=Object.assign(Error("PRIVATE_MYSQL_HOST_FIXTURE"),{code:"MYSQL_CONNECT_RETRIES_EXHAUSTED",transient:true});
+  const env={...cloudEnv,V2_PRIVATE_SMOKE_ENABLED:"true",V2_PROVISIONING_ONLY:"true"};
+  const listener=startCloudV2Listener(env,{...options,port:0,host:"127.0.0.1",retryClock:()=>time,
+    openMetadataBackend:async()=>{
+      opens++;
+      if(opens===1)throw unavailable;
+      await retry.promise;
+      return metadata;
+    },createDataBackend:()=>new MemoryDataStateBackend(),createRunner:()=>undefined});
+  t.after(async()=>{retry.resolve();await listener.close();});
+  await once(listener.server,"listening");
+  assert.equal(await listener.ready,undefined);
+  const base="http://127.0.0.1:"+listener.server.address().port;
+  env.V2_PUBLIC_ORIGIN=base;
+  const path="/api/v2/status?include=session";
+  const headers={"x-shuduo-client":"workbench",cookie:cookies.map(value=>value.split(";",1)[0]).join("; ")};
+  const read=(target,init={})=>fetch(base+target,{signal:AbortSignal.timeout(3800),...init});
+  const privateStatus={method:"POST",headers:{"x-fc-control-path":"/invoke","content-type":"application/octet-stream"},
+    body:JSON.stringify({operation:"PRIVATE_STATUS_V1"})};
+  for(const entry of ["/v2","/v2/","/v2/?module=agent-center&task="+task.id])assert.match(await (await read(entry,{headers})).text(),/Fictional cloud startup/);
+  const contexts=await (await read("/api/v2/contexts?view=agent")).json();
+  assert.ok(contexts.some(value=>value.id==="holdings-t1"));
+  for(const [target,init] of [[path,{headers}],["/api/v2/agent/tasks/"+task.id,{headers}],
+    ["/api/v2/auth/login",{method:"POST",body:JSON.stringify(credentials)}],["/invoke",privateStatus]]){
+    const response=await read(target,init);
+    assert.equal(response.status,503);
+    assert.equal(response.headers.get("retry-after"),"60");
+    assert.equal(response.headers.get("set-cookie"),null);
+    const raw=await response.text();
+    assert.equal(JSON.parse(raw).code,"CLOUD_STARTUP_UNAVAILABLE");
+    assert.doesNotMatch(raw,/PRIVATE_MYSQL_HOST_FIXTURE|虚构持仓/);
+  }
+  assert.equal((await read("/api/v2/agent/tasks",{method:"POST",body:"{}"})).status,403);
+  assert.equal(opens,1);
+  time=60_000;
+  assert.equal((await read("/v2/")).status,200);
+  assert.equal((await read("/api/v2/contexts?view=agent")).status,200);
+  assert.equal(opens,1);
+  const firstArrival=once(listener.server,"request");
+  const event=read("/invoke",privateStatus);
+  event.catch(()=>{});
+  await firstArrival;
+  const restoredIdentity=read(path,{headers});
+  restoredIdentity.catch(()=>{});
+  const page=await read("/v2/");
+  assert.equal(page.status,200);
+  assert.equal(opens,2);
+  retry.resolve();
+  const [delivered,authenticated]=await Promise.all([event,restoredIdentity]);
+  assert.equal(delivered.status,200);
+  assert.equal(authenticated.status,200);
+  const {session}=await authenticated.json();
+  assert.equal(session.user.id,owner.id);
+  assert.equal(session.readOnly,true);
+  assert.equal((await read("/api/v2/agent/tasks/"+task.id)).status,401);
+  assert.equal((await (await read("/api/v2/agent/tasks/"+task.id,{headers})).json()).id,task.id);
+  assert.equal((await read("/api/v2/agent/tasks",{method:"POST",headers,body:"{}"})).status,403);
+  assert.equal(listener.server.listenerCount("request"),1);
+});
+
 test("a failed prefetched Worker check preserves restored read-only state", async t => {
   const options = fixture(t);
   const runner = () => assert.fail("Startup must not execute Spark");
