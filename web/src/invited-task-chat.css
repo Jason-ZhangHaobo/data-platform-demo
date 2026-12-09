@@ -35,6 +35,20 @@
 .invited-batch-history li dt{color:#536958}.invited-batch-history li dd{margin:0;overflow-wrap:anywhere}
 @media(max-width:600px){.invited-delivery .delivery-file-layout nav{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .invited-chat-checks strong{white-space:nowrap}
+.invited-debug-disclosure{margin:12px 0}
+.invited-debug-panel{margin-top:12px;min-width:0}
+.invited-debug-attempts,.invited-debug-checks{list-style:none;padding:0}
+.invited-debug-attempts{display:grid;gap:12px;margin:0 0 12px}
+.invited-debug-attempt{min-width:0;padding:14px;border:1px solid #d5e0d7;border-radius:8px;background:#fcfdfb}
+.invited-debug-attempt header{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
+.invited-debug-attempt header h4{margin:0}.invited-debug-attempt header strong{font-size:13px}
+.invited-debug-attempt p,.invited-debug-checks li,.invited-debug-sql summary{font-size:13px;overflow-wrap:anywhere}
+.invited-debug-attempt p{margin:6px 0}.invited-debug-source,.invited-debug-binding{color:#536958}
+.invited-debug-checks{margin:8px 0}.invited-debug-checks li{display:grid;gap:3px;padding:5px 10px;border-left:2px solid #bc783d}
+.invited-debug-checks code{display:inline-block;margin-inline-end:6px}
+.invited-debug-sql summary{cursor:pointer;padding:7px 0}
+.invited-debug-sql pre{max-width:100%;max-height:300px;overflow:auto;background:#182a22;color:#e8f4ec;padding:10px;border-radius:6px}
+.invited-debug-comparison{margin-top:8px;min-width:0}
 .invited-sql-compose form{display:grid;gap:10px;max-width:720px;margin-top:24px}
 .invited-sql-compose label{font-size:14px;font-weight:650;color:#294b3a}
 .invited-sql-compose textarea,.invited-sql-compose select{width:100%;min-width:0;box-sizing:border-box;border:1px solid #bbcfc1;border-radius:7px;background:white;color:#183b2c;font:inherit;padding:10px 12px}

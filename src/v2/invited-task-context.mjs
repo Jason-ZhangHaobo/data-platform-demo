@@ -60,7 +60,7 @@ export function invitedRehearsalChecks(verification,contextId) {
 // This read deliberately does not call the development run endpoint: that path
 // can reconcile outstanding Worker results. SQL and checks are only projected
 // from the task's own saved revision and run.
-export function invitedTaskContext({store,project,actorId,taskId,requestId,includeFundPreparation=false,includeClarification=false}) {
+export function readOwnedInvitedTask({store,project,actorId,taskId,requestId}) {
   const read=(kind,id)=>store.get(kind,id,project);
   const task=read('agent',taskId);
   if (!actorId || !task || task.id!==taskId || task.submittedBy!==actorId || task.projectId!==project ||
@@ -69,6 +69,12 @@ export function invitedTaskContext({store,project,actorId,taskId,requestId,inclu
   const family=validationFamilyForContext(task.contextId);
   if (!family || !taskStatuses.has(task.status) || !Array.isArray(task.attempts) || task.attempts.length>3 ||
       typeof task.message!=='string' || !task.message.trim() || task.message.length>2000) throw invalid();
+  return {task,read,family};
+}
+
+export function invitedTaskContext(input) {
+  const {store,project,actorId,taskId,requestId,includeFundPreparation=false,includeClarification=false}=input;
+  const {task,read,family}=readOwnedInvitedTask(input);
   let clarification;
   if (includeClarification && task.humanClarified && !task.derivedFrom && !task.clarification) throw invalid();
   if (includeClarification && task.clarification!==undefined) {

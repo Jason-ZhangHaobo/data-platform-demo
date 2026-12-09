@@ -4,6 +4,7 @@ import { encodingPreferences } from "./static-response.mjs";
 import {distributionContextIds,distributionContext,distributionFamilyForContext,distributionReferenceSql,outputContractForContext} from "./output-contracts.mjs";
 import { fundContext, fundFamily, fundOutputContract, fundReferenceSql } from "./fund-lookthrough.mjs";
 import { isFundContext, fundContextIds } from "./fund-contexts.mjs";
+import { holdingsContextIds, holdingsValidationContractId, stockCashContextIds, stockCashValidationContractId } from "./holdings-validation-catalog.mjs";
 const base = JSON.parse(
   readFileSync(
     new URL("../../fixtures/holdings/context.json", import.meta.url),
@@ -126,16 +127,8 @@ export function publicContext(id) {
     ...(context.outputContractId ? {outputContract:outputContractForContext(id),capabilities:{classicSql:true,agentDevelopment:true,delivery:true,publication:true,dataServices:false,scope:"LOCAL_ONLY"}} : {}),
   };
 }
-export const contextIds = [
-  "holdings-t1",
-  "cash-change",
-  "duplicate-position",
-  "equal-value-positions",
-  "cash-only-client",
-];
-export const validationContractId =
-  "securities-assets-five-fixtures-2026-09-14";
-const stockCashContextIds = Object.keys(stockCashVariants);
+export const contextIds = [...holdingsContextIds];
+export const validationContractId = holdingsValidationContractId;
 export function otherHoldingsScope(id) {
   if (Object.hasOwn(stockCashVariants,id)) return stockCashVariants[id].sourceId;
   return stockCashContextIds.find(candidate=>stockCashVariants[candidate].sourceId===id);
@@ -193,7 +186,7 @@ const validationFamilies = [
     },
   },
   {
-    id: "securities-stock-cash-five-fixtures-v1",
+    id: stockCashValidationContractId,
     contextIds: stockCashContextIds,
     name: "股票持仓＋可用现金（非客户全资产）",
     definitionVersion: 1,

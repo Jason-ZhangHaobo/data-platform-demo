@@ -41,6 +41,7 @@ import {readChatChangeDelivery,prepareChatChangeDelivery} from "../src/v2/chat-c
 import {readChatChangePublication,publishChatChange} from "../src/v2/chat-change-publication-client.mjs";
 import {readChatChangeConsumption} from "../src/v2/chat-change-consumption-client.mjs";
 import {readInvitedSqlContext} from "../src/v2/invited-sql-context-client.mjs";
+import {readInvitedSqlDebug} from "../src/v2/invited-sql-debug-client.mjs";
 import {readInvitedTaskDelivery} from "../src/v2/invited-task-delivery-client.mjs";
 import {recoverInvitedSqlStart,submitInvitedSqlStart} from "../src/v2/invited-sql-start.mjs";
 import {readDerivedComparison} from "../src/v2/derived-comparison-client.mjs";
@@ -175,6 +176,9 @@ const tools = [
   { name: "agent_intent_approval_create", description: "批准REQUEST_APPROVAL任务中的一个精确专业步骤；只生成版本绑定批准，不执行专业任务。调用前必须取得用户明确确认。", inputSchema: { type: "object", properties: { intentId: { type: "string" }, destinationId: { type: "string" } }, required: ["intentId", "destinationId"] } },
   { name: "agent_intent_graph", description: "读取意图、逐步批准、专业任务绑定与状态组成的统一任务图；不返回原始任务描述、业务数据或批准者标识。", inputSchema: { type: "object", properties: { intentId: { type: "string" } }, required: ["intentId"] } },
   { name:"agent_chat_sql_development", description:"读取本人对话所绑定的 SQL、代码版本、已保存的调试批次及断言。", inputSchema:{type:"object",properties:{intentId:{type:"string",format:"uuid"}},required:["intentId"],additionalProperties:false},annotations:{readOnlyHint:true} },
+  {name:"agent_invited_task_debug",description:"读取本人受邀 SQL 任务逐次保存的版本、运行和独立断言，可对照失败后的修正。",
+    inputSchema:{type:"object",properties:{taskId:{type:"string",format:"uuid"},requestId:{type:"string",pattern:"^[A-Za-z0-9_-]{1,100}$"}},
+      required:["taskId"],additionalProperties:false},annotations:{readOnlyHint:true}},
   {name:"agent_invited_task_context",description:"按任务编号读取当前受邀创建者保存的 SQL 需求、版本和运行状态。可按原编号核对请求，或通过 includeClarification 回看本任务的业务问答。",inputSchema:{type:"object",properties:{includeClarification:{type:"boolean"},taskId:{type:"string",format:"uuid"},requestId:{type:"string",pattern:"^[A-Za-z0-9_-]{1,100}$"}},required:["taskId"],additionalProperties:false},annotations:{readOnlyHint:true}},
   {name:"agent_invited_sql_start",description:"使用原 UUID 在普通受邀开发窗口提交一条签名后台 SQL 任务。可调用模型及 Spark。rehearseFiles 可明确授权核验通过后生成原包并执行一次 Spark 文件演练。发布须另行审阅。应答未知时只读原 UUID。",inputSchema:{type:"object",properties:{requestId:{type:"string",format:"uuid"},contextId:{type:"string"},message:{type:"string",minLength:4,maxLength:2000},confirm:{type:"boolean",const:true},rehearseFiles:{type:"boolean",const:true}},required:["requestId","contextId","message","confirm"],additionalProperties:false}},
   {name:"agent_invited_sql_start_request",description:"用原创建者的会话和原请求 UUID 只读找回受邀 SQL 任务、核对原始来源，返回选中任务和请求编号。",inputSchema:{type:"object",properties:{requestId:{type:"string",format:"uuid"}},required:["requestId"],additionalProperties:false},annotations:{readOnlyHint:true}},
@@ -545,6 +549,7 @@ async function callTool(name, args = {}, client=defaultClient) {
     return client.request(`/agent/intents/${encodeURIComponent(args.intentId)}/graph`);
   if (name === "agent_chat_sql_development")
     return client.request(`/agent/intents/${encodeURIComponent(args.intentId)}/development`);
+  if (name === "agent_invited_task_debug") return readInvitedSqlDebug(client,args);
   if (name === "agent_invited_task_context") return readInvitedSqlContext(client,args);
   if (name === "agent_invited_task_delivery") return readInvitedTaskDelivery(client,args);
   if (name === "agent_invited_sql_start") return submitInvitedSqlStart(client,args);

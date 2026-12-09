@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {MetadataStore} from '../../src/v2/store.mjs';
 import {createV2Server,PROJECT} from '../../src/v2/server.mjs';
 import {createFcIngress} from '../../src/v2/fc-ingress.mjs';
@@ -267,5 +267,72 @@ test('a task-only invited link can opt in to verified answer history after reope
   assert.deepEqual((await f.call(path,f.cookie)).body,old.body);
   f.store.update('agent',child.id,PROJECT,{clarification:{...child.clarification,digest:'0'.repeat(64)}});
   assert.equal((await f.call(path+include,f.cookie)).status,409);
+  assert.deepEqual(f.effects,[]);
+});
+
+test('the invited debug history binds two exact stored versions and limits failure details to registered checks',async t=>{
+  const f=await fixture(t,true),current=f.seed('holdings-t1'),taskId=current.task.id;
+  const path='/agent/tasks/'+taskId+'/chat-debug',sql='SELECT 1 AS incorrect_amount';
+  const revision=f.store.create('revision',PROJECT,{author:f.owner.id,contextId:current.task.contextId,source:'LIVE_MODEL',
+    sql,hash:createHash('sha256').update(sql).digest('hex')});
+  const validation={contractId:current.family.id,selectedPassed:false,passed:false,regressions:current.family.contextIds.map((contextId,n)=>({
+    contextId,passed:n!==0,issues:n===0?['total_assets 结果不符 PRIVATE_SENSITIVE_SAMPLE']:[],
+  }))};
+  const first=f.store.create('run',PROJECT,{agentTaskId:taskId,contextId:current.task.contextId,revisionId:revision.id,
+    revisionHash:revision.hash,mode:'DURABLE_REMOTE_SUBMISSION',isolation:'FUNCTION_PROCESS',status:'VALIDATION_FAILED',
+    engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,validationContractId:current.family.id,
+    validation,rows:[{private:'PRIVATE_SENSITIVE_SAMPLE'}],error:'PRIVATE_SENSITIVE_SAMPLE'});
+  const prepared={job:{jobId:first.id,projectId:PROJECT,body:JSON.stringify({requestId:first.id,context:{id:current.task.contextId},sql})}};
+  prepared.serialized=JSON.stringify(prepared.job);
+  f.store.update('run',first.id,PROJECT,{remoteSubmission:{prepared}});
+  const attempts=[{attempt:1,status:'VALIDATION_FAILED',revisionId:revision.id,runId:first.id,model:'stored-provider'},
+    {...current.task.attempts[0],attempt:2}];
+  const setAttempts=rows=>f.store.update('agent',taskId,PROJECT,{attempts:rows});
+  setAttempts(attempts);
+  const read=async()=>await f.call(path+'?request_id='+current.key,f.cookie);
+  const originalCounts=Object.fromEntries(['agent','revision','run','agent_wake','release'].map(k=>[k,f.store.list(k,PROJECT).length]));
+  const {status,body}=await read();assert.equal(status,200);assert.equal(body.readOnly,true);assert.equal(body.requestId,current.key);
+  assert.deepEqual(body.attempts.map(a=>[a.attempt,a.state,a.run.validation.state]),[[1,'RECORDED','FAILED'],[2,'RECORDED','PASSED']]);
+  assert.deepEqual(body.attempts.map(a=>[a.revision.sql,a.run.revisionId,a.run.revisionHash]),[
+    [sql,revision.id,revision.hash],[current.sql,current.revision.id,current.revision.hash],
+  ]);
+  assert.equal(body.attempts[0].run.validation.checks[0].passed,false);
+  assert.ok(body.attempts[0].run.validation.checks[0].fields.includes('total_assets'));
+  assert.deepEqual(body.attempts[0].run.validation.checks[0].issueKinds,['VALUE_MISMATCH']);
+  assert.doesNotMatch(JSON.stringify(body),/PRIVATE_SENSITIVE_SAMPLE|remoteSubmission|submittedBy|usedTokens|"rows"|"logs"|"error"/);
+  assert.deepEqual((await read()).body,body);
+  assert.equal((await f.call(path)).status,401);assert.equal((await f.call(path,f.other)).status,404);
+  assert.equal((await f.call(path+'?request_id='+randomUUID(),f.cookie)).status,404);
+  for(const query of ['?request_id=','?request_id=a&request_id=b','?include=anything','?actor_id=other'])
+    assert.equal((await f.call(path+query,f.cookie)).status,422);
+  assert.equal((await f.call(path,f.cookie,undefined,{'x-project-id':'foreign'})).status,403);
+  assert.equal((await f.call(path,f.cookie,undefined,{authorization:'Bearer synthetic'})).status,403);
+  assert.equal((await f.call(path,f.cookie,{})).status,403);
+  assert.deepEqual(Object.fromEntries(Object.keys(originalCounts).map(k=>[k,f.store.list(k,PROJECT).length])),originalCounts);
+  assert.deepEqual(f.effects,[]);
+
+  const unknown=attempt=>({attempt,state:'UNCONFIRMED',source:'UNCONFIRMED'});
+  f.store.update('run',first.id,PROJECT,{agentTaskId:randomUUID()});
+  assert.deepEqual((await read()).body.attempts[0],unknown(1));
+  f.store.update('run',first.id,PROJECT,{agentTaskId:taskId,remoteSubmission:{prepared:{...prepared,serialized:'{}'}}});
+  assert.deepEqual((await read()).body.attempts[0],unknown(1));
+  f.store.update('run',first.id,PROJECT,{remoteSubmission:{prepared},syncInput:{snapshotHash:'a'.repeat(64)}});
+  assert.deepEqual((await read()).body.attempts[0],unknown(1));
+  f.store.update('run',first.id,PROJECT,{syncInput:undefined});
+  f.store.update('revision',revision.id,PROJECT,{hash:'0'.repeat(64)});
+  assert.deepEqual((await read()).body.attempts[0],unknown(1));
+  f.store.update('revision',revision.id,PROJECT,{hash:revision.hash});
+  setAttempts([attempts[0],{...attempts[0],attempt:2}]);
+  assert.deepEqual((await read()).body.attempts,[unknown(1),unknown(2)]);
+  setAttempts([attempts[0],{...attempts[1],attempt:1}]);
+  assert.deepEqual((await read()).body.attempts,[unknown(1),unknown(2)]);
+  setAttempts([{...attempts[0],model:'synthetic-provider'},attempts[1]]);
+  const synthetic=(await read()).body.attempts[0];
+  assert.equal(synthetic.source,'TEST_HARNESS');assert.equal(synthetic.run.validation.state,'UNCONFIRMED');
+  setAttempts([{attempt:1,status:'REQUIREMENT_CLARIFICATION_REQUIRED',computationSkipped:true},{attempt:2,status:'MODEL_OUTCOME_UNKNOWN'}]);
+  assert.deepEqual((await read()).body.attempts,[{attempt:1,state:'NO_RUN',source:'STORED_METADATA'},unknown(2)]);
+  setAttempts([{attempt:1,status:'MODEL_IN_FLIGHT'}]);
+  f.store.update('agent',taskId,PROJECT,{stage:'MODEL_IN_FLIGHT',status:'RUNNING'});
+  assert.deepEqual((await read()).body.attempts,[{attempt:1,state:'PENDING',source:'STORED_METADATA'}]);
   assert.deepEqual(f.effects,[]);
 });
