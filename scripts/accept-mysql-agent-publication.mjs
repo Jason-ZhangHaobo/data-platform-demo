@@ -185,7 +185,11 @@ async function executeQueuedBatch(directory, artifactRoot, prepared) {
     assert.equal(result.testSqlValidation?.passed,true);
     assert.equal(result.testSqlValidation.sqlHash,sha256(payload.testSql));
     assert.equal(result.validation?.passed,true);
-    assert.deepEqual(result.validation.regressions.map(item=>({contextId:item.contextId,passed:item.passed})),validation.regressions);
+    // Spark checks the selected scenario first. Compare the entire registered
+    // family by identity, including its cardinality and each pass flag.
+    const byContext=(a,b)=>a.contextId.localeCompare(b.contextId);
+    assert.deepEqual(result.validation.regressions.map(({contextId,passed})=>({contextId,passed})).sort(byContext),
+      validation.regressions.toSorted(byContext));
     assert.deepEqual(result.rows,expectedCashChangeRows);
     const totalCents=result.rows.reduce((sum,row)=>sum+BigInt(row.total_assets.replace(".","")),0n);
     assert.equal(totalCents,325000n);
