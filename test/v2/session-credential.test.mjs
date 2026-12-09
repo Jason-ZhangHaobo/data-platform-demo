@@ -61,7 +61,10 @@ test('the remote CLI waits for anonymous readiness and submits a password only o
   const methods=[],waits=[];let saved,diagnostic;
   const baseUrl='https://example.invalid/api/v2',record=fixture(baseUrl);
   const code=await runSessionCli(['login','--email','engineer@example.invalid','--base-url',baseUrl,'--file',path],{},{
-    input:['SyntheticOnly!2026\n'],out:s=>saved=JSON.parse(s),error:s=>diagnostic=s,wait:async ms=>waits.push(ms),
+    input:{async *[Symbol.asyncIterator](){
+      assert.deepEqual(methods,['GET','GET']);
+      yield 'SyntheticOnly!2026\n';
+    }},out:s=>saved=JSON.parse(s),error:s=>diagnostic=s,wait:async ms=>waits.push(ms),
     fetchImpl:async(url,options)=>{
       methods.push(options.method);
       if(methods.length===1)return Response.json({code:'CLOUD_STARTUP_PENDING'},{status:503});
@@ -80,13 +83,29 @@ test('the remote CLI waits for anonymous readiness and submits a password only o
 
 test('failed anonymous readiness never submits a password or saves a session',async()=>{
   const path=join(mkdtempSync(join(tmpdir(),'shuduo-login-limited-')),'session.json');
-  const methods=[];let diagnostic='';
+  const methods=[];let diagnostic='',passwordReads=0;
   const code=await runSessionCli(['login','--email','pm@example.invalid','--base-url','https://example.invalid/api/v2','--file',path],{},{
-    input:['SyntheticOnly!2026'],out:()=>assert.fail('unexpected success'),error:s=>{diagnostic=s;},
+    input:{async *[Symbol.asyncIterator](){passwordReads++;yield 'SyntheticOnly!2026';}},
+    out:()=>assert.fail('unexpected success'),error:s=>{diagnostic=s;},
     fetchImpl:async(_url,options)=>{methods.push(options.method);return Response.json({message:'synthetic private response'},{status:429});},
   });
-  assert.equal(code,1);assert.deepEqual(methods,['GET']);assert.equal(existsSync(path),false);
+  assert.equal(code,1);assert.deepEqual(methods,['GET']);assert.equal(existsSync(path),false);assert.equal(passwordReads,0);
   assert.match(diagnostic,/限流.*尚未提交密码/);assert.doesNotMatch(diagnostic,/synthetic private response/i);
+});
+
+test('a long recovery returns instructions before the terminal is asked for a password',async()=>{
+  const path=join(mkdtempSync(join(tmpdir(),'shuduo-login-recovery-')),'session.json');
+  const methods=[],prompts=[];let diagnostic='';
+  const code=await runSessionCli(['login','--email','pm@example.invalid','--base-url','https://example.invalid/api/v2','--file',path],{},{
+    input:{isTTY:true},prompt:text=>prompts.push(text),error:text=>{diagnostic=text;},
+    fetchImpl:async(_url,options)=>{
+      methods.push(options.method);
+      return Response.json({code:'CLOUD_STARTUP_UNAVAILABLE'},{status:503,headers:{'retry-after':'120'}});
+    },
+  });
+  assert.equal(code,1);assert.deepEqual(methods,['GET']);assert.equal(existsSync(path),false);
+  assert.equal(prompts.length,1);assert.match(prompts[0],/正在确认登录服务/);
+  assert.match(diagnostic,/65 秒.*稍后重新运行登录命令/);
 });
 
 test('invalid success metadata never reaches CLI output, and unused sessions can be closed',async()=>{

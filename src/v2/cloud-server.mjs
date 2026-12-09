@@ -130,9 +130,12 @@ export function startCloudV2Listener(env = process.env, {
       const staticFile = path === "/v2" || path === "/v2/" || startupAsset.test(path);
       const catalog = path === "/api/v2/contexts";
       const publicOpeningRead = earlyRead && channel === "HTTP" && req.method === "GET" && (staticFile || catalog);
+      const client = req.headers["x-shuduo-client"];
       const startupIdentityRead = earlyRead && channel === "HTTP" && req.method === "GET" &&
-        req.url === startupIdentityPath && req.headers["x-shuduo-client"] === "workbench" &&
-        req.headers.authorization === undefined;
+        req.headers.authorization === undefined && (
+          (req.url === startupIdentityPath && client === "workbench") ||
+          (req.url === "/api/v2/auth/session" && client === "cli" && req.headers.cookie === undefined)
+        );
       // These responses contain only the shared shell, assets or built-in
       // fixtures. Session-bearing requests receive those same public bytes.
       if (!stopped && publicOpeningRead && req.headers.authorization === undefined) {
@@ -144,7 +147,7 @@ export function startCloudV2Listener(env = process.env, {
         return await serveV2Static(res, options.root ?? process.cwd(), path, req.headers["accept-encoding"], {started,phase:"opening"});
       }
       // Static browsing never polls MySQL. At most one new restoration is
-      // started by a workbench identity read or a returning FC event.
+      // started by an admitted identity read or a returning FC event.
       if (!stopped && !restoring && retryAt !== undefined && retryClock() >= retryAt &&
           (startupIdentityRead || channel === "EVENT")) void restore().catch(() => {});
       // Marked events and public reads carrying explicit authorization use
