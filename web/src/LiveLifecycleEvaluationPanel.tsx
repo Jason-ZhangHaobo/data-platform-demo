@@ -26,7 +26,15 @@ type EvaluationCase = {
   servicesUrl?: string;
   execution?: Execution;
 };
-type CloudCase = {caseId:string;status:string;stage?:string;
+type BusinessBatch = {
+  sequence:number; customers:number; totalAssets:string; holdingMarketValue:string; availableCash:string;
+  requestCount:number; consume:"PASSED"; revoked:"PASSED";
+};
+type BusinessOutcome = {status:"UNCONFIRMED"} | {
+  status:"VERIFIED"; basis:"EXPECTED_ROWS_MATCHED_TO_SAVED_RESPONSES"; currency:"CNY";
+  assetScope:"ALL_HOLDINGS_AND_AVAILABLE_CASH"|"STOCK_HOLDINGS_AND_AVAILABLE_CASH"; batches:BusinessBatch[];
+};
+type CloudCase = {caseId:string;status:string;stage?:string;businessOutcome?:BusinessOutcome;
   monitoringObservation?:{observedAt:string;batches:{status:string;stage?:string}[]};
   stageEvidence?:{
     outcome:string;executionEvidence:string;intervention:string;ownerAdvanceRecorded:boolean;
@@ -49,6 +57,7 @@ type Overview = {
     directAutonomousCompletionRate:number|null; targetRequired:number; targetRate:number; nextCaseId:string|null;
     directAutonomousProgress:{settled:number;unconfirmedCompleted:number;additionalRequired:number;highestPossible:number;reachable:boolean};
     publicationAttachmentCheck?:{caseId:string;maxBytes:number};
+    businessEvidenceStatus?:"UNCONFIRMED";
     cases:CloudCase[];
   };
 };
@@ -172,18 +181,60 @@ function PublicationAttachmentCheck({api,caseId,maxBytes}:{api:Api;caseId:string
   </section>;
 }
 
-function InvitedStageEvidence({cases,nextCaseId,label}:{cases:CloudCase[];nextCaseId:string|null;label:(id:string)=>string}){
+const fixedMoney = (value:unknown):value is string =>
+  typeof value==="string" && /^-?(?:0|[1-9]\d{0,21})\.\d{2}$/.test(value);
+const cents = (value:string) => BigInt(value.replace(".",""));
+function displayMoney(value:string) {
+  const [whole,fraction]=value.split(".");
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g,",")+"."+fraction;
+}
+
+function BatchBusinessOutcome({row}:{row:CloudCase}) {
+  const outcome=row.businessOutcome;
+  if(!outcome)return null;
+  if(row.status!=="CLOUD_CHAIN_VERIFIED" || outcome.status!=="VERIFIED" ||
+    outcome.basis!=="EXPECTED_ROWS_MATCHED_TO_SAVED_RESPONSES" || outcome.currency!=="CNY" ||
+    !["ALL_HOLDINGS_AND_AVAILABLE_CASH","STOCK_HOLDINGS_AND_AVAILABLE_CASH"].includes(outcome.assetScope) ||
+    !Array.isArray(outcome.batches) || outcome.batches.length!==2 ||
+    !outcome.batches.every((b,index)=>b?.sequence===index+1 && Number.isSafeInteger(b.customers) && b.customers>0 &&
+      Number.isSafeInteger(b.requestCount) && b.requestCount>0 && b.consume==="PASSED" && b.revoked==="PASSED" &&
+      fixedMoney(b.totalAssets) && fixedMoney(b.holdingMarketValue) && fixedMoney(b.availableCash) &&
+      cents(b.totalAssets)===cents(b.holdingMarketValue)+cents(b.availableCash))) {
+    return <p role="status">两批业务回执待核对。</p>;
+  }
+  const batches=outcome.batches, stocks=outcome.assetScope==="STOCK_HOLDINGS_AND_AVAILABLE_CASH";
+  const values=(title:string,cell:(batch:BusinessBatch)=>string|number)=><tr>
+    <th scope="row">{title}</th>{batches.map(batch=><td key={batch.sequence}>{cell(batch)}</td>)}</tr>;
+  return <section aria-label="两批业务结果">
+    <h5>两批业务结果</h5>
+    <p>{stocks?"股票":"全品类"}持仓与可用现金。表中金额来自逐户验收预期，已与保存的接口应答摘要核对，单位为人民币元。</p>
+    <div className="ops-live-table-v2 ops-business-batches"><table aria-label="两批金额与消费核验"><thead>
+      <tr><th scope="col">核对项目</th>{batches.map(batch=><th key={batch.sequence} scope="col">第 {batch.sequence} 批</th>)}</tr>
+    </thead><tbody>
+      {values("覆盖客户（户）",b=>b.customers)}
+      {values(stocks?"口径内资产合计":"客户总资产合计",b=>displayMoney(b.totalAssets))}
+      {values(stocks?"股票持仓市值":"持仓市值",b=>displayMoney(b.holdingMarketValue))}
+      {values("可用现金",b=>displayMoney(b.availableCash))}
+      {values("验收请求（次）",b=>b.requestCount)}
+      {values("DAPI／XAPI 授权消费",()=>"通过")}
+      {values("应用撤销后调用",()=>"已拒绝")}
+    </tbody></table></div>
+  </section>;
+}
+
+export function InvitedStageEvidence({cases,nextCaseId,label}:{cases:CloudCase[];nextCaseId:string|null;label:(id:string)=>string}){
   const [picked,setPicked]=useState<string>();
-  const available=cases.filter(row=>row.stageEvidence);
+  const available=cases.filter(row=>row.stageEvidence || row.businessOutcome);
   const row=available.find(item=>item.caseId===picked)??available.find(item=>item.caseId===nextCaseId)??available[0];
   const evidence=row?.stageEvidence;
-  if(!evidence)return null;
-  const matched=evidence.stages.filter(stage=>stage.matched).length;
+  if(!row)return null;
+  const matched=evidence?.stages.filter(stage=>stage.matched).length;
   return <section className="ops-stage-evidence-v2" aria-label="正式自主执行证据">
     <div><h5>各阶段执行来源</h5><label>正式案例<select value={row.caseId} onChange={event=>setPicked(event.target.value)}>
       {available.map(item=><option key={item.caseId} value={item.caseId}>{label(item.caseId)}</option>)}
     </select></label></div>
-    <p><strong>{cloudAutonomousOutcome[evidence.outcome]??"自主结果待核对"}</strong> · <span><b className="ops-stage-count-v2">{matched} / {evidence.stages.length}</b> 个阶段符合来源要求</span></p>
+    <BatchBusinessOutcome row={row}/>
+    {evidence&&<><p><strong>{cloudAutonomousOutcome[evidence.outcome]??"自主结果待核对"}</strong> · <span><b className="ops-stage-count-v2">{matched} / {evidence.stages.length}</b> 个阶段符合来源要求</span></p>
     <ul className="ops-stage-grid-v2" aria-label="八阶段来源核对">
       {evidence.stages.map(stage=><li key={stage.phase}>
         <strong>{cloudPhaseLabel[stage.phase]??"原阶段"}</strong>
@@ -198,7 +249,7 @@ function InvitedStageEvidence({cases,nextCaseId,label}:{cases:CloudCase[];nextCa
       {evidence.ownerAdvanceRecorded&&" · 已记录任务所属人推进"}
       {evidence.executionEvidence==="TEST_HARNESS"&&" · 测试记录"}
       {evidence.executionEvidence==="UNCONFIRMED"&&" · 记录来源待核对"}
-    </p>
+    </p></>}
   </section>;
 }
 
@@ -235,8 +286,9 @@ function InvitedCloudReceipts({overview,api}:{overview:Overview;api:Api}) {
     </p>}
     {next&&cloud.publicationAttachmentCheck?.caseId===next.caseId&&
       <PublicationAttachmentCheck key={next.caseId} api={api} {...cloud.publicationAttachmentCheck}/>}
-    {cloud.cases.some(row=>row.stageEvidence)&&<details>
-      <summary>查看各阶段自主执行证据</summary>
+    {cloud.businessEvidenceStatus==="UNCONFIRMED"&&<p role="status">已配置的批次业务回执清单待核对。</p>}
+    {cloud.cases.some(row=>row.stageEvidence || row.businessOutcome)&&<details>
+      <summary>查看各阶段自主执行证据{cloud.cases.some(row=>row.businessOutcome)&&"与两批业务结果"}</summary>
       <InvitedStageEvidence cases={cloud.cases} nextCaseId={cloud.nextCaseId} label={label}/>
     </details>}
     <details><summary>查看 {cloud.caseCount} 例正式回执状态</summary><div className="ops-live-table-v2">

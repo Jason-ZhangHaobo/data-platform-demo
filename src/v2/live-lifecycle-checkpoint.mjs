@@ -32,13 +32,13 @@ export function directory(path, create=false) {
   if (stat.isSymbolicLink() || !stat.isDirectory()) stop("评测目录不允许符号链接或非目录路径");
 }
 
-export function readCheckpoint(path, {privateFile=false} = {}) {
+export function readCheckpoint(path, {privateFile=false,maxBytes=8*1024*1024} = {}) {
   let fd;
   try {
     if (privateFile && !isAbsolute(path)) stop("原评测检查点须使用受保护的绝对路径");
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > 8 * 1024 * 1024) stop("原检查点不是受支持的有界文件");
+    if (!stat.isFile() || stat.size > maxBytes) stop("原检查点不是受支持的有界文件");
     if (privateFile && ((stat.mode & 0o777) !== 0o600 || stat.nlink !== 1 ||
         (process.getuid && stat.uid !== process.getuid()))) stop("原评测检查点须为当前用户所有的 0600 单链接文件");
     const text = readFileSync(fd, "utf8");

@@ -123,6 +123,16 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   assert.equal(stageEvidence.stages.length,8);
   assert.deepEqual(stageEvidence.stages.at(-1),{phase:"authorizedConsumption",origin:"MATCHED_RESULTS_CALLER_UNCONFIRMED",matched:false});
   assert.deepEqual(official.cases.find(candidate=>candidate.caseId===child.id),{caseId:child.id,status:"SOURCE_VERIFIED"});
+  assert.equal(official.cases[0].businessOutcome,undefined);
+  write(manifest,{checkpoint,completionPath,businessEvidence:[{caseId:item.caseId,batches:[]}]});
+  const badBusiness=await invitedCloudEvaluationOverview(manifest);
+  assert.equal(badBusiness.verifiedCaseCount,official.verifiedCaseCount);
+  assert.deepEqual(badBusiness.cases[0].businessOutcome,{status:"UNCONFIRMED"});
+  write(manifest,{checkpoint,completionPath,businessEvidence:[{caseId:"unknown",batches:[]}]});
+  const badIndex=await invitedCloudEvaluationOverview(manifest);
+  assert.equal(badIndex.businessEvidenceStatus,"UNCONFIRMED");
+  assert.equal(badIndex.verifiedCaseCount,official.verifiedCaseCount);
+  write(manifest,{checkpoint,completionPath});
   const projection=JSON.stringify(official);
   for(const privateValue of [actorId,state.origin,checkpoint,item.taskId,item.code.revisionId,item.code.runId,publication.id,
     publication.packageDigest,publication.approvalId,receipt.completionDigest])

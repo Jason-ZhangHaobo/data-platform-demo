@@ -1,23 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {mkdtempSync,writeFileSync,rmSync,chmodSync} from "node:fs";
+import {join} from "node:path";
+import {tmpdir} from "node:os";
+import {readInvitedCaseBusiness} from "../../src/v2/invited-case-business.mjs";
+import {getContext,validationFamilyForContext} from "../../src/v2/context.mjs";
 import { bindExternalConsumption } from "../../src/v2/external-consumption-binding.mjs";
 import { consumerCanonical, consumerDigest, consumerV2PlanEvidence, consumerDenialCodes, consumerDenialEvidence,consumerCredentialProof,consumerWireQueryDigest } from "../../src/v2/consumer-source.mjs";
 
 // Synthetic in-memory report documents only. MATCHED means consistent documents,
 // never actual network/model/Spark execution or verified external environment.
 const hash = value => consumerDigest(consumerCanonical(value));
-function fixture({ scope = "PRIVATE_CLOUD_TEST", sourceKind = "AGENT", twoGranted = false, standalone=false } = {}) {
+function fixture({ scope = "PRIVATE_CLOUD_TEST", sourceKind = "AGENT", twoGranted = false, standalone=false, businessSource, businessRows } = {}) {
   const source = { schema: "shuduo-service-consumer-source/v1", scope, sourceKind, taskId: "synthetic-task", revisionId: "synthetic-revision",
     revisionHash: consumerDigest("synthetic SQL"), developmentRunId: "synthetic-development", contextId: "holdings-t1",
     validationContractId: "securities-assets-five-fixtures-2026-09-14", packageDigest: consumerDigest("synthetic package"),
     releaseId: "synthetic-release", sourceReleaseRunId: "synthetic-published-batch" };
+  Object.assign(source,businessSource);
   if(standalone){delete source.taskId;Object.assign(source,{schema:'shuduo-service-consumer-source/v2',manualDeliveryTaskId:'synthetic-manual-delivery',sourceAttribution:'ENGINEER_AUTHORED',agentIndependentE2E:false});}
   const plan = { protocol: "SERVICE_CONSUMER_V2", authorized: true, source,
     origin: scope === "LOCAL_TEST_ONLY" ? "http://127.0.0.1:34567" : "https://consumer.example.invalid",
     approvedOrigin: scope === "LOCAL_TEST_ONLY" ? "http://127.0.0.1:34567" : "https://consumer.example.invalid",
     testOnly: scope === "LOCAL_TEST_ONLY", startedAt: "2026-11-05T00:00:00.000Z", deadline: "2026-11-05T02:00:00.000Z",
     timeoutMs: 5000, maxRequests: twoGranted ? 20 : 17, reportFile: "/private/synthetic-report.json",
-    expectedRows: [
+    expectedRows: businessRows ?? [
       { client_id: "CLIENT-001", holding_market_value: "1500.00", available_cash: "300.00", total_assets: "1800.00", security_count: 2 },
       { client_id: "CLIENT-002", holding_market_value: "750.00", available_cash: "200.00", total_assets: "950.00", security_count: 1 },
     ],
@@ -225,4 +231,52 @@ test("manual/local consistency never upgrades native external acceptance and leg
 test('standalone manual report identity binds without inventing an Agent or upgrading authored work',()=>{
  const input=fixture({sourceKind:'MANUAL',standalone:true}),result=bindExternalConsumption(input);assert.equal(result.status,'MATCHED_ONLY');assert.equal(result.eligibleForExternalAcceptance,false);assert.equal(result.source.taskId,undefined);assert.equal(result.source.manualDeliveryTaskId,'synthetic-manual-delivery');assert.equal(result.source.sourceAttribution,'ENGINEER_AUTHORED');assert.equal(result.externalSystemVerified,false);assert.equal(result.agentIndependentE2E,false);
  for(const mutate of[x=>{x.taskEvidence.taskId='synthetic-manual-delivery';},x=>{x.taskEvidence.sourceAttribution='ENGINEER_ASSISTED';},x=>{x.taskEvidence.manualDeliveryTaskId='wrong-manual';},x=>{x.plan.source.taskId='forged-agent';}]){const bad=structuredClone(input);mutate(bad);notCandidate(bad);}
+});
+
+test("two matched consumption reports expose only case-bound aggregates and independently verified request counts", async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"shuduo-business-evidence-"));
+  t.after(()=>rmSync(dir,{force:true,recursive:true}));
+  const save=(path,value)=>writeFileSync(path,JSON.stringify(value),{mode:0o600});
+  for (const [contextId,assetScope,expectedTotal,expectedHoldings] of [
+    ["holdings-t1","ALL_HOLDINGS_AND_AVAILABLE_CASH","2750.00","2250.00"],
+    ["stock-cash-t1","STOCK_HOLDINGS_AND_AVAILABLE_CASH","2250.00","1750.00"],
+  ]) {
+    const caseId="v3-fresh--"+contextId, batchIds=["saved-batch-001","saved-batch-002"];
+    const {expected}=getContext(contextId), files=[],consumption={},batchDocs=[];
+    for (const batchId of batchIds) {
+      const docs=fixture({businessSource:{contextId,sourceReleaseRunId:batchId,validationContractId:validationFamilyForContext(contextId).id},businessRows:expected});
+      const {plan,report}=docs;
+      const file={planPath:join(dir,batchId+"-plan.json"),reportPath:join(dir,batchId+"-report.json")};
+      save(file.planPath,plan);save(file.reportPath,report);
+      const proof={status:"MATCHED",batchId,planDigest:hash(plan),reportDigest:hash(report),sourceDigest:report.sourceDigest};
+      for (const [type,prefix] of [["DAPI","dapi"],["XAPI","xapi"]]) {
+        const original=report.requests.find(row=>row.type===type&&row.statusCode===200);
+        proof[prefix+"CallIdDigest"]=original.callIdDigest;proof[prefix+"RowsDigest"]=original.rowsDigest;
+      }
+      consumption[batchId]=proof;files.push(file);batchDocs.push(docs);
+    }
+    const source=batchDocs[0].plan.source, item={caseId,taskId:source.taskId,
+      code:{contextId,revisionId:source.revisionId,revisionHash:source.revisionHash,runId:source.developmentRunId},
+      actions:{publication:{id:source.releaseId,batchIds,packageDigest:source.packageDigest}},consumption};
+    const shown=[{caseId,status:"CLOUD_CHAIN_VERIFIED"}],index=[{caseId,batches:files}];
+    const records={fullPlan:{selectedCases:[{id:caseId,contextId}]}, entries:[{item,completion:{scope:"INVITED_CLOUD_MATCHED"},
+      checkpoint:{state:{origin:batchDocs[0].plan.origin}}}]};
+    const project=()=>readInvitedCaseBusiness(index,records,shown).outcomes.get(caseId);
+    const denied={status:"UNCONFIRMED"};
+    const row={customers:2,totalAssets:expectedTotal,holdingMarketValue:expectedHoldings,availableCash:"500.00",
+      requestCount:17,consume:"PASSED",revoked:"PASSED"};
+    assert.deepEqual(project(),{status:"VERIFIED",basis:"EXPECTED_ROWS_MATCHED_TO_SAVED_RESPONSES",currency:"CNY",assetScope,
+      batches:[{sequence:1,...row},{sequence:2,...row}]});
+    files.reverse();assert.deepEqual(project(),denied);files.reverse();
+    chmodSync(files[1].reportPath,0o644);assert.deepEqual(project(),denied);chmodSync(files[1].reportPath,0o600);
+    const report=batchDocs[1].report, proof=consumption[batchIds[1]];
+    const success=report.requests.find(r=>r.type==="DAPI" && r.statusCode===200);
+    const originalDigest=success.responseDigest;
+    success.responseDigest=hash("changed synthetic response");proof.reportDigest=hash(report);save(files[1].reportPath,report);
+    assert.deepEqual(project(),denied);
+    success.responseDigest=originalDigest;report.requests.at(-1).statusCode=200;proof.reportDigest=hash(report);save(files[1].reportPath,report);
+    assert.deepEqual(project(),denied);
+    assert.deepEqual(readInvitedCaseBusiness([...index,...index],records,shown),{invalidIndex:true});
+    assert.deepEqual(readInvitedCaseBusiness([{caseId:"unknown",batches:files}],records,shown),{invalidIndex:true});
+  }
 });
