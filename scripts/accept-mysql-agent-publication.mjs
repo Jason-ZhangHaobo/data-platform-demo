@@ -36,7 +36,12 @@ const queueConfig = {
   jobPrefix: SPARK_QUEUE_PREFIXES.jobs, resultPrefix: SPARK_QUEUE_PREFIXES.results,
   cancellationPrefix: SPARK_QUEUE_PREFIXES.cancellations, timeoutMs: 180000, pollMs: 1000,
 };
-const context = getContext("holdings-t1"), validationContexts = contextIds.map(id => getContext(id));
+const context = getContext("cash-change"), validationContexts = contextIds.map(id => getContext(id));
+// Expected cash is independently frozen for this case. Holdings stay unchanged.
+const expectedCashChangeRows = [
+  {client_id:"CLIENT-001",holding_market_value:"1500.00",available_cash:"800.00",total_assets:"2300.00",security_count:2},
+  {client_id:"CLIENT-002",holding_market_value:"750.00",available_cash:"200.00",total_assets:"950.00",security_count:1},
+];
 const validation = { passed: true, contractId: validationContractId,
   regressions: contextIds.map(contextId => ({ contextId, passed: true })) };
 
@@ -89,7 +94,7 @@ async function seedReviewSource(env, artifacts, queueDirectory, now) {
     auth.bootstrapAdmin({email:otherEmail,password:fixturePassword,displayName:"虚构其他审核人"});
     const agent=store.create("agent",PROJECT,{submittedBy:owner.id,status:"SUCCEEDED",executionMode:"DURABLE_SQL_AGENT_V1",
       language:"SPARK_SQL",mode:"LIVE_MODEL",contextId:context.id,usedTokens:100,
-      sql:referenceSql,message:"使用虚构的证券数据核对客户持仓、现金和资产。"});
+      sql:referenceSql,message:"核对现金变更后两个虚构客户的持仓、可用现金和总资产。"});
     const revision=store.create("revision",PROJECT,{contextId:context.id,author:owner.id,source:"LIVE_MODEL",
       sql:referenceSql,hash:sha256(referenceSql)});
     const run=store.create("run",PROJECT,{agentTaskId:agent.id,revisionId:revision.id,revisionHash:revision.hash,contextId:context.id,
@@ -130,18 +135,6 @@ function queueEvent(key, when) {
     eventName:"ObjectCreated:PutObject",eventSource:"acs:oss",eventVersion:"1.0",region:"cn-hangzhou",eventTime:new Date(when).toISOString(),
     oss:{bucket:{name:eventBucket,ownerIdentity:eventAccount},object:{key}},
   }]};
-}
-
-async function completeFixtureResult(directory, batch, when) {
-  const prepared=batch.remoteSubmission.prepared, jobFile=queueFile(directory,prepared.jobKey);
-  assert.equal(await readFile(jobFile,"utf8"),prepared.serialized);
-  const input=JSON.parse(prepared.job.body);
-  assert.equal(input.context.id,context.id);
-  const result={status:"SUCCEEDED",engine:"Apache Spark",engineVersion:"3.5.9",mainSqlExecuted:true,durationMs:20,
-    validation,rows:context.expected,testSqlValidation:{passed:true,sqlHash:sha256(input.testSql)},
-    queueJobDigest:sha256(prepared.serialized),log:"Isolated CI uses a signed fictional Worker result."};
-  await writeFile(queueFile(directory,prepared.resultKey),JSON.stringify(createQueuedSparkResult(prepared.job,result,queueConfig,when)),
-    {flag:"wx",mode:0o600});
 }
 
 async function executeQueuedBatch(directory, artifactRoot, prepared) {
@@ -192,28 +185,33 @@ async function executeQueuedBatch(directory, artifactRoot, prepared) {
     assert.equal(result.testSqlValidation?.passed,true);
     assert.equal(result.testSqlValidation.sqlHash,sha256(payload.testSql));
     assert.equal(result.validation?.passed,true);
-    assert.deepEqual(result.validation.regressions.map(item=>({contextId:item.contextId,passed:item.passed})),validation.regressions);
-    assert.deepEqual(result.rows,context.expected);
+    // Spark checks the selected scenario first. Compare the entire registered
+    // family by identity, including its cardinality and each pass flag.
+    const byContext=(a,b)=>a.contextId.localeCompare(b.contextId);
+    assert.deepEqual(result.validation.regressions.map(({contextId,passed})=>({contextId,passed})).sort(byContext),
+      validation.regressions.toSorted(byContext));
+    assert.deepEqual(result.rows,expectedCashChangeRows);
+    const totalCents=result.rows.reduce((sum,row)=>sum+BigInt(row.total_assets.replace(".","")),0n);
+    assert.equal(totalCents,325000n);
     await invoke();
     assert.equal(executions,1);
     assert.equal(await transport.read(prepared.resultKey),signed);
-    return result;
+    return {result,executions,completedAt:Date.parse(envelope.completedAt)};
   }finally{
     worker.server.closeAllConnections();
     await new Promise(resolve=>worker.server.close(resolve));
   }
 }
 
-async function consumeRecoveredBatch({root,boot,call,owner,other,release,batchIds,after}) {
-  const sourceReleaseRunId=batchIds[1];
-  const holdingsSpec={name:"虚构恢复持仓",slug:"recovered-holdings",fields:["client_id","holding_market_value","security_count"],
+async function consumeRecoveredBatch({root,boot,call,owner,other,release,sourceReleaseRunId,otherBatchId,sequence,after}) {
+  const holdingsSpec={name:`虚构恢复持仓第${sequence}批`,slug:`recovered-holdings-${sequence}`,fields:["client_id","holding_market_value","security_count"],
     timeoutMs:3000,rateLimitPerMinute:12};
-  const cashSpec={name:"虚构恢复现金",slug:"recovered-cash",fields:["client_id","available_cash","total_assets"],
+  const cashSpec={name:`虚构恢复现金第${sequence}批`,slug:`recovered-cash-${sequence}`,fields:["client_id","available_cash","total_assets"],
     timeoutMs:3000,rateLimitPerMinute:12};
-  const xapiSpec={name:"虚构恢复客户资产",slug:"recovered-combined",timeoutMs:3000,rateLimitPerMinute:6,
+  const xapiSpec={name:`虚构恢复客户资产第${sequence}批`,slug:`recovered-combined-${sequence}`,timeoutMs:3000,rateLimitPerMinute:6,
     steps:[{alias:"holdings",dapiSlug:holdingsSpec.slug},{alias:"cash",dapiSlug:cashSpec.slug}]};
   const servicePlan={taskId:release.sourceAgentTaskId,packageDigest:release.packageDigest,sourceReleaseRunId,
-    dapis:[holdingsSpec,cashSpec],xapi:xapiSpec,applicationName:"虚构恢复批次验收应用"};
+    dapis:[holdingsSpec,cashSpec],xapi:xapiSpec,applicationName:`虚构恢复第${sequence}批验收应用`};
   const wallAt=Date.now(), at=Math.max(wallAt,after), base=await boot(at,{servicePlan});
   const write=async(path,body,status=200,headers=owner)=>
     (await call(path,status,{headers,body,key:randomUUID()})).value;
@@ -225,7 +223,7 @@ async function consumeRecoveredBatch({root,boot,call,owner,other,release,batchId
   assert.equal(development.agentDevelopment.publishAvailable,false);
   const dapiRoute="/data-services/dapis",dapiBody={...holdingsSpec,sourceReleaseRunId};
   assert.equal((await write(dapiRoute,dapiBody,403,other)).code,"PUBLIC_SERVICE_CLOSED");
-  assert.equal((await write(dapiRoute,{...dapiBody,sourceReleaseRunId:batchIds[0]},403)).code,"PUBLIC_SERVICE_TARGET_MISMATCH");
+  assert.equal((await write(dapiRoute,{...dapiBody,sourceReleaseRunId:otherBatchId},403)).code,"PUBLIC_SERVICE_TARGET_MISMATCH");
   const publish=async(route,body)=>{
     const draft=await write(route,body,201);
     const path=route+"/"+draft.id;
@@ -250,7 +248,7 @@ async function consumeRecoveredBatch({root,boot,call,owner,other,release,batchId
   const planFile=join(root,"consumer-plan.json"),tokenFile=join(root,"consumer-token"),reportFile=join(root,"consumer-report.json");
   const plan={protocol:"SERVICE_CONSUMER_V2",authorized:true,testOnly:true,privateFixture:true,origin:base,approvedOrigin:base,
     startedAt:new Date(wallAt-1000).toISOString(),deadline:new Date(wallAt+60000).toISOString(),timeoutMs:5000,maxRequests:15,reportFile,
-    expectedRows:context.expected,source,
+    expectedRows:expectedCashChangeRows,source,
     dapis:[{...holdings,alias:"holdings",fields:holdingsSpec.fields,granted:true},{...cash,alias:"cash",fields:cashSpec.fields,granted:false}],
     xapi,ungranted:{type:"DAPI",slug:cash.slug},rateLimit:{serviceId:xapi.id,perMinute:6}};
   const revokePath="/data-services/applications/"+application.id+"/revoke";
@@ -274,7 +272,8 @@ async function consumeRecoveredBatch({root,boot,call,owner,other,release,batchId
       release_id:source.releaseId,release_batch_id:sourceReleaseRunId,call_id_digest:receipt.callIdDigest});
     return {path:"/data-services/task-evidence?"+params,type,versionId:receipt.versionId,digest:receipt.callIdDigest};
   });
-  return {applicationId:application.id,source,calls,requestCount:report.requestCount,resumeAt:at+Date.now()-wallAt+1000};
+  return {applicationId:application.id,source,calls,versionIds:[holdings.versionId,cash.versionId,xapi.versionId],
+    requestCount:report.requestCount,resumeAt:at+Date.now()-wallAt+1000};
 }
 
 export async function verifyMysqlAgentPublication() {
@@ -405,13 +404,15 @@ export async function verifyMysqlAgentPublication() {
     const first=claimed.release_run.find(item=>item.id===batchIds[0]);
     assert.equal(first.status,"RUNNING");
     assert.equal((await createdJobs()).length,1);
-    await boot(initial+62000);
-    await completeFixtureResult(queueDirectory,first,initial+62000);
+    const firstPrepared=first.remoteSubmission.prepared;
+    const firstWorker=await executeQueuedBatch(queueDirectory,root,firstPrepared);
+    const secondAt=Math.max(initial+62000,firstWorker.completedAt);
+    await boot(secondAt);
     assert.equal((await read(original)).runs[0].status,"RUNNING","Read-only receipt must not settle a Worker result");
     await invoke(firstEvent);
     assert.equal((await createdJobs()).length,1);
     assert.equal((await read(original)).runs[0].status,"SUCCEEDED");
-    const secondEvent=timerEvent(release.id,initial+62000,2);
+    const secondEvent=timerEvent(release.id,secondAt,2);
     await invoke(secondEvent);
     const second=(await records("release_run")).release_run.find(item=>item.id===batchIds[1]);
     assert.equal(second.status,"RUNNING");
@@ -437,7 +438,7 @@ export async function verifyMysqlAgentPublication() {
     await unlink(secondResultFile);
     assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeResult);
     assert.equal((await read(original)).runs[1].status,"RUNNING");
-    const sparkResult=await executeQueuedBatch(queueDirectory,root,secondPrepared);
+    const secondWorker=await executeQueuedBatch(queueDirectory,root,secondPrepared);
     assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeResult,"Worker output alone must not submit another batch");
     assert.equal((await invoke(originalResultEvent)).value.state,"RELEASE_BATCH_SETTLED");
     const settledRevision=(await inspector.load(PROJECT)).revision;
@@ -460,44 +461,64 @@ export async function verifyMysqlAgentPublication() {
     assert.equal(committed.agent.length,1);assert.equal(committed.run.length,1);assert.equal(committed.delivery_verification.length,1);
     assert.equal(committed.release.length,1);assert.equal(committed.delivery_review.length,1);
     assert.equal(committed.release_approval.length,1);assert.equal(committed.monitor_event.length,2);
-    assert.deepEqual(committed.release_run.map(item=>item.rows),[context.expected,context.expected]);
-    const recovered=committed.release_run.find(item=>item.id===second.id);
-    assert.equal(recovered.engineVersion,sparkResult.engineVersion);
-    assert.equal(recovered.durationMs,sparkResult.durationMs);
-    assert.deepEqual(recovered.validation,sparkResult.validation);
+    assert.deepEqual(committed.release_run.map(item=>item.rows),[expectedCashChangeRows,expectedCashChangeRows]);
+    const workers=[firstWorker,secondWorker];
+    for (const [index,worker] of workers.entries()) {
+      const recovered=committed.release_run.find(item=>item.id===batchIds[index]);
+      assert.equal(recovered.engineVersion,worker.result.engineVersion);
+      assert.equal(recovered.durationMs,worker.result.durationMs);
+      assert.deepEqual(recovered.validation,worker.result.validation);
+      assert.deepEqual(recovered.testSqlValidation,worker.result.testSqlValidation);
+    }
     assert.equal((await createdJobs()).length,2);
-    assert.deepEqual((await readdir(queueDirectory)).sort(),[
-      ...[first.remoteSubmission.prepared,secondPrepared].flatMap(item=>[item.jobKey,item.resultKey]),
-      secondPrepared.resultKey.replace(/\.json$/,".claim"),
-    ].map(key=>queueFile("",key)).sort(),"Expected two jobs, two results and the one actual Worker claim");
-    const consumption=await consumeRecoveredBatch({root,boot,call,owner,other,release,batchIds,after:lateAt+1000});
-    await boot(consumption.resumeAt,{readOnly:true});
+    const objectKeys=[firstPrepared,secondPrepared].flatMap(item=>[item.jobKey,item.resultKey,item.resultKey.replace(/\.json$/,".claim")]);
+    assert.deepEqual((await readdir(queueDirectory)).sort(),objectKeys.map(key=>queueFile("",key)).sort(),
+      "Expected two original jobs, two signed results and two actual Worker claims");
+    const consumptions=[];
+    let after=lateAt+1000;
+    for(const [index,batchId] of batchIds.entries()){
+      const sequence=index+1, consumerRoot=join(root,`consumer-batch-${sequence}`);
+      await mkdir(consumerRoot,{mode:0o700});
+      const observed=await consumeRecoveredBatch({root:consumerRoot,boot,call,owner,other,release,
+        sourceReleaseRunId:batchId,otherBatchId:batchIds[1-index],sequence,after});
+      await boot(observed.resumeAt,{readOnly:true});
+      assert.equal((await read("/auth/session")).readOnly,true);
+      const closed=await records("service_app");
+      assert.equal(closed.service_app.find(app=>app.id===observed.applicationId)?.status,"REVOKED");
+      consumptions.push(observed);
+      after=observed.resumeAt+1;
+    }
     const revisionBeforeReadOnly=(await inspector.load(PROJECT)).revision;
     assert.deepEqual(await read(original),final);
     assert.deepEqual(await read(historyPath),savedHistory);
     await read(original,403,other);
     await read(original,401,{});
     assert.equal((await call(path,403,{body:{...body,approvalId:approved.approvalId},headers:owner,key:requestId})).value.code,"PUBLIC_READ_ONLY");
-    for(const record of consumption.calls){
-      const receipt=await read(record.path);
-      assert.equal(receipt.sourceReleaseRunId,second.id);
-      assert.equal(receipt.services.length,1);
-      const entry=receipt.services[0],savedCall=entry.call;
-      assert.equal(entry.status,"VERIFIED",entry.code);
-      assert.equal(entry.serviceType,record.type);
-      assert.equal(entry.versionId,record.versionId);
-      assert.deepEqual(entry.source,consumption.source);
-      assert.equal(sha256(savedCall.callId),record.digest);
-      assert.equal(savedCall.applicationId,consumption.applicationId);
-      assert.equal(savedCall.applicationStatus,"REVOKED");
-      assert.equal(savedCall.attribution.channel,"BEARER_HTTP");
-      await read(record.path,403,other);
-      await read(record.path,401,{});
+    for(const [index,consumption] of consumptions.entries()){
+      for(const record of consumption.calls){
+        const receipt=await read(record.path);
+        assert.equal(receipt.sourceReleaseRunId,batchIds[index]);
+        assert.equal(receipt.services.length,1);
+        const entry=receipt.services[0],savedCall=entry.call;
+        assert.equal(entry.status,"VERIFIED",entry.code);
+        assert.equal(entry.serviceType,record.type);
+        assert.equal(entry.versionId,record.versionId);
+        assert.deepEqual(entry.source,consumption.source);
+        assert.equal(sha256(savedCall.callId),record.digest);
+        assert.equal(savedCall.applicationId,consumption.applicationId);
+        assert.equal(savedCall.applicationStatus,"REVOKED");
+        assert.equal(savedCall.attribution.channel,"BEARER_HTTP");
+        await read(record.path,403,other);
+        await read(record.path,401,{});
+      }
     }
     const applicationRecords=await records("service_app","data_service_version");
-    assert.equal(applicationRecords.service_app.length,1);
-    assert.equal(applicationRecords.service_app[0].status,"REVOKED");
-    assert.equal(applicationRecords.data_service_version.length,3);
+    assert.equal(new Set(consumptions.map(item=>item.applicationId)).size,2);
+    assert.deepEqual(applicationRecords.service_app.map(app=>app.id).sort(),consumptions.map(item=>item.applicationId).sort());
+    assert.ok(applicationRecords.service_app.every(app=>app.status==="REVOKED"));
+    const versions=consumptions.flatMap(item=>item.versionIds);
+    assert.equal(new Set(versions).size,6);
+    assert.deepEqual(applicationRecords.data_service_version.map(item=>item.id).sort(),versions.sort());
     assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeReadOnly);
     assert.equal((await createdJobs()).length,2);
     const client={request:path=>read(path)};
@@ -515,9 +536,13 @@ export async function verifyMysqlAgentPublication() {
       originalReviewCount:1,originalReleaseCount:1,monitorEvents:2,queueJobs:2,readOnlyOwnerReceipt:true,
       cliMcpReceiptMatch:true,lateWorkerResultSettled:true,expiredWorkerReadinessVerified:true,
       wrongBatchResultRejected:true,duplicateResultNoWrite:true,schedulingClosedDuringSettlement:true,
-      modelProvider:"NOT_INVOKED",workerExecution:"ONE_ACTUAL_SPARK_BATCH_AND_ONE_SIGNED_FIXTURE",
-      sparkVersion:sparkResult.engineVersion,sparkExecutions:1,sparkResultScenarios:sparkResult.validation.regressions.length,
-      deliveryTestSqlExecuted:sparkResult.testSqlValidation.passed,authorizedConsumerRequests:consumption.requestCount,
+      modelProvider:"NOT_INVOKED",workerExecution:"TWO_ACTUAL_SPARK_BATCHES",
+      sparkVersion:firstWorker.result.engineVersion,sparkExecutions:workers.reduce((sum,worker)=>sum+worker.executions,0),
+      sparkResultScenarios:firstWorker.result.validation.regressions.length,
+      deliveryTestSqlExecuted:workers.every(worker=>worker.result.testSqlValidation.passed),
+      authorizedConsumerRequests:consumptions.reduce((sum,item)=>sum+item.requestCount,0),
+      consumedBatches:consumptions.length,revokedApplications:applicationRecords.service_app.length,
+      contextId:context.id,verifiedTotalAssetsPerBatch:"3250.00",
       recoveredBatchDapiXapi:true,revocationAndReadOnlyReceiptsRecovered:true};
   }finally{
     try{await instance?.stop();}
