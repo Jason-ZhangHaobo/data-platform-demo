@@ -3,6 +3,7 @@ import {validStoredAgentDerivation} from './agent-context-derivation.mjs';
 import {durableDeliveryMode,verifiedStoredCloudDevelopment} from './agent-development-workflow.mjs';
 import {storedExecutionStages,checkedLiveExecutionProjection} from './live-lifecycle-execution.mjs';
 import {fundAgentDeliveryAttribution} from './fund-delivery.mjs';
+import {assertSqlClarificationTask} from './sql-clarification.mjs';
 
 const taskStatuses=new Set(['QUEUED','RUNNING','SUCCEEDED','FAILED','INTERRUPTED','CANCELLED','VALIDATION_FAILED']);
 const stages=new Set([...taskStatuses,'READY_FOR_MODEL','READY_FOR_RUN','WAITING_FOR_RUN','CANCELLING',
@@ -59,7 +60,7 @@ export function invitedRehearsalChecks(verification,contextId) {
 // This read deliberately does not call the development run endpoint: that path
 // can reconcile outstanding Worker results. SQL and checks are only projected
 // from the task's own saved revision and run.
-export function invitedTaskContext({store,project,actorId,taskId,requestId,includeFundPreparation=false}) {
+export function invitedTaskContext({store,project,actorId,taskId,requestId,includeFundPreparation=false,includeClarification=false}) {
   const read=(kind,id)=>store.get(kind,id,project);
   const task=read('agent',taskId);
   if (!actorId || !task || task.id!==taskId || task.submittedBy!==actorId || task.projectId!==project ||
@@ -68,10 +69,27 @@ export function invitedTaskContext({store,project,actorId,taskId,requestId,inclu
   const family=validationFamilyForContext(task.contextId);
   if (!family || !taskStatuses.has(task.status) || !Array.isArray(task.attempts) || task.attempts.length>3 ||
       typeof task.message!=='string' || !task.message.trim() || task.message.length>2000) throw invalid();
+  let clarification;
+  if (includeClarification && task.humanClarified && !task.derivedFrom && !task.clarification) throw invalid();
+  if (includeClarification && task.clarification!==undefined) {
+    // Re-read each stored parent, so a change to an earlier turn cannot be
+    // hidden by a valid digest on the most recent child's historical snapshot.
+    let child=task;
+    for (let depth=0;child.clarification!==undefined;depth++) {
+      if (depth>=3 || !child.clarification || child.humanClarified!==true || child.directAutonomousEligible!==false ||
+          child.clarificationOriginTaskId!==child.clarification.originalTaskId) throw invalid();
+      assertSqlClarificationTask(child,{store,project});
+      const parentId=child.clarification.turns.at(-1).taskId;
+      child=read('agent',parentId);
+      if (!child || child.id!==parentId || child.submittedBy!==actorId || child.projectId!==project ||
+          !supportsInvitedSqlContext(child)) throw invalid();
+    }
+    clarification=task.clarification;
+  }
   const base={protocol:'shuduo-invited-sql-context/v1',scope:'INVITED_TASK_READ_ONLY',readOnly:true,
     fullLifecycleE2E:false,taskId,contextId:task.contextId,message:task.message,taskStatus:task.status,
     taskStage:stages.has(task.stage)?task.stage:'UNCONFIRMED',attemptCount:task.attempts.length,
-    ...(requestId!==undefined?{requestId}:{})};
+    ...(requestId!==undefined?{requestId}:{}),...(clarification?{clarification}:{})};
   const unknown={...base,evidenceState:'UNCONFIRMED',evidenceSource:'UNCONFIRMED'};
   if (!validStoredAgentDerivation(task,read)) return unknown;
   const execution=checkedLiveExecutionProjection(storedExecutionStages(task,read),taskId);

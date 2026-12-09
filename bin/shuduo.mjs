@@ -76,7 +76,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
 
 用法：
   shuduo agent clarification --id TASK_ID
-  shuduo agent clarify --id TASK_ID --evidence-digest SHA256 --answer "对原问题的回答" --request-id UUID --confirm
+  shuduo agent clarify --id TASK_ID --evidence-digest SHA256 --answer "对原问题的回答" --request-id UUID --confirm [--background]
   shuduo status
   shuduo sql compare-candidates --run-id RUN_ID
   shuduo sql output-schema --run-id RUN_ID
@@ -110,7 +110,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent approve --id INTENT_ID --destination MODULE_ID
   shuduo agent graph --id INTENT_ID
   shuduo agent chat-development --id INTENT_ID
-  shuduo agent invited-task-context --id TASK_ID [--request-id ORIGINAL_REQUEST_ID]
+  shuduo agent invited-task-context --id TASK_ID [--request-id ORIGINAL_REQUEST_ID] [--include-clarification]
   shuduo agent invited-task-delivery --id TASK_ID --revision-id REVISION_ID --revision-hash SHA256 --run-id RUN_ID [--delivery-id DELIVERY_ID] [--download-digest PACKAGE_SHA256 --out-file NEW_BUNDLE_JSON]
   shuduo agent invited-start --context CONTEXT_ID --message "开发需求" --request-id ORIGINAL_UUID --confirm [--rehearse-files]
   shuduo agent invited-start-request --request-id ORIGINAL_UUID
@@ -704,6 +704,7 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
     }
     else if(resource==="agent" && action==="invited-task-context")
       result=await readInvitedSqlContext(client,{taskId:required(parsed.options,"id"),
+        includeClarification:parsed.options.include_clarification,
         ...(parsed.options.request_id===undefined?{}:{requestId:required(parsed.options,"request_id")})});
     else if(resource==="agent" && action==="invited-task-delivery"){
       const flags=parsed.options,allowed=new Set(['id','revision_id','revision_hash','run_id','delivery_id','download_digest','out_file','base_url']);
@@ -949,10 +950,10 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       result=action==='repair-basis'?await readRepairComparisonBasis(client,selection):await createComparisonRepairTask(client,{...selection,message:required(parsed.options,'message'),requestId:required(parsed.options,'request_id'),confirm:parsed.options.confirm});
     }
     else if(resource==='agent'&&['clarification','clarify'].includes(action)){
-      const allowed=new Set(['id','answer','evidence_digest','request_id','confirm','base_url','help']),seen=new Set();
+      const allowed=new Set(action==='clarification'?['id','base_url','help']:['id','answer','evidence_digest','request_id','confirm','background','base_url','help']),seen=new Set();
       if(parsed.positionals.length!==2)throw Error('澄清命令包含额外参数');
       for(const token of argv.filter(v=>v.startsWith('--'))){const k=token.slice(2).replaceAll('-','_');if(!allowed.has(k)||seen.has(k))throw Error('澄清命令包含未知或重复参数');seen.add(k);}
-      const taskId=required(parsed.options,'id');result=action==='clarification'?await readSqlClarification(client,{taskId}):await createSqlClarification(client,{taskId,answer:required(parsed.options,'answer'),evidenceDigest:required(parsed.options,'evidence_digest'),requestId:required(parsed.options,'request_id'),confirm:parsed.options.confirm});
+      const taskId=required(parsed.options,'id');result=action==='clarification'?await readSqlClarification(client,{taskId}):await createSqlClarification(client,{taskId,answer:required(parsed.options,'answer'),evidenceDigest:required(parsed.options,'evidence_digest'),requestId:required(parsed.options,'request_id'),confirm:parsed.options.confirm,...(seen.has('background')?{background:parsed.options.background}:{})});
     }
     else if(resource==='agent'&&['manual-continuation','continue-manual'].includes(action)){
       const allowed=new Set(['source_run_id','message','request_id','confirm','base_url','help']),seen=new Set();

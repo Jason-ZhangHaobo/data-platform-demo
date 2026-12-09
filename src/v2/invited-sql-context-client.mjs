@@ -9,14 +9,15 @@ const only=(object,fields)=>object!==null && typeof object==='object' && !Array.
   Object.keys(object).every(key=>fields.includes(key));
 const invalid=()=>Error('原任务的身份、代码版本或已存运行回执未能核对，请重新读取该任务。');
 
-export async function readInvitedSqlContext(client,{taskId,requestId,includeFundPreparation=false}) {
-  if (!uuid(taskId) || (requestId!==undefined && !requestKey(requestId))) throw invalid();
+export async function readInvitedSqlContext(client,{taskId,requestId,includeFundPreparation=false,includeClarification=false}) {
+  if (!uuid(taskId) || (requestId!==undefined && !requestKey(requestId)) || typeof includeClarification!=='boolean') throw invalid();
   const query=new URLSearchParams();
   if(requestId!==undefined)query.set('request_id',requestId);
-  if(includeFundPreparation)query.set('include','fund-preparation');
+  const include=[...(includeFundPreparation?['fund-preparation']:[]),...(includeClarification?['clarification']:[])];
+  if(include.length)query.set('include',include.join(','));
   const value=await client.request('/agent/tasks/'+taskId+'/chat-context'+(query.size?'?'+query:''));
   if (!only(value,['protocol','scope','taskId','contextId','message','taskStatus','taskStage','attemptCount','evidenceState','evidenceSource',
-      'readOnly','fullLifecycleE2E','requestId','revision','run','fundPreparation']) ||
+      'readOnly','fullLifecycleE2E','requestId','revision','run','fundPreparation','clarification']) ||
       value.protocol!=='shuduo-invited-sql-context/v1' || value.scope!=='INVITED_TASK_READ_ONLY' || value.readOnly!==true ||
       value.fullLifecycleE2E!==false || value.taskId!==taskId || !contextKey(value.contextId) ||
       !text(value.message,2000) || !stage(value.taskStatus) || !stage(value.taskStage) ||
@@ -25,6 +26,11 @@ export async function readInvitedSqlContext(client,{taskId,requestId,includeFund
       !['STORED_METADATA','TEST_HARNESS','UNCONFIRMED'].includes(value.evidenceSource) ||
       (value.requestId!==undefined && !requestKey(value.requestId)) || (requestId!==undefined && value.requestId!==requestId)) throw invalid();
 
+  if(value.clarification!==undefined) {
+    if(!includeClarification || value.fundPreparation!==undefined || value.clarification?.syncSnapshotHash!==undefined)throw invalid();
+    const {verifiedClarificationDialogue}=await import('./sql-clarification-client.mjs');
+    if(!await verifiedClarificationDialogue(value.clarification,value))throw invalid();
+  }
   const {revision,run,fundPreparation}=value;
   const fundDigests=['basisDigest','inputDigest','schemaDigest','assertionDigest'];
   if(fundPreparation!==undefined && (!includeFundPreparation||!isFundContext(value.contextId)||run?.validation?.state!=='PASSED'||

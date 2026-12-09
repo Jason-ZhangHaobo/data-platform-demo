@@ -30,3 +30,11 @@ export function mayWriteServices(status: Status | undefined, session: Session) {
   return status?.mode === "PUBLIC_INVITATION" && session.authenticated === true
     && (session.permissions?.includes("*") === true || session.permissions?.includes("SERVICES") === true);
 }
+
+export function agentDevelopmentReadiness(status?:{mode?:string;model?:{configured?:boolean};spark?:{available?:boolean};agentDevelopment?:{durableEnabled?:boolean}}){
+  if(!status)return {ready:false,reason:"正在读取服务状态；不会自动提交。"};
+  if(status.mode!=="LOCAL_DEVELOPMENT"&&status.agentDevelopment?.durableEnabled!==true)return {ready:false,reason:"当前服务尚未启用持久 Agent；历史任务仍可读取。"};
+  if(status.model?.configured!==true)return {ready:false,reason:"模型尚未配置，请到平台设置连接个人项目的模型服务；历史任务仍可读取。"};
+  if(status.spark?.available!==true)return {ready:false,reason:"Spark 执行环境尚未就绪；历史任务仍可读取。"};
+  return {ready:true,reason:"可以提交任务，实际连接与结果以本次执行为准。"};
+}

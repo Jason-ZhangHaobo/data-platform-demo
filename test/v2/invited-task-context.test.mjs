@@ -11,6 +11,11 @@ import {createDeliveryPackage} from '../../src/v2/delivery.mjs';
 import {invitedTaskDeliveryPath,invitedTaskDeliveryRequestId} from '../../src/v2/invited-task-delivery.mjs';
 import {seedContextDerivation} from './fixtures/agent-context-derivation.mjs';
 
+import {getContext} from '../../src/v2/context.mjs';
+import {sqlRequirementReport} from '../../src/v2/sql-requirements.mjs';
+import {readSqlClarificationSource,resolveSqlClarification} from '../../src/v2/sql-clarification.mjs';
+import {syntheticSqlRequirement} from './fixtures/sql-requirement.mjs';
+
 // Persisted fictional rows exercise both FC modes. No Worker or provider is
 // contacted; assertions below check what this stored data can actually prove.
 async function fixture(t,readOnly) {
@@ -222,5 +227,45 @@ test('unlinked, ambiguous and failed runs remain distinct; a mismatched revision
   read=await current();assert.equal(read.evidenceState,'UNCONFIRMED');assert.equal(read.run,undefined);
   f.store.update('agent',a.task.id,PROJECT,{status:'QUEUED',stage:'READY_FOR_MODEL',attempts:[],revisionId:undefined,runId:undefined});
   read=await current();assert.equal(read.evidenceState,'PENDING');assert.equal(read.attemptCount,0);assert.equal(read.run,undefined);
+  assert.deepEqual(f.effects,[]);
+});
+
+test('a task-only invited link can opt in to verified answer history after reopening',async t=>{
+  const f=await fixture(t,true), context=getContext('holdings-t1'), sql='SELECT 1';
+  const base={submittedBy:f.owner.id,contextId:context.id,initialSql:sql,language:'SPARK_SQL',mode:'LIVE_MODEL',
+    executionMode:'DURABLE_SQL_AGENT_V1',status:'QUEUED',stage:'READY_FOR_MODEL',attempts:[],usedTokens:0};
+  const root=f.store.create('agent',PROJECT,{...base,message:'请澄清本次持仓统计范围'});
+  function answer(task,message) {
+    const generated={model:'synthetic-fixture',...syntheticSqlRequirement({
+      message:task.message,context,clarification:task.clarification},{clarification:true})};
+    const requirements=sqlRequirementReport({task,message:task.message,context,generated,attempt:1});
+    f.store.update('agent',task.id,PROJECT,{status:'FAILED',stage:'REQUIREMENT_CLARIFICATION_REQUIRED',requirements,
+      attempts:[{attempt:1,model:generated.model,status:'REQUIREMENT_CLARIFICATION_REQUIRED',computationSkipped:true}],usedTokens:12});
+    const scope={store:f.store,project:PROJECT,actorId:f.owner.id};
+    const source=readSqlClarificationSource({...scope,taskId:task.id});
+    const {clarification}=resolveSqlClarification({...scope,contextId:context.id,currentSql:sql,answer:message,binding:source.binding});
+    return f.store.create('agent',PROJECT,{...base,message,clarification,humanClarified:true,directAutonomousEligible:false,clarificationOriginTaskId:clarification.originalTaskId});
+  }
+  const first=answer(root,'请先按原顾问范围'),child=answer(first,'先计算已登记的五项指标');
+  const path='/agent/tasks/'+child.id+'/chat-context',include='?include=clarification';
+  const before=f.store.list('agent',PROJECT);
+  const old=await f.call(path,f.cookie);
+  assert.equal(old.status,200);assert.equal(old.body.clarification,undefined);
+  assert.deepEqual((await f.call(path+'?include=fund-preparation',f.cookie)).body,old.body);
+  for(const suffix of [include,'?include=fund-preparation,clarification']){
+    const result=await f.call(path+suffix,f.cookie);
+    assert.deepEqual(result.body,{...old.body,clarification:child.clarification});
+    assert.equal(result.body.clarification.depth,2);
+  }
+  assert.equal((await f.call(path+include,f.other)).status,404);
+  assert.equal((await f.call(path+include)).status,401);
+  assert.equal((await f.call(path+'?include=clarification&include=clarification',f.cookie)).status,422);
+  assert.deepEqual(f.store.list('agent',PROJECT),before);
+  f.store.update('agent',root.id,PROJECT,{usedTokens:13});
+  const stale=await f.call(path+include,f.cookie);
+  assert.equal(stale.status,409);assert.equal(stale.body.clarification,undefined);
+  assert.deepEqual((await f.call(path,f.cookie)).body,old.body);
+  f.store.update('agent',child.id,PROJECT,{clarification:{...child.clarification,digest:'0'.repeat(64)}});
+  assert.equal((await f.call(path+include,f.cookie)).status,409);
   assert.deepEqual(f.effects,[]);
 });

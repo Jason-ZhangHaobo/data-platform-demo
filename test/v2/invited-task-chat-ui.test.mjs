@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {component} from './fixtures/delivery-component.mjs';
-import {invitedTaskSelection,invitedEditorSource,invitedEditorLocation,clearInvitedEditorSource} from '../../web/src/invited-task-location.ts';
+import {invitedTaskSelection,invitedEditorSource,invitedEditorLocation,clearInvitedEditorSource,pinInvitedClarificationReply,clarifiedTaskLocation} from '../../web/src/invited-task-location.ts';
 
 const selection={taskId:randomUUID(),requestId:randomUUID()};
 const source={...selection,contextId:'stock-cash-t1',revisionId:randomUUID(),revisionHash:'a'.repeat(64),runId:randomUUID()};
@@ -72,4 +72,52 @@ test('an unconfirmed test-harness receipt discloses its source beside the run an
   assert.match(html,/测试执行记录/);
   assert.match(html,/核验结果<\/dt><dd>待核对/);
   assert.doesNotMatch(html,/核验结果<\/dt><dd>通过/);
+});
+
+test('the clarification answer keeps its original request on the parent and opens only the bound child conversation',()=>{
+  const parent=invitedEditorLocation(origin,selection), reply=randomUUID(), child=randomUUID();
+  const waiting=pinInvitedClarificationReply(parent.href,selection.taskId,reply);
+  assert.equal(waiting.hash,'#agent-chat');
+  assert.equal(waiting.searchParams.get('invited_clarify_request'),reply);
+  assert.deepEqual(invitedTaskSelection(waiting.href),selection);
+  assert.throws(()=>pinInvitedClarificationReply(waiting.href,selection.taskId,randomUUID()));
+  assert.throws(()=>pinInvitedClarificationReply(waiting.href,child,reply));
+  const result=clarifiedTaskLocation(waiting.href,child,reply,selection.taskId);
+  assert.equal(result.hash,'#agent-chat');
+  assert.equal(result.searchParams.get('invited_clarified_from'),selection.taskId);
+  assert.equal(result.searchParams.has('invited_clarify_request'),false);
+  assert.deepEqual(invitedTaskSelection(result.href),{taskId:child,requestId:reply});
+  assert.throws(()=>clarifiedTaskLocation(waiting.href,child,reply,randomUUID()));
+  assert.throws(()=>clarifiedTaskLocation(waiting.href,child,randomUUID(),selection.taskId));
+  assert.throws(()=>clarifiedTaskLocation(waiting.href,selection.taskId,reply,selection.taskId));
+  for (const [base,mutate] of [
+    [result,q=>q.delete('invited_request')],[result,q=>q.append('invited_clarified_from',selection.taskId)],
+    [result,q=>q.set('invited_clarified_from',child)],[waiting,q=>q.set('invited_clarify_request','invalid')],
+    [waiting,q=>q.set('invited_run',randomUUID())],
+  ]){const url=new URL(base);mutate(url.searchParams);assert.equal(invitedTaskSelection(url.href),null);}
+});
+
+test('a saved request for business clarification is shown as awaiting a reply without reporting a lost run',()=>{
+  const html=markup({...pending,taskStatus:'FAILED',taskStage:'REQUIREMENT_CLARIFICATION_REQUIRED',evidenceState:'UNCONFIRMED'});
+  assert.match(html,/等待业务答复/);
+  assert.doesNotMatch(html,/原版本和运行依据尚待核对|>失败</);
+});
+
+test('a normal child task link shows the verified transcript; a mismatched pinned parent hides the transcript and reply form',async()=>{
+  const History=await component('InvitedAnswerHistory');
+  const first=randomUUID(),last=randomUUID();
+  const history={originalRequest:'原生股票与现金',turns:[
+    {taskId:first,question:'只分析当前持仓吗？',answer:'是。'},
+    {taskId:last,question:'纳入可用现金吗？',answer:'计入可用现金。'},
+  ]};
+  const form=createElement('button',{},'答复下一轮');
+  const render=(record,parentId)=>renderToStaticMarkup(createElement(History,{history:record,parentId},form));
+  const plain=render(history,null);
+  for(const text of ['原生股票与现金','只分析当前持仓吗？','纳入可用现金吗？','计入可用现金。','答复下一轮'])assert.ok(plain.includes(text));
+  assert.equal(plain,render(history,last));
+  for (const bad of [render(history,first),render(undefined,last)]) {
+    assert.match(bad,/role="alert"/);
+    assert.doesNotMatch(bad,/股票与现金|纳入可用现金|答复下一轮/);
+  }
+  assert.doesNotMatch(render(undefined,null),/已确认的问答|role="alert"/);
 });
