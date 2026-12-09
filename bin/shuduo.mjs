@@ -37,6 +37,7 @@ import {readReportProvenance,checkedReportProvenance,downloadReportProvenance} f
 import { readFundReportQuality, runFundReportQuality } from '../src/v2/fund-report-quality-client.mjs';
 import { readWealthConsumption } from '../src/v2/wealth-report-consumption-client.mjs';
 import {checkedPrivateBatchReport, readPrivateBatchSummary} from "../src/v2/private-batch-report-client.mjs";
+import {readPrivateBatchCustomerAnalysis} from "../src/v2/private-batch-customer-analysis-client.mjs";
 import {checkedBatchArchive, prepareBatchArchive, readBatchArchive, submitBatchArchive} from "../src/v2/private-batch-archive-client.mjs";
 import{submitServiceGateWrite,lookupServiceGateWrite}from'../src/v2/service-contract-gate-client.mjs';
 import {agentReviewEvidencePath,publicationApprovalStep,publicationSelectorInput,publicationPreflightPath,
@@ -362,6 +363,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo reports wealth-consumption --id REPORT_ID --run-id RUN_ID
   shuduo reports verify-provenance --file evidence.json
   shuduo reports batch-summary --source-file source.json [--download-digest SHA256 --out-file batch.json]
+  shuduo reports batch-customer-analysis --source-file source.json
   shuduo reports verify-batch-summary --file batch.json
   shuduo reports prepare-batch-archive --file draft.json
   shuduo reports archive-batch --file reviewed.json --request-id UUID --confirm
@@ -2037,6 +2039,11 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       if (Boolean(outFile) !== Boolean(downloadDigest)) throw Error("下载需要同时提供 --download-digest 和 --out-file");
       result = await readPrivateBatchSummary(client, {source, downloadDigest});
       if (outFile) writeFileSync(outFile, JSON.stringify(result), {mode:0o600, flag:"wx"});
+    }
+    else if (resource === "reports" && action === "batch-customer-analysis") {
+      const source = jsonObject(readFileSync(required(parsed.options, "source_file"), "utf8"), "批次报表来源");
+      const summary = await readPrivateBatchSummary(client, {source});
+      result = await readPrivateBatchCustomerAnalysis(client, summary);
     }
     else if (resource === "reports" && action === "verify-batch-summary") {
       const evidence = await checkedPrivateBatchReport(JSON.parse(readFileSync(required(parsed.options, "file"), "utf8")));

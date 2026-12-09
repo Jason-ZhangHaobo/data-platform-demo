@@ -186,8 +186,8 @@ import { fundReportQuality } from "./fund-report-quality.mjs";
 import { readWealthReportConsumption } from "./wealth-report-consumption.mjs";
 import { SecurityManager } from "./security.mjs";
 import { hasPublishedBinding, ReportDataStore, ReportManager } from "./reports.mjs";
-import { privateBatchReportQuery, privateBatchReportRoute } from "./private-batch-report-request.mjs";
-import { readPrivateBatchReport } from "./private-batch-report.mjs";
+import { privateBatchReportQuery, privateBatchReportRoute, privateBatchCustomerAnalysisRoute } from "./private-batch-report-request.mjs";
+import { readPrivateBatchReport, readPrivateBatchCustomerAnalysis } from "./private-batch-report.mjs";
 import { archiveSha, batchArchiveRoute } from "./private-batch-archive-client.mjs";
 import { createPrivateBatchArchive } from "./private-batch-archive.mjs";
 import {resolvePublishedReportSource} from './published-report-source.mjs';
@@ -3807,12 +3807,17 @@ export function createV2Server(options = {}) {
         }
         throw fail(404, "未找到报表归档操作");
       }
-      if (path === "/api/v2" + privateBatchReportRoute && method === "GET") {
+      if (method === "GET" && (path === "/api/v2" + privateBatchReportRoute || path === "/api/v2" + privateBatchCustomerAnalysisRoute)) {
         if (!privateDataServicesEnabled && !(publicReadOnly && savedServiceEvidenceEnabled))
           throw fail(404, "此环境未启用私有发布批次报表");
         const {source, downloadDigest} = privateBatchReportQuery(url.searchParams);
         const actorId = auth.sessionFromHeaders(req.headers)?.user.id;
-        const report = readPrivateBatchReport({store, businessStore, project:PROJECT, actorId, source});
+        const resources = {store, businessStore, project:PROJECT, actorId, source};
+        if (path === "/api/v2" + privateBatchCustomerAnalysisRoute) {
+          if (downloadDigest !== null) throw fail(422, "客户分析只接受原批次来源参数");
+          return json(res,200,readPrivateBatchCustomerAnalysis(resources));
+        }
+        const report = readPrivateBatchReport(resources);
         if (downloadDigest === null) return json(res, 200, report);
         if (report.digest !== downloadDigest)
           throw Object.assign(fail(409, "批次报表摘要已变化，请重新核对"), {code:"PRIVATE_BATCH_REPORT_DIGEST_CHANGED"});

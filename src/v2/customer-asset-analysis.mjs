@@ -51,7 +51,7 @@ function distribution(groups, total) {
 
 // Report summaries and distribution details are independently checked at the
 // same client/date grain. Cash is aggregated separately from the position rows.
-export function customerAssetMetrics(context, publishedRows) {
+export function customerAssetMetrics(context, publishedRows, {stockOnly = false} = {}) {
   const clients = new Map();
   for (const [id,advisor] of tableRows(context,'accounts',['client_id','advisor_id'])) {
     if (advisor===context.advisorId && !clients.has(id))
@@ -60,7 +60,7 @@ export function customerAssetMetrics(context, publishedRows) {
   const fields = ['client_id','trade_date','position_id','security_code','asset_class','industry','market_value'];
   for (const [id,date,position,code,assetClass,industry,value] of tableRows(context,'positions',fields)) {
     const client = clients.get(id);
-    if (!client || date!==context.businessDate) continue;
+    if (!client || date!==context.businessDate || (stockOnly && assetClass!=='股票')) continue;
     if (typeof position!=='string' || !position.trim() || typeof code!=='string' || !code.trim()) throw unproven();
     const amount = value===null ? 0n : cents(value);
     if (amount<0n) throw Object.assign(Error('原持仓含负市值，当前类别和行业占比口径仅支持非负持仓。'),

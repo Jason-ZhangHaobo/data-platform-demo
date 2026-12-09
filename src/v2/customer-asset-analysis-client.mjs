@@ -31,6 +31,26 @@ function checkDistribution(entries, denominator, count) {
       (count>0 && labels.has('未持仓'))) invalid();
 }
 
+export function checkedCustomerMetrics(customers, targetRows) {
+  if (!Array.isArray(customers) || !customers.length || customers.length>500) invalid();
+  const keys=new Set();
+  let securities=0;
+  for (const customer of customers) {
+    if (!exact(customer,['customerKey','clientLabel','totalAssets','holdingMarketValue','availableCash','securityCount',
+        'nullMarketValueCount','assetClasses','industries']) || !hash(customer.customerKey) || keys.has(customer.customerKey) ||
+        typeof customer.clientLabel!=='string' || !/^[A-Za-z0-9_-]{3}\*{3}[A-Za-z0-9_-]{3}$/.test(customer.clientLabel) ||
+        ![customer.securityCount,customer.nullMarketValueCount].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=500)) invalid();
+    keys.add(customer.customerKey);
+    securities+=customer.securityCount;
+    const holding=cents(customer.holdingMarketValue);
+    if (holding<0n || cents(customer.totalAssets)!==holding+cents(customer.availableCash)) invalid();
+    checkDistribution(customer.assetClasses,holding,customer.securityCount);
+    checkDistribution(customer.industries,holding,customer.securityCount);
+  }
+  if(targetRows!==undefined && securities>targetRows) invalid();
+  return customers;
+}
+
 export async function checkedCustomerAssetAnalysis(value, expected) {
   if (!exact(value,['protocol','scope','readOnly','report','source','customers','digest']) ||
       value.protocol!=='shuduo-customer-asset-analysis/v1' || value.scope!=='LOCAL_TEST_ONLY' ||
@@ -70,22 +90,7 @@ export async function checkedCustomerAssetAnalysis(value, expected) {
     if (pinned.kind!=='AGENT' || pinned.runId!==source.developmentRunId ||
         ['taskId','releaseId','batchId','revisionId','packageDigest'].some(key=>pinned[key]!==source[key])) invalid();
   }
-  if (!Array.isArray(customers) || !customers.length || customers.length>500) invalid();
-  const keys=new Set();
-  let securities=0;
-  for (const customer of customers) {
-    if (!exact(customer,['customerKey','clientLabel','totalAssets','holdingMarketValue','availableCash','securityCount',
-        'nullMarketValueCount','assetClasses','industries']) || !hash(customer.customerKey) || keys.has(customer.customerKey) ||
-        typeof customer.clientLabel!=='string' || !/^[A-Za-z0-9_-]{3}\*{3}[A-Za-z0-9_-]{3}$/.test(customer.clientLabel) ||
-        ![customer.securityCount,customer.nullMarketValueCount].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=500)) invalid();
-    keys.add(customer.customerKey);
-    securities+=customer.securityCount;
-    const holding=cents(customer.holdingMarketValue);
-    if (holding<0n || cents(customer.totalAssets)!==holding+cents(customer.availableCash)) invalid();
-    checkDistribution(customer.assetClasses,holding,customer.securityCount);
-    checkDistribution(customer.industries,holding,customer.securityCount);
-  }
-  if(materialized && securities>source.targetRows) invalid();
+  checkedCustomerMetrics(customers,materialized ? source.targetRows : undefined);
   const {digest,...body}=value;
   const bytes=new TextEncoder().encode(inputEvidenceCanonical(body));
   const observed=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));

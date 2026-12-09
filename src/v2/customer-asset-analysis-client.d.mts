@@ -17,4 +17,5 @@ export type CustomerAssetAnalysis = {
 type Selection={requestId:string;source?:PublishedReportBinding;reportId?:string;versionId?:string;reportRunId?:string;
   reportSnapshotId?:string;resultHash?:string};
 export function checkedCustomerAssetAnalysis(value:unknown, expected:Selection):Promise<CustomerAssetAnalysis>;
+export function checkedCustomerMetrics(customers:unknown, targetRows?:number):CustomerAssetAnalysis["customers"];
 export function readCustomerAssetAnalysis(client:{request:(path:string)=>Promise<unknown>},expected:Selection):Promise<CustomerAssetAnalysis>;

@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useRef,useState} from 'react';
+import {lazy,Suspense,useCallback,useEffect,useRef,useState} from 'react';
 import {RefreshCw} from 'lucide-react';
 import AgentConsumptionPanel from './AgentConsumptionPanel';
 import {InvitedServiceContract} from './InvitedServiceContract';
@@ -13,8 +13,10 @@ import {checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptio
 import {fundPaginationNotice,invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages,runInvitedFundConsumptionPages} from './invited-consumption-pages';
 import {fundContractId} from './service-composition';
 import {readFundPublicationPagination,type FundPublicationPaginationTarget} from './fund-publication-pagination';
+import {supportsBatchCustomerAnalysis} from './validation-family';
+const PrivateBatchCustomerAnalysis=lazy(()=>import('./PrivateBatchCustomerAnalysis'));
 
-type Props={api:Api;source:Source;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean;fundPagination?:FundPublicationPaginationTarget};
+type Props={api:Api;source:Source;contextId:string;batchIds:string[];access:InvitedStartWindow;verified:boolean;fund:boolean;fundPagination?:FundPublicationPaginationTarget};
 type History=ReturnType<typeof checkedBatchConsumption>;
 type Catalog=Awaited<ReturnType<typeof readInvitedServiceCatalog>>;
 type RecordState={proof:History;originals:Original[];truncated:boolean;applications:ReturnType<typeof checkedInvitedApplications>;appsTruncated:boolean;catalog?:Catalog};
@@ -89,7 +91,7 @@ export default function InvitedBatchConsumption(props:Props){
   </section>;
 }
 
-function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingPair,onWorking,clearOverview,afterFundVerification}:Props & {
+function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund,checkingPair,onWorking,clearOverview,afterFundVerification}:Props & {
   batchId:string;checkingPair:boolean;onWorking:(value:boolean)=>void;clearOverview:()=>void;afterFundVerification:()=>Promise<void>;
 }){
   const scope=access.consumptionScope;
@@ -191,6 +193,10 @@ function BatchRecord({api,source,batchIds,batchId,access,verified,fund,checkingP
     {reading&&!record&&<p role="status">正在核对本批接口与调用…</p>}
     {notice&&<p role="status">{notice}</p>}
     {record&&<>
+      {verified&&!fund&&!reading&&!busy&&!error&&supportsBatchCustomerAnalysis(contextId)&&
+        <Suspense fallback={null}><PrivateBatchCustomerAnalysis api={api} sequence={batchIds.indexOf(batchId)+1}
+          source={{kind:'AGENT',taskId:source.taskId,releaseId:source.releaseId,revisionId:source.revisionId,
+            runId:source.runId,packageDigest:source.packageDigest,batchId}}/></Suspense>}
       <h5>已保存的接口与调用</h5>
       {record.proof.truncated&&<p>仅展示已读取的记录，仍有接口待核对。</p>}
       {record.truncated&&<p>原委托数量超过显示上限，可使用保存的原请求链接核对。</p>}

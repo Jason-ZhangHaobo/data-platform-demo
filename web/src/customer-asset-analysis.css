@@ -3,6 +3,7 @@
 .wealth-batch-report>header h2 {font-size:clamp(25px,3vw,38px);line-height:1.15;margin:8px 0}
 .wealth-batch-report>header p {color:#526b61;margin:8px 0}
 .wealth-customer-analysis {background:#fff;border:1px solid #ccdad1;border-radius:14px;padding:clamp(16px,3vw,30px);margin:16px 0;color:#183b32;min-width:0}
+.ops-customer-analysis-action {margin:16px 0}
 .wealth-analysis-head {display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
 .wealth-analysis-head h3 {margin:0;font-size:clamp(19px,2vw,26px)}
 .wealth-analysis-head p {margin:4px 0;color:#66776f;font-size:13px}
