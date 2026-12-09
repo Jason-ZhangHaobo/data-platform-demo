@@ -30,3 +30,14 @@ test('unavailable source kinds, missing original input and exhausted question de
  const root={stage:'REQUIREMENT_CLARIFICATION_REQUIRED',initialSql:referenceSql};assert.equal(clarificationReplyReason(root),undefined);
  for(const patch of [{sourceKind:'MANUAL'},{derivedFrom:{}},{initialSql:undefined},{clarification:{depth:3}}])assert.equal(typeof clarificationReplyReason({...root,...patch}),'string');
 });
+
+test('invited answers require explicit background consent; existing editor replies keep optional consent',async()=>{
+ const Reply=await component('AgentClarificationReply');
+ const args={answer:'保留当前业务范围',onReply:()=>{},onChange:()=>{},disabled:false};
+ const html=(checked,required,disabled=false)=>renderToStaticMarkup(React.createElement(Reply,
+   {...args,disabled,background:{checked,required,onChange:()=>{}}}));
+ assert.match(html(false,true),/<button[^>]+disabled/);
+ assert.doesNotMatch(html(true,true),/<button[^>]+disabled/);
+ assert.doesNotMatch(html(false,false),/<button[^>]+disabled/);
+ assert.match(html(true,true,true),/<button[^>]+disabled/);
+});

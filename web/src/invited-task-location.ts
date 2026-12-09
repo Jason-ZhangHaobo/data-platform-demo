@@ -7,7 +7,7 @@ const approvalFields=['invited_approval','invited_review','invited_starts','invi
 const publicationFields=[...approvalFields,'invited_release'];
 const consumptionFields=['invited_batch','invited_consume_request'];
 const pinnedFields=[...pins,...deliveryFields,...publicationFields,...consumptionFields];
-const allowedFields=['module','task','invited_request',...pinnedFields];
+const allowedFields=['module','task','invited_request','invited_clarify_request','invited_clarified_from',...pinnedFields];
 export type InvitedApprovalPin={requestId:string;reviewDigest:string;startsAt:string;expiresAt:string};
 export function invitedPublicationPin(href:string):{approval?:InvitedApprovalPin;releaseId?:string}|null {
   const q=new URL(href).searchParams;
@@ -38,7 +38,9 @@ function selectedTask(q:URLSearchParams):InvitedTaskSelection|null {
 export function invitedTaskSelection(href:string):InvitedTaskSelection|null {
   const q=new URL(href).searchParams;
   if([...q.keys()].some(k=>!allowedFields.includes(k)))return null;
-  const selected=selectedTask(q);
+  const selected=selectedTask(q), reply=q.get('invited_clarify_request'), parent=q.get('invited_clarified_from');
+  if(reply!==null&&(!uuid.test(reply)||pinnedFields.some(k=>q.has(k))))return null;
+  if(parent!==null&&(!uuid.test(parent)||parent===selected?.taskId||!selected?.requestId))return null;
   return selected && (!pinnedFields.some(k=>q.has(k))||invitedEditorSource(href)) ? selected : null;
 }
 export function invitedEditorSource(href:string):InvitedEditorSource|null|undefined {
@@ -71,8 +73,28 @@ export function invitedEditorLocation(href:string,selection:InvitedTaskSelection
   if(!invitedTaskSelection(url.href))throw Error('受邀任务链接不完整');
   return url;
 }
+export function pinInvitedClarificationReply(href:string,taskId:string,requestId:string) {
+  const parent=invitedTaskSelection(href),original=new URL(href);
+  const old=original.searchParams.get('invited_clarify_request');
+  if(parent?.taskId!==taskId||!uuid.test(requestId)||(old!==null&&old!==requestId))
+    throw Error('答复请求与原任务链接不一致。');
+  const url=invitedEditorLocation(href,parent);
+  const earlier=original.searchParams.get('invited_clarified_from');
+  if(earlier)url.searchParams.set('invited_clarified_from',earlier);
+  url.hash='agent-chat';url.searchParams.set('invited_clarify_request',requestId);
+  return url;
+}
+export function clarifiedTaskLocation(href:string,taskId:string,requestId:string,parentId:string) {
+  const current=new URL(href);
+  if(invitedTaskSelection(href)?.taskId!==parentId||current.searchParams.get('invited_clarify_request')!==requestId)
+    throw Error('后续任务链接与原请求不符。');
+  const url=invitedEditorLocation(href,{taskId,requestId});
+  url.hash='agent-chat';url.searchParams.set('invited_clarified_from',parentId);
+  if(!invitedTaskSelection(url.href))throw Error('后续任务链接与原问题不符。');
+  return url;
+}
 export function clearInvitedEditorSource(url:URL){
-  for(const p of [...pinnedFields,'invited_request'])url.searchParams.delete(p);
+  for(const p of [...pinnedFields,'invited_request','invited_clarify_request','invited_clarified_from'])url.searchParams.delete(p);
   return url;
 }
 

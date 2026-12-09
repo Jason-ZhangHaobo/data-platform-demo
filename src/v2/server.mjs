@@ -4546,10 +4546,12 @@ export function createV2Server(options = {}) {
         const requestId=url.searchParams.get('request_id')??undefined;
         const include=url.searchParams.get('include');
         if (url.searchParams.size!==Number(requestId!==undefined)+Number(include!==null)||
-            requestId!==undefined&&!/^[A-Za-z0-9_-]{1,100}$/.test(requestId)||include!==null&&include!=='fund-preparation')
-          throw fail(422,'请指定原任务编号和可选的原创建请求及基金准备来源');
+            requestId!==undefined&&!/^[A-Za-z0-9_-]{1,100}$/.test(requestId)||
+            ![null,'fund-preparation','clarification','fund-preparation,clarification'].includes(include))
+          throw fail(422,'请指定原任务、可选的创建请求，以及支持的上下文来源');
+        const fields=include?.split(',')??[];
         return json(res,200,invitedTaskContext({store,project:PROJECT,actorId:session.user.id,taskId:invitedContextRoute[1],
-          requestId,includeFundPreparation:include==='fund-preparation'}));
+          requestId,includeFundPreparation:fields.includes('fund-preparation'),includeClarification:fields.includes('clarification')}));
       }
       const agentRequestLookup=path.match(/^\/api\/v2\/agent\/requests\/([A-Za-z0-9_-]{1,100})(\/execution-evidence)?$/);
       if(agentRequestLookup&&method==="GET"){

@@ -51,8 +51,7 @@ import {
   Save,
 } from "lucide-react";
 import "./styles.css";
-import {agentDevelopmentReadiness} from "./agent-submission";
-import {workbenchEnvironment,mayWriteServices} from "./workbench-environment";
+import {agentDevelopmentReadiness,workbenchEnvironment,mayWriteServices} from "./workbench-environment";
 import type { AuthSession, PublicationTarget } from "./AuthDialog";
 import { consumptionWindowOpen, type ConsumptionScope } from "./service-consumption-window";
 import{manualPublicationSourceConfirmed,manualPublicationSourceHref}from'./standalone-manual-publication-navigation';

@@ -8,13 +8,7 @@ export function agentSubmissionLocation(href:string,key:string){
   if(!uuid.test(key))throw Error("Agent提交恢复编号不合法");
   const url=new URL(href);url.username="";url.password="";url.search="";url.hash="";url.searchParams.set("module","agent-center");url.searchParams.set("agent_request",key);return url;
 }
-export function agentDevelopmentReadiness(status?:{mode?:string;model?:{configured?:boolean};spark?:{available?:boolean};agentDevelopment?:{durableEnabled?:boolean}}){
-  if(!status)return {ready:false,reason:"正在读取服务状态；不会自动提交。"};
-  if(status.mode!=="LOCAL_DEVELOPMENT"&&status.agentDevelopment?.durableEnabled!==true)return {ready:false,reason:"当前服务尚未启用持久 Agent；历史任务仍可读取。"};
-  if(status.model?.configured!==true)return {ready:false,reason:"模型尚未配置，请到平台设置连接个人项目的模型服务；历史任务仍可读取。"};
-  if(status.spark?.available!==true)return {ready:false,reason:"Spark 执行环境尚未就绪；历史任务仍可读取。"};
-  return {ready:true,reason:"可以提交任务，实际连接与结果以本次执行为准。"};
-}
+export {agentDevelopmentReadiness} from './workbench-environment.ts';
 type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;
 export function createAgentSubmission<T extends {id:string}>({api,initialKey,onPending,makeKey=()=>crypto.randomUUID()}:{api:Api;initialKey?:string;onPending:(key:string|undefined)=>void;makeKey?:()=>string}){
   let pending:{key:string;payload?:string}|undefined=initialKey&&uuid.test(initialKey)?{key:initialKey}:undefined;
@@ -42,6 +36,11 @@ export function createAgentSubmission<T extends {id:string}>({api,initialKey,onP
       return run(()=>api<T>("/agent/tasks",JSON.parse(pending!.payload!),{idempotencyKey:key}));
     },
     recover:()=>run(read),
+    restoreVerifiedBody(key:string,body:unknown){
+      if(closed||flight||!pending||pending.key!==key||pending.payload!==undefined)
+        throw Error("只能为当前未发送的原请求恢复已核对的内容");
+      pending={key,payload:JSON.stringify(body)};
+    },
     retry(){
       if(!pending?.payload)return Promise.reject(Error("本页没有原提交内容；仅可查询服务端记录，不能自动重发"));
       const original={...pending};

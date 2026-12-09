@@ -8,14 +8,20 @@ import {generateSql} from '../../src/v2/model.mjs';import {liveEvidenceProvenanc
 import {createDeliveryPackage,validateDeliveryPackage} from '../../src/v2/delivery.mjs';
 
 // Only synthetic model/Worker callbacks; actual loopback HTTP and SQLite.
-async function setup(t,{local=false}={}){
+async function setup(t,{local=false,events=false}={}){
  const root=mkdtempSync(join(tmpdir(),'shuduo-clarification-api-')),store=new MetadataStore(join(root,'metadata.sqlite'));let models=0,jobs=0,posts=0;
  const receipts=new Map(),result=input=>({status:'SUCCEEDED',engine:'Apache Spark',engineVersion:'3.5.9',mainSqlExecuted:true,rows:input.context.expected,
   validation:{passed:true,regressions:input.validationContexts.map(c=>({contextId:c.id,passed:true}))}});
  const runner=async input=>{jobs++;return result(input);};runner.descriptor={engine:'Apache Spark',isolation:'REMOTE_FUNCTION',publicWriteEnabled:true,healthVerified:true};
  runner.durable={prepare:(input,id)=>({job:{jobId:id},input}),submit:async p=>{jobs++;receipts.set(p.job.jobId,result(p.input));},read:async p=>receipts.get(p.job.jobId),cancel:async()=>{}};
- const app=createV2Server({store,runner,generator:async input=>{models++;return {sql:input.clarification?referenceSql:null,model:'qwen3.7-plus',usage:{total_tokens:20},
-  ...syntheticSqlRequirement(input,{clarification:!input.clarification})};},env:{V2_LOCAL_DEVELOPMENT:local?'true':'false',V2_DURABLE_SQL_AGENT_ENABLED:local?'false':'true',V2_PUBLIC_ORIGIN:'https://fixture.invalid'}});
+ const wakes=new Map();
+ const agentWakeTransport={read:async key=>wakes.get(key),create:async(key,body)=>{
+  if(wakes.has(key))throw Error('Repeated fictional wake');wakes.set(key,body);
+ }};
+ const eventEnv=events?{V2_PROVISIONING_ONLY:'true',V2_PRIVATE_SMOKE_ENABLED:'true',V2_AGENT_DRIVER_MODE:'OSS_EVENTS',OSS_BUCKET:'fictional-clarification-events',
+  V2_AGENT_EVENT_ACCOUNT_ID:'111122223333',V2_SPARK_EXECUTOR_SECRET:'fictional-clarification-worker-test-secret',V2_SPARK_EXECUTOR_TRANSPORT:'OSS_QUEUE'}:{};
+ const app=createV2Server({store,runner,agentWakeTransport,generator:async input=>{models++;return {sql:input.clarification?referenceSql:null,model:'qwen3.7-plus',usage:{total_tokens:20},
+  ...syntheticSqlRequirement(input,{clarification:!input.clarification})};},env:{V2_LOCAL_DEVELOPMENT:local?'true':'false',V2_DURABLE_SQL_AGENT_ENABLED:local?'false':'true',V2_PUBLIC_ORIGIN:'https://fixture.invalid',...eventEnv}});
  app.server.on('request',r=>{if(r.method==='POST')posts++;});await new Promise(r=>app.server.listen(0,'127.0.0.1',r));
  t.after(async()=>{app.server.closeAllConnections();await new Promise(r=>app.server.close(r));store.close();rmSync(root,{recursive:true,force:true});});
  const origin=`http://127.0.0.1:${app.server.address().port}`,call=async(path,body,session={},key=randomUUID())=>{
@@ -31,7 +37,7 @@ async function setup(t,{local=false}={}){
  async function parent(){let p=await client.request('/agent/tasks',{method:'POST',body:{message:'原需求：分析虚构证券客户资产，并解释行业分布边界',contextId:'holdings-t1',sql:referenceSql},idempotencyKey:randomUUID()});
   if(local){for(let n=0;n<50;n++){p=await client.request('/agent/tasks/'+p.id);if(p.status==='FAILED')break;await new Promise(r=>setTimeout(r,5));}}
   else p=await advance(p.id);assert.equal(p.stage,'REQUIREMENT_CLARIFICATION_REQUIRED');assert.equal(typeof p.initialSql,'string');return p;}
- return {store,call,client,parent,advance,sessions,counts:()=>({models,jobs,posts})};
+ return {store,call,client,parent,advance,sessions,wakes,counts:()=>({models,jobs,posts})};
 }
 test('owner-only source reads and CSRF protect clarification; child preserves original question/input/usage without approving anything',async t=>{
  const f=await setup(t),p=await f.parent(),before=structuredClone(f.store.get('agent',p.id,PROJECT)),source=await readSqlClarification(f.client,{taskId:p.id});
@@ -80,4 +86,30 @@ test('production SQL prompt includes business dialogue without internal task IDs
  assert.equal(calls,1);assert.equal(prompt.clarification.originalRequest,p.message);assert.equal(prompt.clarification.turns[0].answer,child.message);
  assert.equal(prompt.requirementBasis.clarificationDigest,child.clarification.digest);assert.equal(JSON.stringify(prompt).includes(p.id),false);assert.equal(JSON.stringify(prompt).includes(source.binding.evidenceDigest),false);
  assert.equal(JSON.stringify(prompt).includes('usedTokens'),false);assert.equal(JSON.stringify(prompt).includes('"expected"'),false);
+});
+
+test('CLI and MCP can delegate a clarified child once using the same confirmed request',async t=>{
+ const f=await setup(t,{events:true}),parent=await f.parent();
+ const question=await readSqlClarification(f.client,{taskId:parent.id}),requestId=randomUUID();
+ const answer='使用已登记的持仓和现金，撤回其他指标';
+ const args={taskId:parent.id,evidenceDigest:question.binding.evidenceDigest,answer,requestId,confirm:true,background:true};
+ let receipt;
+ const cliArgs=['agent','clarify','--id',parent.id,'--answer',answer,'--evidence-digest',args.evidenceDigest,
+  '--request-id',requestId,'--confirm','--background'];
+ assert.equal(await runV2Cli(cliArgs,{},{client:f.client,output:s=>{receipt=JSON.parse(s);},error:s=>assert.fail(s)}),0);
+ assert.equal(receipt.clarification.turns.at(-1).taskId,parent.id);
+ assert.equal(receipt.clarification.turns.at(-1).answer,answer);
+ assert.equal(receipt.humanClarified,true);
+ assert.equal(receipt.directAutonomousEligible,false);
+ const replay=JSON.parse(await handleV2Mcp({id:1,method:'tools/call',
+  params:{name:'agent_clarification_reply',arguments:args}},{client:f.client}));
+ assert.equal(replay.result?.structuredContent?.id,receipt.id,replay.error?.message);
+ assert.equal(f.wakes.size,1);
+ const grant=await f.client.request('/agent/tasks/'+receipt.id+'/background');
+ assert.equal(grant.status,'ACTIVE');assert.equal(grant.taskId,receipt.id);
+ const original=await f.client.request('/agent/requests/'+requestId);
+ assert.equal(original.id,receipt.id);
+ const before=f.counts();
+ await assert.rejects(createSqlClarification(f.client,{...args,background:'yes'}));
+ assert.deepEqual(f.counts(),before);assert.equal(before.jobs,0);
 });

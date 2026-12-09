@@ -4,6 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {runV2Cli} from '../../bin/shuduo.mjs';
 import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
 import {readInvitedSqlContext} from '../../src/v2/invited-sql-context-client.mjs';
+import {appendSqlClarification} from '../../src/v2/sql-clarification-snapshot.mjs';
 import {fundContextId} from '../../src/v2/fund-contexts.mjs';
 
 function savedContext() {
@@ -70,4 +71,27 @@ test('a fund preparation is bound to the verified original task request',async()
     const changed=structuredClone(receipt);change(changed);
     await assert.rejects(read(changed));
   }
+});
+
+test('history opened by task ID reads only an explicitly requested, matching clarification transcript',async()=>{
+  const {taskId,receipt}=savedContext();
+  const parent={id:randomUUID(),contextId:receipt.contextId,message:'计算持仓和年化波动率',usedTokens:16,attempts:[{usageEstimated:false}]};
+  const source={sql:'SELECT 1',originalRequest:parent.message,contextId:parent.contextId,
+    question:'尚无价格序列，是否先计算当日资产？',binding:{taskId:parent.id,evidenceDigest:'a'.repeat(64)}};
+  const history=appendSqlClarification(parent,source,receipt.message);
+  const views=[];
+  const client={request:async path=>{views.push(path);return {...receipt,clarification:history};}};
+  let cli;
+  assert.equal(await runV2Cli(['agent','invited-task-context','--id',taskId,'--include-clarification'],{},
+    {client,output:s=>{cli=JSON.parse(s);},error:s=>assert.fail(s)}),0);
+  assert.deepEqual(cli.clarification,history);
+  const mcp=JSON.parse(await handleV2Mcp({id:1,method:'tools/call',
+    params:{name:'agent_invited_task_context',arguments:{taskId,includeClarification:true}}},{client}));
+  assert.deepEqual(mcp.result.structuredContent,cli);
+  assert.deepEqual(views,Array(2).fill('/agent/tasks/'+taskId+'/chat-context?include=clarification'));
+  await assert.rejects(readInvitedSqlContext(client,{taskId}));
+  await assert.rejects(readInvitedSqlContext({request:async()=>({...receipt,clarification:{...history,originalRequest:'另一个需求'}})},
+    {taskId,includeClarification:true}));
+  await assert.rejects(readInvitedSqlContext({request:async()=>({...receipt,message:'另一个答复',clarification:history})},
+    {taskId,includeClarification:true}));
 });
