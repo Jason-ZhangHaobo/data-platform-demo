@@ -32,7 +32,7 @@ import { readFundReportQuality, runFundReportQuality } from '../src/v2/fund-repo
 import { readWealthConsumption } from '../src/v2/wealth-report-consumption-client.mjs';
 import {readReportProvenance} from '../src/v2/report-provenance-client.mjs';
 import {readPrivateBatchSummary} from "../src/v2/private-batch-report-client.mjs";
-import {readPrivateBatchCustomerAnalysis} from "../src/v2/private-batch-customer-analysis-client.mjs";
+import {readPrivateBatchCustomerAnalysis,readPrivateBatchCustomerCsv} from "../src/v2/private-batch-customer-analysis-client.mjs";
 import {readBatchArchive} from "../src/v2/private-batch-archive-client.mjs";
 import{submitServiceGateWrite,lookupServiceGateWrite}from'../src/v2/service-contract-gate-client.mjs';
 import{publishedReportSourceSchema,publishedReportMetricIds}from'../src/v2/published-report-request.mjs';
@@ -423,6 +423,10 @@ const tools = [
   { name: "report_run", description: "对固定快照实际运行KPI/柱状/饼图聚合并保存摘要。", inputSchema: { type: "object", properties: { reportId: { type: "string" } }, required: ["reportId"] } },
   {name:"report_provenance",description:"只读核对确切报表运行的冻结需求、澄清、审阅与产物摘要；不依赖当前聊天、不计算。",inputSchema:{type:"object",properties:{reportId:{type:"string"},runId:{type:"string"}},required:["reportId","runId"],additionalProperties:false}},
   {name:"report_batch_summary",description:"读取本人私有 Agent 发布批次的固定快照汇总和发布溯源。",inputSchema:batchReportInputSchema},
+  {name:"report_batch_customer_csv",description:"从已核对的原发布批次导出一个脱敏客户的五指标 CSV。使用该批客户分析返回的客户键和摘要。",
+    inputSchema:{...batchReportInputSchema,properties:{...batchReportInputSchema.properties,
+      customerKey:publicationProperties.packageDigest,analysisDigest:publicationProperties.packageDigest},
+      required:["source","customerKey","analysisDigest"]},annotations:{readOnlyHint:true}},
   {name:"report_batch_customer_analysis",description:"读取本人 Agent 发布批次内各脱敏客户的资产、持仓、证券数量、资产类别和行业分布。",inputSchema:batchReportInputSchema,annotations:{readOnlyHint:true}},
   {name:"report_batch_archive",description:"按原请求编号只读核对本账号的报表归档及审阅依据。",inputSchema:{type:"object",properties:{requestId:{type:"string"}},required:["requestId"],additionalProperties:false}},
   { name: "report_export", description: "导出指定运行的聚合CSV。未指定时导出最后一次成功运行。", inputSchema: { type: "object", properties: { reportId: { type: "string" }, runId: { type: "string" } }, required: ["reportId"] } },
@@ -1163,6 +1167,7 @@ async function callTool(name, args = {}, client=defaultClient) {
     });
   if(name==='report_provenance')return readReportProvenance(client,args);
   if(name==='report_batch_summary')return readPrivateBatchSummary(client,{source:args.source});
+  if(name==='report_batch_customer_csv') return readPrivateBatchCustomerCsv(client,args);
   if(name==='report_batch_customer_analysis'){
     const summary=await readPrivateBatchSummary(client,{source:args.source});
     return readPrivateBatchCustomerAnalysis(client,summary);

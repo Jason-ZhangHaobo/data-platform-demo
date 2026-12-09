@@ -318,7 +318,7 @@ export async function verifyMysqlAgentPublication() {
     const call=async(path,status,{body,headers,key}={})=>{
       const response=await fetch("http://127.0.0.1:"+instance.port+(path==="/invoke"?path:"/api/v2"+path),{
         method:body===undefined?"GET":"POST",signal:AbortSignal.timeout(8000),
-        headers:{"Content-Type":"application/json","X-Shuduo-Client":"cli",Connection:"close",Origin:origin,
+        headers:{Accept:"application/json","Content-Type":"application/json","X-Shuduo-Client":"cli",Connection:"close",Origin:origin,
           ...(key&&{"Idempotency-Key":key}),...headers},
         ...(body!==undefined&&{body:JSON.stringify(body)}),
       });
@@ -553,6 +553,17 @@ export async function verifyMysqlAgentPublication() {
         params:{name:"report_batch_customer_analysis",arguments:{source}}},{client}));
       assert.deepEqual(cliReport,report);
       assert.deepEqual(mcpReport.result.structuredContent,report);
+      const customer = report.customers[batchIds.indexOf(batchId)];
+      const exportFile = join(root,"customer-"+batchId+".csv");
+      assert.equal(await runV2Cli(["reports","batch-customer-csv","--source-file",sourceFile,
+        "--customer-key",customer.customerKey,"--analysis-digest",report.digest,"--out-file",exportFile],
+        {},{client,output:()=>{},error:()=>{}}),0);
+      const csv = await readFile(exportFile,"utf8");
+      const mcpExport = JSON.parse(await handleV2Mcp({jsonrpc:"2.0",id:2,method:"tools/call",
+        params:{name:"report_batch_customer_csv",arguments:{source,customerKey:customer.customerKey,analysisDigest:report.digest}}},{client}));
+      assert.equal(mcpExport.result.structuredContent.content,csv);
+      assert.ok(csv.includes(customer.clientLabel) && csv.includes(customer.totalAssets) && csv.includes(batchId));
+      assert.ok(!csv.includes(report.customers.find(other=>other.customerKey!==customer.customerKey).clientLabel));
       reportDigests.add(report.digest);
     }
     assert.equal(reportDigests.size,2);
@@ -585,7 +596,7 @@ export async function verifyMysqlAgentPublication() {
       deliveryTestSqlExecuted:workers.every(worker=>worker.result.testSqlValidation.passed),
       authorizedConsumerRequests:consumptions.reduce((sum,item)=>sum+item.requestCount,0),
       consumedBatches:consumptions.length,revokedApplications:applicationRecords.service_app.length,
-      verifiedCustomerReports:reportDigests.size,customerReportCliMcpMatch:true,
+      verifiedCustomerReports:reportDigests.size,customerReportCliMcpMatch:true,selectedCustomerCsvCliMcpMatch:true,
       contextId:context.id,verifiedTotalAssetsPerBatch:"3250.00",
       recoveredBatchDapiXapi:true,revocationAndReadOnlyReceiptsRecovered:true};
   }finally{

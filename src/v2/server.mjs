@@ -186,7 +186,8 @@ import { fundReportQuality } from "./fund-report-quality.mjs";
 import { readWealthReportConsumption } from "./wealth-report-consumption.mjs";
 import { SecurityManager } from "./security.mjs";
 import { hasPublishedBinding, ReportDataStore, ReportManager } from "./reports.mjs";
-import { privateBatchReportQuery, privateBatchReportRoute, privateBatchCustomerAnalysisRoute } from "./private-batch-report-request.mjs";
+import { privateBatchCustomerCsv } from "./customer-analysis-csv.mjs";
+import { privateBatchReportQuery, privateBatchReportRoute, privateBatchCustomerAnalysisRoute, privateBatchCustomerCsvRoute, privateBatchCustomerCsvQuery } from "./private-batch-report-request.mjs";
 import { readPrivateBatchReport, readPrivateBatchCustomerAnalysis } from "./private-batch-report.mjs";
 import { archiveSha, batchArchiveRoute } from "./private-batch-archive-client.mjs";
 import { createPrivateBatchArchive } from "./private-batch-archive.mjs";
@@ -3807,12 +3808,26 @@ export function createV2Server(options = {}) {
         }
         throw fail(404, "未找到报表归档操作");
       }
-      if (method === "GET" && (path === "/api/v2" + privateBatchReportRoute || path === "/api/v2" + privateBatchCustomerAnalysisRoute)) {
+      const customerCsv = path === "/api/v2" + privateBatchCustomerCsvRoute;
+      if (method === "GET" && (customerCsv || path === "/api/v2" + privateBatchReportRoute || path === "/api/v2" + privateBatchCustomerAnalysisRoute)) {
         if (!privateDataServicesEnabled && !(publicReadOnly && savedServiceEvidenceEnabled))
           throw fail(404, "此环境未启用私有发布批次报表");
-        const {source, downloadDigest} = privateBatchReportQuery(url.searchParams);
+        const selection = customerCsv ? privateBatchCustomerCsvQuery(url.searchParams) : privateBatchReportQuery(url.searchParams);
+        const {source, downloadDigest} = selection;
         const actorId = auth.sessionFromHeaders(req.headers)?.user.id;
         const resources = {store, businessStore, project:PROJECT, actorId, source};
+        if (customerCsv) {
+          const analysis = readPrivateBatchCustomerAnalysis(resources);
+          if (analysis.digest !== selection.analysisDigest)
+            throw Object.assign(fail(409,"原批次客户分析已变化，请重新核对后导出"), {code:"CUSTOMER_ANALYSIS_DIGEST_CHANGED"});
+          if (!analysis.customers.some(customer => customer.customerKey === selection.customerKey))
+            throw fail(404,"原批次没有所选客户");
+          const file = privateBatchCustomerCsv(analysis,selection.customerKey,selection.analysisDigest);
+          if (req.headers.accept === "application/json") return json(res,200,file,{Vary:"Accept"});
+          res.writeHead(200, {"Content-Type":"text/csv; charset=utf-8", "Cache-Control":"no-store",
+            "X-Content-Type-Options":"nosniff", Vary:"Accept", "Content-Disposition":`attachment; filename="${file.name}"`});
+          return res.end(file.content);
+        }
         if (path === "/api/v2" + privateBatchCustomerAnalysisRoute) {
           if (downloadDigest !== null) throw fail(422, "客户分析只接受原批次来源参数");
           return json(res,200,readPrivateBatchCustomerAnalysis(resources));

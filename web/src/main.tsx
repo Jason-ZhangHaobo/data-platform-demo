@@ -333,6 +333,7 @@ async function requestApi<T>(
       signal: AbortSignal.timeout(privatePreview || path.endsWith("/advance") ? 180000 : 15000),
       method: body === undefined ? "GET" : "POST",
       headers: {
+        Accept: "application/json",
         "Content-Type": "application/json",
         "X-Shuduo-Client": "workbench",
         ...(requestOptions.actorId

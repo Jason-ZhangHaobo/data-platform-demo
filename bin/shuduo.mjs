@@ -37,7 +37,7 @@ import {readReportProvenance,checkedReportProvenance,downloadReportProvenance} f
 import { readFundReportQuality, runFundReportQuality } from '../src/v2/fund-report-quality-client.mjs';
 import { readWealthConsumption } from '../src/v2/wealth-report-consumption-client.mjs';
 import {checkedPrivateBatchReport, readPrivateBatchSummary} from "../src/v2/private-batch-report-client.mjs";
-import {readPrivateBatchCustomerAnalysis} from "../src/v2/private-batch-customer-analysis-client.mjs";
+import {readPrivateBatchCustomerAnalysis,readPrivateBatchCustomerCsv} from "../src/v2/private-batch-customer-analysis-client.mjs";
 import {checkedBatchArchive, prepareBatchArchive, readBatchArchive, submitBatchArchive} from "../src/v2/private-batch-archive-client.mjs";
 import{submitServiceGateWrite,lookupServiceGateWrite}from'../src/v2/service-contract-gate-client.mjs';
 import {agentReviewEvidencePath,publicationApprovalStep,publicationSelectorInput,publicationPreflightPath,
@@ -364,6 +364,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo reports verify-provenance --file evidence.json
   shuduo reports batch-summary --source-file source.json [--download-digest SHA256 --out-file batch.json]
   shuduo reports batch-customer-analysis --source-file source.json
+  shuduo reports batch-customer-csv --source-file source.json --customer-key KEY --analysis-digest SHA256 --out-file customer.csv
   shuduo reports verify-batch-summary --file batch.json
   shuduo reports prepare-batch-archive --file draft.json
   shuduo reports archive-batch --file reviewed.json --request-id UUID --confirm
@@ -2044,6 +2045,21 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       const source = jsonObject(readFileSync(required(parsed.options, "source_file"), "utf8"), "批次报表来源");
       const summary = await readPrivateBatchSummary(client, {source});
       result = await readPrivateBatchCustomerAnalysis(client, summary);
+    }
+    else if (resource === "reports" && action === "batch-customer-csv") {
+      const flags = argv.filter(token=>token.startsWith('--'));
+      const allowed = new Set(['--source-file','--customer-key','--analysis-digest','--out-file','--base-url']);
+      if (parsed.positionals.length !== 2 || new Set(flags).size !== flags.length || flags.some(flag=>!allowed.has(flag)))
+        throw Error('选客导出包含未知或重复参数');
+      const outFile = required(parsed.options, 'out_file');
+      if (lstatSync(outFile, {throwIfNoEntry:false})) throw Error('目标文件已存在，原文件未覆盖');
+      const source = jsonObject(readFileSync(required(parsed.options, 'source_file'), 'utf8'), '批次报表来源');
+      const analysisDigest = required(parsed.options, 'analysis_digest');
+      const file = await readPrivateBatchCustomerCsv(client, {
+        source, customerKey:required(parsed.options, 'customer_key'), analysisDigest,
+      });
+      saveNewAttachment(outFile, file.content);
+      result = {saved:true, name:file.name, batchId:source.batchId, analysisDigest};
     }
     else if (resource === "reports" && action === "verify-batch-summary") {
       const evidence = await checkedPrivateBatchReport(JSON.parse(readFileSync(required(parsed.options, "file"), "utf8")));
