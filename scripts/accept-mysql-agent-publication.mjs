@@ -13,6 +13,7 @@ import { createDeliveryPackage, sha256 } from "../src/v2/delivery.mjs";
 import { ReplicatedMetadataStore } from "../src/v2/metadata-replica.mjs";
 import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
 import { publicationHistoryPath, publicationPreflightPath, publicationRequestReceiptPath } from "../src/v2/publication-request.mjs";
+import { privateBatchCustomerAnalysisPath } from "../src/v2/private-batch-report-request.mjs";
 import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult, verifyQueuedSparkResult } from "../src/v2/remote-spark-queue.mjs";
 import { createRemoteSparkWorker } from "../src/v2/remote-spark-worker.mjs";
 import { signSchedulerTick } from "../src/v2/scheduler-tick.mjs";
@@ -512,6 +513,49 @@ export async function verifyMysqlAgentPublication() {
         await read(record.path,401,{});
       }
     }
+    const reportDigests=new Set();
+    const client={request:path=>read(path)};
+    for (const batchId of batchIds) {
+      const source={kind:"AGENT",taskId,releaseId:release.id,revisionId:release.sourceRevisionId,
+        runId:release.sourceRunId,packageDigest:release.packageDigest,batchId};
+      const reportPath=privateBatchCustomerAnalysisPath(source);
+      const report=await read(reportPath);
+      assert.deepEqual(report.source,source);
+      assert.equal(report.provenance.snapshotId,"release-run:"+batchId);
+      assert.equal(report.provenance.monitorEventId,committed.monitor_event.find(event=>event.releaseRunId===batchId).id);
+      assert.equal(report.context.id,"cash-change");
+      assert.equal(report.customers.length,2);
+      const expectedGroups=[
+        [["股票","金融","1000.00","0.666667"],["债券","公共事业","500.00","0.333333"]],
+        [["股票","金融","750.00","1.000000"]],
+      ];
+      for (const [index,customer] of report.customers.entries()) {
+        const row=expectedCashChangeRows[index];
+        assert.equal(customer.clientLabel,row.client_id.slice(0,3)+"***"+row.client_id.slice(-3));
+        assert.equal(customer.totalAssets,row.total_assets);
+        assert.equal(customer.holdingMarketValue,row.holding_market_value);
+        assert.equal(customer.availableCash,row.available_cash);
+        assert.equal(customer.securityCount,row.security_count);
+        for(const [field,labelIndex] of [["assetClasses",0],["industries",1]]){
+          const expected=expectedGroups[index].map(group=>({label:group[labelIndex],marketValue:group[2],ratio:group[3]}));
+          assert.deepEqual(customer[field],expected);
+        }
+      }
+      assert.ok(!JSON.stringify(report).includes("CLIENT-"));
+      await read(reportPath,404,other);
+      await read(reportPath,401,{});
+      const sourceFile=join(root,"report-"+batchId+".json");
+      await writeFile(sourceFile,JSON.stringify(source),{flag:"wx",mode:0o600});
+      let cliReport;
+      assert.equal(await runV2Cli(["reports","batch-customer-analysis","--source-file",sourceFile],
+        {},{client,output:line=>{cliReport=JSON.parse(line);},error:()=>{}}),0);
+      const mcpReport=JSON.parse(await handleV2Mcp({jsonrpc:"2.0",id:1,method:"tools/call",
+        params:{name:"report_batch_customer_analysis",arguments:{source}}},{client}));
+      assert.deepEqual(cliReport,report);
+      assert.deepEqual(mcpReport.result.structuredContent,report);
+      reportDigests.add(report.digest);
+    }
+    assert.equal(reportDigests.size,2);
     const applicationRecords=await records("service_app","data_service_version");
     assert.equal(new Set(consumptions.map(item=>item.applicationId)).size,2);
     assert.deepEqual(applicationRecords.service_app.map(app=>app.id).sort(),consumptions.map(item=>item.applicationId).sort());
@@ -521,7 +565,6 @@ export async function verifyMysqlAgentPublication() {
     assert.deepEqual(applicationRecords.data_service_version.map(item=>item.id).sort(),versions.sort());
     assert.equal((await inspector.load(PROJECT)).revision,revisionBeforeReadOnly);
     assert.equal((await createdJobs()).length,2);
-    const client={request:path=>read(path)};
     let cli;
     assert.equal(await runV2Cli(["agent","publication-request","--id",taskId,"--request-id",requestId],{},
       {client,output:line=>{cli=JSON.parse(line);},error:()=>{}}),0);
@@ -542,6 +585,7 @@ export async function verifyMysqlAgentPublication() {
       deliveryTestSqlExecuted:workers.every(worker=>worker.result.testSqlValidation.passed),
       authorizedConsumerRequests:consumptions.reduce((sum,item)=>sum+item.requestCount,0),
       consumedBatches:consumptions.length,revokedApplications:applicationRecords.service_app.length,
+      verifiedCustomerReports:reportDigests.size,customerReportCliMcpMatch:true,
       contextId:context.id,verifiedTotalAssetsPerBatch:"3250.00",
       recoveredBatchDapiXapi:true,revocationAndReadOnlyReceiptsRecovered:true};
   }finally{

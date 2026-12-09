@@ -32,6 +32,7 @@ import { readFundReportQuality, runFundReportQuality } from '../src/v2/fund-repo
 import { readWealthConsumption } from '../src/v2/wealth-report-consumption-client.mjs';
 import {readReportProvenance} from '../src/v2/report-provenance-client.mjs';
 import {readPrivateBatchSummary} from "../src/v2/private-batch-report-client.mjs";
+import {readPrivateBatchCustomerAnalysis} from "../src/v2/private-batch-customer-analysis-client.mjs";
 import {readBatchArchive} from "../src/v2/private-batch-archive-client.mjs";
 import{submitServiceGateWrite,lookupServiceGateWrite}from'../src/v2/service-contract-gate-client.mjs';
 import{publishedReportSourceSchema,publishedReportMetricIds}from'../src/v2/published-report-request.mjs';
@@ -84,6 +85,12 @@ const syncConsentSchema = { type: "object", additionalProperties: false,
   required: ["scope", "packageDigest", "verificationId", "snapshotHash", "businessDate", "scheduleSpec", "confirmFrozenFictionalData"] };
 const distributionRollbackSchema={type:'object',additionalProperties:false,properties:{scope:{const:'LOCAL_TEST_RELEASE'},targetPackageDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},metadataHash:{type:'string',pattern:'^[a-f0-9]{64}$'},confirmFrozenFictionalData:{const:true}},required:['scope','targetPackageDigest','metadataHash','confirmFrozenFictionalData']};
 const nativeSyncReleaseRequestSchema={type:'object',additionalProperties:false,properties:Object.fromEntries(['taskId','deliveryId','packageId','verificationId','reviewId','requestId'].map(k=>[k,{type:'string',pattern:'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$'}]).concat(['packageDigest','syncRehearsalDigest'].map(k=>[k,{type:'string',pattern:'^[a-f0-9]{64}$'}]))),required:['taskId','deliveryId','packageId','verificationId','reviewId','requestId','packageDigest','syncRehearsalDigest']};
+const batchReportInputSchema = {
+  type:"object", properties:{source:{...publishedReportSourceSchema,
+    properties:{...publishedReportSourceSchema.properties,kind:{const:"AGENT"}},
+    required:[...publishedReportSourceSchema.required,"taskId"]}},
+  required:["source"],additionalProperties:false,
+};
 const tools = [
   {name:'data_service_batch_openapi',description:'取得原受邀任务指定发布批次、指定在服 DAPI 或 XAPI 版本的 OpenAPI 3.1 文档。只读已有记录。',inputSchema:{type:'object',additionalProperties:false,
     properties:{taskId:{type:'string',format:'uuid'},packageDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},releaseId:{type:'string',format:'uuid'},batchId:{type:'string',format:'uuid'},
@@ -415,7 +422,8 @@ const tools = [
   { name: "report_version", description: "创建报表新版本并固定当前数据集快照。", inputSchema: { type: "object", properties: { reportId: { type: "string" }, description: { type: "string" }, widgets: { type: "array", items: { type: "object" } } }, required: ["reportId", "description", "widgets"] } },
   { name: "report_run", description: "对固定快照实际运行KPI/柱状/饼图聚合并保存摘要。", inputSchema: { type: "object", properties: { reportId: { type: "string" } }, required: ["reportId"] } },
   {name:"report_provenance",description:"只读核对确切报表运行的冻结需求、澄清、审阅与产物摘要；不依赖当前聊天、不计算。",inputSchema:{type:"object",properties:{reportId:{type:"string"},runId:{type:"string"}},required:["reportId","runId"],additionalProperties:false}},
-  {name:"report_batch_summary",description:"读取本人私有 Agent 发布批次的固定快照汇总和发布溯源。",inputSchema:{type:"object",properties:{source:{...publishedReportSourceSchema,properties:{...publishedReportSourceSchema.properties,kind:{const:"AGENT"}},required:[...publishedReportSourceSchema.required,"taskId"]}},required:["source"],additionalProperties:false}},
+  {name:"report_batch_summary",description:"读取本人私有 Agent 发布批次的固定快照汇总和发布溯源。",inputSchema:batchReportInputSchema},
+  {name:"report_batch_customer_analysis",description:"读取本人 Agent 发布批次内各脱敏客户的资产、持仓、证券数量、资产类别和行业分布。",inputSchema:batchReportInputSchema,annotations:{readOnlyHint:true}},
   {name:"report_batch_archive",description:"按原请求编号只读核对本账号的报表归档及审阅依据。",inputSchema:{type:"object",properties:{requestId:{type:"string"}},required:["requestId"],additionalProperties:false}},
   { name: "report_export", description: "导出指定运行的聚合CSV。未指定时导出最后一次成功运行。", inputSchema: { type: "object", properties: { reportId: { type: "string" }, runId: { type: "string" } }, required: ["reportId"] } },
   { name: "report_plan_list", description: "列出传统报表方案；sourceBatchId指定时只列本账号同批次方案。", inputSchema: { type: "object", properties: {sourceBatchId:{type:'string'}} } },
@@ -1155,6 +1163,10 @@ async function callTool(name, args = {}, client=defaultClient) {
     });
   if(name==='report_provenance')return readReportProvenance(client,args);
   if(name==='report_batch_summary')return readPrivateBatchSummary(client,{source:args.source});
+  if(name==='report_batch_customer_analysis'){
+    const summary=await readPrivateBatchSummary(client,{source:args.source});
+    return readPrivateBatchCustomerAnalysis(client,summary);
+  }
   if(name==='report_batch_archive')return readBatchArchive(client,{requestId:args.requestId});
   if (name === "report_export") {
     const path = `/reports/${encodeURIComponent(args.reportId)}/export`;

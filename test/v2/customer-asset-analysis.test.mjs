@@ -16,6 +16,16 @@ const holding=(position,client,code,category,sector,value,tradeDate=date)=>[posi
 const result=(id,holdings,cash,total,count)=>({client_id:id,holding_market_value:holdings,available_cash:cash,total_assets:total,security_count:count});
 const group=(label,marketValue,ratio)=>({label,marketValue,ratio});
 
+test('registered stock-and-cash analysis retains cash and excludes non-stock exposure from both distributions',()=>{
+  const context=getContext('stock-cash-cash-change');
+  const [a,b]=customerAssetMetrics(context,context.expected,{stockOnly:true});
+  assert.deepEqual([a.totalAssets,a.holdingMarketValue,a.availableCash,a.securityCount],['1800.00','1000.00','800.00',1]);
+  assert.deepEqual([b.totalAssets,b.holdingMarketValue,b.availableCash,b.securityCount],['950.00','750.00','200.00',1]);
+  assert.deepEqual(a.assetClasses,[group('股票','1000.00','1.000000')]);
+  assert.deepEqual(a.industries,[group('金融','1000.00','1.000000')]);
+  assert.throws(()=>customerAssetMetrics(context,context.expected),{code:'CUSTOMER_ANALYSIS_UNPROVEN'});
+});
+
 test('uses customer/date grain, independent cash and unique securities for both distributions',()=>{
   const firstLot=holding('POS-1',first,'SEC-A','股票','金融','0.01');
   const context=snapshot([

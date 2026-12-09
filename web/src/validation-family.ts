@@ -19,3 +19,6 @@ export function regressionsMatchFamily(validation:{passed?:boolean;contractId?:s
     Array.isArray(cases)&&cases.length===family.contextIds.length&&cases.every(c=>c&&typeof c.contextId==="string")&&new Set(cases.map(c=>c.contextId)).size===family.contextIds.length&&
     family.contextIds.every(id=>cases.some(c=>c.contextId===id&&c.passed===true)));
 }
+export function supportsBatchCustomerAnalysis(contextId:string){
+  return legacyIds.includes(contextId)||stockIds.includes(contextId);
+}

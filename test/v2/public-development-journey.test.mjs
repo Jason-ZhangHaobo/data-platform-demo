@@ -58,7 +58,7 @@ import { privateReleasePendingLabel } from '../../src/v2/private-release-stage.m
 import { serviceSourceFromLocation } from '../../web/src/service-source-binding.ts';
 import { serviceBatchFromLocation } from '../../web/src/service-batch-scope.ts';
 import { agentConsumptionLocation, agentConsumptionReceiptSelection, checkedAgentConsumptionReceipt } from '../../web/src/agent-consumption-view.ts';
-import { privateBatchReportPath } from '../../src/v2/private-batch-report-request.mjs';
+import { privateBatchCustomerAnalysisPath, privateBatchReportPath } from '../../src/v2/private-batch-report-request.mjs';
 import { reportEvidenceDigest } from '../../src/v2/report-provenance-client.mjs';
 import { batchArchiveRoute, batchArchiveListPath, batchArchiveRequestPath, prepareBatchArchive, readBatchArchive, submitBatchArchive } from '../../src/v2/private-batch-archive-client.mjs';
 import { agentArchiveHref, agentArchivePin, checkedAgentArchive, clearAgentArchivePin } from '../../web/src/agent-archive-location.ts';
@@ -3394,6 +3394,37 @@ test('a killed publication CLI recovers both original batches through signed sch
     assert.ok(!(await denied.text()).includes(summary.provenance.snapshotDigest));
   }
   assert.notEqual(firstReport.body.digest,secondReport.body.digest);
+  for(const [index,batch] of monitorBatches.entries()){
+    const analysisPath=privateBatchCustomerAnalysisPath(batch.reportSource);
+    const analysis=await f.call(analysisPath);
+    assert.equal(analysis.status,200,analysis.body.code);
+    assert.equal(analysis.headers.get('cache-control'),'no-store');
+    assert.equal(analysis.body.summaryDigest,[firstReport,secondReport][index].body.digest);
+    assert.equal(analysis.body.source.batchId,batch.id);
+    const {customers,digest,...rest}=analysis.body;
+    assert.equal(await reportEvidenceDigest({...rest,customers}),digest);
+    assert.deepEqual(customers.map(c=>[c.totalAssets,c.holdingMarketValue,c.availableCash,c.securityCount]),
+      [['1800.00','1500.00','300.00',2],['950.00','750.00','200.00',1]]);
+    assert.deepEqual(customers[0].assetClasses.map(c=>[c.label,c.ratio]),[['股票','0.666667'],['债券','0.333333']]);
+    assert.deepEqual(customers[0].industries.map(c=>[c.label,c.ratio]),[['金融','0.666667'],['公共事业','0.333333']]);
+    assert.ok(!JSON.stringify(analysis.body).includes('CLIENT-'));
+    assert.equal((await fetch(f.base+analysisPath,{headers:{cookie:otherCookie}})).status,404);
+    assert.equal((await fetch(f.base+analysisPath)).status,401);
+    assert.equal((await f.call(analysisPath+'&download_digest='+digest)).status,422);
+  }
+  {
+    const firstBatch=f.store.get('release_run',monitorBatches[0].id,PROJECT);
+    const prepared=structuredClone(firstBatch.remoteSubmission.prepared);
+    const execution=JSON.parse(prepared.job.body);
+    execution.context.advisorId='another-fictional-advisor';
+    prepared.job.body=JSON.stringify(execution);
+    prepared.serialized=JSON.stringify(prepared.job);
+    f.store.update('release_run',firstBatch.id,PROJECT,{remoteSubmission:{...firstBatch.remoteSubmission,prepared}});
+    const changed=await f.call(privateBatchCustomerAnalysisPath(monitorBatches[0].reportSource));
+    assert.equal(changed.status,409);
+    assert.equal(changed.body.customers,undefined);
+    f.store.update('release_run',firstBatch.id,PROJECT,{remoteSubmission:firstBatch.remoteSubmission});
+  }
   const boundReport=monitorBatches[0].reportSource, boundPath=privateBatchReportPath(boundReport);
   const clientForReport={request:async path=>{
     const response=await f.call(path);
@@ -3406,6 +3437,15 @@ test('a killed publication CLI recovers both original batches through signed sch
   assert.deepEqual(JSON.parse(mcp.result.content[0].text),firstReport.body);
   const sourceFile=join(f.directory,'batch-report-source.json'), reportFile=join(f.directory,'batch-report.json');
   writeFileSync(sourceFile,JSON.stringify(boundReport),{mode:0o600});
+  const analysisFromApi=await f.call(privateBatchCustomerAnalysisPath(boundReport));
+  assert.equal(analysisFromApi.status,200);
+  let cliAnalysis;
+  assert.equal(await runV2Cli(['reports','batch-customer-analysis','--source-file',sourceFile],{},
+    {client:clientForReport,output:value=>{cliAnalysis=JSON.parse(value);},error:()=>{}}),0);
+  const analysisFromMcp=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',
+    params:{name:'report_batch_customer_analysis',arguments:{source:boundReport}}},{client:clientForReport}));
+  assert.deepEqual(cliAnalysis,analysisFromApi.body);
+  assert.deepEqual(analysisFromMcp.result.structuredContent,analysisFromApi.body);
   const downloadArgs=['reports','batch-summary','--source-file',sourceFile,'--download-digest',firstReport.body.digest,'--out-file',reportFile];
   assert.equal(await runV2Cli(downloadArgs,{},{client:clientForReport,output:()=>{},error:value=>{throw Error(value);}}),0);
   assert.equal(statSync(reportFile).mode&0o777,0o600);
