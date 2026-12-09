@@ -38,6 +38,10 @@ if [[ -f "$source_root/$test_file" || -f "$source_root/src/v2/invited-task-conte
   mkdir -p "$package_root/test/v2/fixtures"
   cp "$source_root/$test_file" "$package_root/$test_file"
   cp "$source_root/$fixture" "$package_root/$fixture"
+  clarification_fixture=test/v2/fixtures/sql-requirement.mjs
+  if [[ -f "$source_root/$clarification_fixture" ]]; then
+    cp "$source_root/$clarification_fixture" "$package_root/$clarification_fixture"
+  fi
   (cd "$package_root" && ./runtime/node --test "$test_file")
 else
   echo "Selected historical source predates the invited task HTTP test"
