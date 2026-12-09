@@ -192,6 +192,14 @@ function matchedDapiReceipt(source,plan,report,evidence,xapiEvidence,program) {
   return {dapiCallIdDigest:callIdDigest,dapiRowsDigest:call.resultHash,attribution:call.attribution};
 }
 
+export function verifySavedConsumerReport(plan, report, expectedSource) {
+  const metadata = consumerV2PlanEvidence(plan);
+  if (expectedSource !== undefined) check(same(expectedSource, metadata.source), "SOURCE_MISMATCH");
+  const program = expectedRequests(plan, metadata);
+  verifyReport(plan, report, metadata, program);
+  return {metadata, program};
+}
+
 export function bindExternalConsumption({ expectedSource, plan, report, taskEvidence, dapiEvidence } = {}) {
   const base = { schema: "shuduo-external-consumption-binding/v1", verificationScope: "REPORT_AND_PLATFORM_RECEIPT_CONSISTENCY",
     eligibleForExternalAcceptance: false, externalSystemVerified: false, agentIndependentE2E: false, publicDeployed: false };
@@ -201,10 +209,8 @@ export function bindExternalConsumption({ expectedSource, plan, report, taskEvid
     value?.testDouble === true || value?.synthetic === true || value?.executionEvidenceMode === "TEST_HARNESS"))
     return { ...base, status: "INELIGIBLE", reason: "NON_EXECUTION_EVIDENCE" };
   try {
-    const source = validateConsumerSource(expectedSource), metadata = consumerV2PlanEvidence(plan);
-    check(same(source, metadata.source), "SOURCE_MISMATCH");
-    const program = expectedRequests(plan, metadata);
-    verifyReport(plan, report, metadata, program);
+    const source = validateConsumerSource(expectedSource);
+    const {metadata, program} = verifySavedConsumerReport(plan, report, source);
     const {request:matched,attribution:xapiAttribution} = platformMatch(source, plan, report, taskEvidence);
     checkCallAttribution(xapiAttribution,report,program,matched);
     const {attribution:dapiAttribution,...dapi} = dapiEvidence===undefined ? {} : matchedDapiReceipt(source,plan,report,dapiEvidence,taskEvidence,program);

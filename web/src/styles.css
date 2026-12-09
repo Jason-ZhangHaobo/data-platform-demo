@@ -8299,6 +8299,11 @@ kbd {
 .ops-live-table-v2 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
 .ops-live-table-v2 td, .ops-live-table-v2 th { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .ops-live-table-v2 small { display: block; margin-top: 3px; font-weight: 400; }
+.ops-business-batches { max-height: none; }
+.ops-business-batches th, .ops-business-batches td { padding: 7px 4px; }
+.ops-business-batches td, .ops-business-batches th[scope="col"]:not(:first-child) {
+  text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
 .ops-publication-batches { container-type: inline-size; min-width: 0; max-height: none; overflow: visible; }
 .ops-publication-batches caption { text-align: left; padding: 8px 0 12px; color: var(--muted); }
 .ops-publication-batches caption span { display: inline-block; margin: 0 14px 4px 0; }

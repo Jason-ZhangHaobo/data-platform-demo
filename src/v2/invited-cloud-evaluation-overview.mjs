@@ -24,9 +24,9 @@ export const maxInvitedPublicationAttachmentBytes=64*1024;
 const fail=(status,message)=>Object.assign(Error(message),{status,publicMessage:message});
 
 function readManifest(manifestPath) {
-  const {state:manifest}=readCheckpoint(manifestPath,{privateFile:true});
+  const {state:manifest}=readCheckpoint(manifestPath,{privateFile:true,maxBytes:128*1024});
   if(!manifest||typeof manifest!=="object"||Array.isArray(manifest)||!Object.hasOwn(manifest,"checkpoint")||
-    Object.entries(manifest).some(([key,value])=>!manifestPaths.includes(key)||typeof value!=="string"||!isAbsolute(value)))
+    Object.entries(manifest).some(([key,value])=>key!=="businessEvidence"&&(!manifestPaths.includes(key)||typeof value!=="string"||!isAbsolute(value))))
     throw fail(409,"本机评测的原检查点未通过核对。");
   return manifest;
 }
@@ -51,9 +51,12 @@ function stageEvidence(attribution,outcome) {
 export async function invitedCloudEvaluationOverview(manifestPath) {
   if (manifestPath === undefined) return;
   try {
-    const {checkpoint,...paths}=readManifest(manifestPath);
-    const {readCloudV3Run}=await import("./cloud-v3-run.mjs");
-    const run=readCloudV3Run(checkpoint,{...paths,requireHttps:true});
+    const {checkpoint,businessEvidence,...paths}=readManifest(manifestPath);
+    const {readCloudV3Cases,summarizeCloudV3Run}=await import("./cloud-v3-run.mjs");
+    const records=readCloudV3Cases(checkpoint,paths);
+    const run=summarizeCloudV3Run(records,{requireHttps:true});
+    const business=businessEvidence===undefined ? undefined :
+      (await import("./invited-case-business.mjs")).readInvitedCaseBusiness(businessEvidence,records,run.cases);
     const current=run.cases.find(item=>item.caseId===run.nextCaseId);
     return {
       status:"VERIFIED", evidenceScope:"OFFLINE_INVITED_CLOUD_RECEIPTS",
@@ -70,9 +73,11 @@ export async function invitedCloudEvaluationOverview(manifestPath) {
       targetRequired:run.score.requiredSuccesses, targetRate:run.score.targetRate, nextCaseId:run.nextCaseId,
       ...(publicationStages.has(current?.checkpointStage)&&{
         publicationAttachmentCheck:{caseId:current.caseId,maxBytes:maxInvitedPublicationAttachmentBytes}}),
+      ...(business?.invalidIndex && {businessEvidenceStatus:"UNCONFIRMED"}),
       cases:run.cases.map(({caseId,status,checkpointStage,monitoringObservation,phaseAttribution,directAutonomousOutcome})=>({caseId,
         status:casesStatuses.has(status)?status:"UNCONFIRMED",
         ...(checkpointStage!==undefined && {stage:stages.has(checkpointStage)?checkpointStage:"UNCONFIRMED"}),
+        ...(business?.outcomes?.has(caseId) && {businessOutcome:business.outcomes.get(caseId)}),
         ...(phaseAttribution && {stageEvidence:stageEvidence(phaseAttribution,directAutonomousOutcome)}),
         ...(monitoringObservation && {monitoringObservation:{
           observedAt:monitoringObservation.observedAt,

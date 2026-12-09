@@ -390,7 +390,10 @@ export function readCloudV3Cases(path,{completionPath,nextPath,nextCompletionPat
 }
 
 export function readCloudV3Run(path,options) {
-  const {original,fullPlan,entries}=readCloudV3Cases(path,options);
+  return summarizeCloudV3Run(readCloudV3Cases(path,options),options);
+}
+
+export function summarizeCloudV3Run({original,fullPlan,entries},options) {
   const {state,text}=original, contractId=fullPlan.contract.id, completion=entries[0].completion;
   if(options?.requireHttps && new URL(state.origin).protocol!=="https:") stop("正式回执须来自 HTTPS 受邀入口");
   const cases=cloudV3CaseProgress(fullPlan,entries);
