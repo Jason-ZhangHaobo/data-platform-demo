@@ -206,6 +206,7 @@ import{compareSqlRuns}from'./run-comparison.mjs';
 import { agentEvidenceJourney } from "./agent-journey.mjs";
 import { storedAgentReviewEvidence } from "./agent-review-evidence.mjs";
 import { storedAgentExecutionEvidence } from "./agent-execution-evidence.mjs";
+import { invitedTaskDebug } from "./invited-task-debug.mjs";
 import { invitedDeliveryRecord, invitedRehearsalChecks, invitedTaskContext, savedInvitedTaskDelivery, supportsInvitedSqlContext } from "./invited-task-context.mjs";
 import { readInvitedDeliverySelection } from "./invited-task-delivery.mjs";
 import { storedBackgroundPreparationEvidence } from "./delivery-preparation-evidence.mjs";
@@ -4538,12 +4539,17 @@ export function createV2Server(options = {}) {
           return json(res, 200, exposeValidationRecord(get("python_run", run.id)));
         }
       }
-      const invitedContextRoute=path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/chat-context$/);
+      const invitedContextRoute=path.match(/^\/api\/v2\/agent\/tasks\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/(chat-context|chat-debug)$/);
       if (invitedContextRoute && method==='GET') {
         if (local) throw fail(404,'此入口属于受邀开发工作台');
         const session=auth.sessionFromHeaders(req.headers);
         if (req.headers.authorization!==undefined || !session) throw fail(403,'请使用原开发任务创建者的项目会话');
         const requestId=url.searchParams.get('request_id')??undefined;
+        if (invitedContextRoute[2]==='chat-debug') {
+          if (url.searchParams.size!==Number(requestId!==undefined) || requestId!==undefined&&!/^[A-Za-z0-9_-]{1,100}$/.test(requestId))
+            throw fail(422,'请指定原任务和可选的原创建请求编号');
+          return json(res,200,invitedTaskDebug({store,project:PROJECT,actorId:session.user.id,taskId:invitedContextRoute[1],requestId}));
+        }
         const include=url.searchParams.get('include');
         if (url.searchParams.size!==Number(requestId!==undefined)+Number(include!==null)||
             requestId!==undefined&&!/^[A-Za-z0-9_-]{1,100}$/.test(requestId)||

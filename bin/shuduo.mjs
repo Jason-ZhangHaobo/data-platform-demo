@@ -59,6 +59,7 @@ import {readChatChangeDelivery,prepareChatChangeDelivery} from "../src/v2/chat-c
 import {readChatChangePublication,reviewedChatChangeInput,publishChatChange} from "../src/v2/chat-change-publication-client.mjs";
 import {readChatChangeConsumption} from "../src/v2/chat-change-consumption-client.mjs";
 import {readInvitedSqlContext} from "../src/v2/invited-sql-context-client.mjs";
+import {readInvitedSqlDebug} from "../src/v2/invited-sql-debug-client.mjs";
 import {readInvitedTaskDelivery} from "../src/v2/invited-task-delivery-client.mjs";
 import {recoverInvitedSqlStart,submitInvitedSqlStart} from "../src/v2/invited-sql-start.mjs";
 import {readDerivedComparison} from "../src/v2/derived-comparison-client.mjs";
@@ -110,6 +111,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent approve --id INTENT_ID --destination MODULE_ID
   shuduo agent graph --id INTENT_ID
   shuduo agent chat-development --id INTENT_ID
+  shuduo agent invited-task-debug --id TASK_ID [--request-id ORIGINAL_REQUEST_ID]
   shuduo agent invited-task-context --id TASK_ID [--request-id ORIGINAL_REQUEST_ID] [--include-clarification]
   shuduo agent invited-task-delivery --id TASK_ID --revision-id REVISION_ID --revision-hash SHA256 --run-id RUN_ID [--delivery-id DELIVERY_ID] [--download-digest PACKAGE_SHA256 --out-file NEW_BUNDLE_JSON]
   shuduo agent invited-start --context CONTEXT_ID --message "开发需求" --request-id ORIGINAL_UUID --confirm [--rehearse-files]
@@ -701,6 +703,13 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       result=submit?await submitInvitedSqlStart(client,{requestId,confirm:parsed.options.confirm,
         contextId:required(parsed.options,"context"),message:required(parsed.options,"message"),
         ...(parsed.options.rehearse_files===undefined?{}:{rehearseFiles:parsed.options.rehearse_files})}):await recoverInvitedSqlStart(client,{requestId});
+    }
+    else if(resource==="agent" && action==="invited-task-debug") {
+      const flags=new Set(['--id','--request-id','--base-url']);
+      if(parsed.positionals.length!==2 || argv.filter(token=>token.startsWith('--')).some(flag=>!flags.delete(flag)))
+        throw Error('调试记录只接受原任务编号及可选的原创建请求编号');
+      result=await readInvitedSqlDebug(client,{taskId:required(parsed.options,'id'),
+        ...(parsed.options.request_id===undefined?{}:{requestId:required(parsed.options,'request_id')})});
     }
     else if(resource==="agent" && action==="invited-task-context")
       result=await readInvitedSqlContext(client,{taskId:required(parsed.options,"id"),

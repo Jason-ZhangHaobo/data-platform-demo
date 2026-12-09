@@ -7,6 +7,7 @@ import './invited-task-chat.css';
 
 const InvitedTaskClarification=lazy(()=>import('./InvitedTaskClarification'));
 const InvitedTaskDelivery=lazy(()=>import('./InvitedTaskDelivery'));
+const InvitedTaskDebug=lazy(()=>import('./InvitedTaskDebug'));
 type Props={api:<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})=>Promise<T>;authenticated:boolean;start?:InvitedStartWindow;observeDevelopment?:boolean;onLogin:()=>void;onEditor:(href:string)=>void};
 const labels:Record<string,string>={SUCCEEDED:'成功',FAILED:'失败',CANCELLED:'已取消',INTERRUPTED:'已中断',VALIDATION_FAILED:'断言未通过',
   RUNNING:'运行中',QUEUED:'已排队',PENDING:'等待记录',PASSED:'通过',UNCONFIRMED:'待核对'};
@@ -29,6 +30,16 @@ export function invitedBackgroundState(receipt:BackgroundReceipt|null, taskId:st
   return ['PAUSED','EXPIRED','CANCELLED','COMPLETED'].includes(receipt.status??'')?'PAUSED':'UNKNOWN';
 }
 const backgroundLabels={ACTIVE:'后台已接收委托',INACTIVE:'原任务已登记，尚未确认后台委托。可在原任务编辑器查看并继续。',PAUSED:'后台委托当前未运行，可在原任务编辑器核对。',UNKNOWN:'后台委托状态待核对，可重新读取原任务。'};
+
+export function InvitedDebugDisclosure({api,task,contexts,onReloadTask}:{api:Props['api'];task:InvitedSqlContextReceipt;contexts?:InvitedStartWindow['contexts'];onReloadTask:()=>void}) {
+  const [open,setOpen]=useState(false);
+  return <div className="invited-debug-disclosure">
+    <button className="button" type="button" aria-expanded={open} onClick={()=>setOpen(!open)}>{open?'收起调试过程':'查看调试过程'}</button>
+    {open&&<Suspense fallback={<p role="status">正在加载调试过程…</p>}>
+      <InvitedTaskDebug api={api} task={task} contexts={contexts} onReloadTask={onReloadTask}/>
+    </Suspense>}
+  </div>;
+}
 
 export function InvitedTaskEvidence({value}:{value:InvitedSqlContextReceipt}){
   const {revision,run}=value;
@@ -113,6 +124,9 @@ export default function InvitedTaskChat({api,authenticated,start,observeDevelopm
         <button className="button" disabled={!current} onClick={()=>setAttempt(n=>n+1)}><RefreshCw size={13}/>重新读取</button></div>
         {changed&&<p role="status">此任务的代码或运行记录已更新。下方显示当前保存的版本。</p>}
         {!current?<p role="status">正在读取原任务…</p>:('error' in current?<p role="alert">原任务暂不可用。{current.error}</p>:<InvitedTaskEvidence value={current.value}/>)}
+        {!changed&&value&&<InvitedDebugDisclosure
+          key={JSON.stringify([recordKey,value.taskStage,value.taskStatus,value.attemptCount,value.revision?.hash,value.run?.id,value.run?.status])}
+          api={api} task={value} contexts={start?.contexts} onReloadTask={()=>setAttempt(n=>n+1)}/>}
         {value&&(value.clarification||value.taskStage==='REQUIREMENT_CLARIFICATION_REQUIRED'||new URL(location.href).searchParams.has('invited_clarified_from'))&&
           <Suspense fallback={<p role="status">正在核对原问题…</p>}><InvitedTaskClarification key={recordKey}
             api={api} task={value} access={start}/></Suspense>}

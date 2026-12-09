@@ -1,4 +1,4 @@
-import {distributionMetadataForContext} from './output-contract-metadata.mjs';
+import {sqlRepairContract} from './sql-repair-vocabulary.mjs';
 import {fundRequirementScope} from './fund-requirement-contract.mjs';
 import { getContext,validationFamilyForContext } from "./context.mjs";
 import {createHash}from'node:crypto';
@@ -7,10 +7,6 @@ import{sqlConditionReferences}from'./sql-condition-references.mjs';
 import {syncSqlContextId, syncSqlContractId} from './sync-sql-contract.mjs';
 
 const protocol = "SECURITIES_SQL_REPAIR_FEEDBACK_V1";
-const legacyFields = ["client_id", "holding_market_value", "available_cash", "total_assets", "security_count"];
-const legacyKinds = ["VALUE_MISMATCH", "INVALID_NUMBER", "CLIENT_COUNT", "DUPLICATE_CLIENT", "CLIENT_SCOPE", "OUTPUT_FIELDS"];
-const fieldsFor=id=>fundRequirementScope(id)?.metrics.map(metric=>metric.field)??distributionMetadataForContext(id)?.fields.map(f=>f.name)??legacyFields;
-const kindsFor=id=>distributionMetadataForContext(id)?[...legacyKinds,"ROW_COUNT","DUPLICATE_KEY","GROUP_SCOPE","DECIMAL_RANGE"]:legacyKinds;
 const syncFeedbackContract = (contextId, contractId) => contextId === syncSqlContextId && contractId === syncSqlContractId;
 
 export function fundSqlRepairMessage(run, contextId) {
@@ -67,7 +63,7 @@ export function buildSqlRepairFeedback(run, contextId, {currentSql}={}) {
       (validation.contractId !== family.id && !frozen) ||
       !Array.isArray(validation.regressions) || validation.regressions.length !== family.contextIds.length)
     return undefined;
-  const fields=fieldsFor(contextId),issueKinds=kindsFor(contextId);
+  const {fields,issueKinds}=sqlRepairContract(contextId);
   const cases = new Map();
   for (const row of validation.regressions) {
     if (!row || !family.contextIds.includes(row.contextId) || cases.has(row.contextId) || typeof row.passed !== "boolean" ||
@@ -80,8 +76,7 @@ export function buildSqlRepairFeedback(run, contextId, {currentSql}={}) {
   return safeSqlRepairFeedback({ protocol, contextId, contractId: validation.contractId, checks: family.contextIds.map(id => cases.get(id)),...(valueLineage?{valueLineage}:{}) }, contextId,{currentSql});
 }
 
-function safeValueLineage(value,contextId,currentSql){
- const fields=fieldsFor(contextId);
+function safeValueLineage(value,contextId,currentSql,fields){
  if(typeof currentSql!=='string'||!currentSql.length||currentSql.length>20000||value?.protocol!=='shuduo-sql-value-lineage-summary/v1'||value.analysis!=='STATIC_VALUE_DEPENDENCIES'||value.rowSetImpactAnalyzed!==false)return;
  const context=getContext(contextId),sourceSqlHash=createHash('sha256').update(currentSql).digest('hex'),schemaHash=sqlLineageSchemaHash(context),known=new Map(context.tables.map(t=>[t.name,new Set(t.columns.map(c=>c[0]))]));
  if(value.sourceSqlHash!==sourceSqlHash||value.schemaHash!==schemaHash||!Array.isArray(value.fields)||value.fields.length!==fields.length)return;
@@ -92,7 +87,9 @@ function safeValueLineage(value,contextId,currentSql){
 }
 
 export function safeSqlRepairFeedback(value, contextId,{currentSql}={}) {
-  const family = validationFamilyForContext(contextId),fields=fieldsFor(contextId),issueKinds=kindsFor(contextId);
+  const family = validationFamilyForContext(contextId),contract=sqlRepairContract(contextId);
+  if (!contract) return;
+  const {fields,issueKinds}=contract;
   if (!family || value?.protocol !== protocol || value.contextId !== contextId ||
       (value.contractId !== family.id && !syncFeedbackContract(contextId, value.contractId)) ||
       !Array.isArray(value.checks) || value.checks.length !== family.contextIds.length) return undefined;
@@ -110,6 +107,6 @@ export function safeSqlRepairFeedback(value, contextId,{currentSql}={}) {
   }
   const failedCaseCount = checks.filter(check => !check.passed).length;
   if (!failedCaseCount) return undefined;
-  const valueLineage=safeValueLineage(value.valueLineage,contextId,currentSql);
+  const valueLineage=safeValueLineage(value.valueLineage,contextId,currentSql,fields);
   return { protocol, contextId, contractId: value.contractId, checks, passedCaseCount: checks.length - failedCaseCount, failedCaseCount,...(valueLineage?{valueLineage}:{}) };
 }

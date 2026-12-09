@@ -16,6 +16,8 @@ async function componentUrl(name) {
   for (const dependency of ['agent-delivery-evidence-read','service-source-binding','service-consumption-scope'])
     source = source.replaceAll(`from "./${dependency}"`, `from ${JSON.stringify(new URL(`../../../web/src/${dependency}.ts`,import.meta.url).href)}`);
   source = source.replaceAll('from "../../src/v2/trading-calendar-client.mjs"', `from ${JSON.stringify(new URL('../../../src/v2/trading-calendar-client.mjs', import.meta.url).href)}`);
+  if (name === 'InvitedTaskDebug') source=source.replace('from "../../src/v2/invited-sql-debug-client.mjs"',
+    `from ${JSON.stringify(new URL('../../../src/v2/invited-sql-debug-client.mjs',import.meta.url).href)}`);
   source = source.replace('import "./sync-output-schema.css";', '');
   if (name === 'InvitedTaskChat') {
     for (const [specifier,target] of [

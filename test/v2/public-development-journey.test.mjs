@@ -1527,7 +1527,26 @@ async function developWorkbenchInBackground(t,f,taskPath,created,definition,meas
   const current=(await f.call(taskPath)).body, [delivery]=originalDeliveries();
   assert.equal(current.status,'SUCCEEDED');
   assert.deepEqual(current.attempts.map(({status})=>status),expectedStatuses);
-  if(failedRun)assert.notEqual(failedRun.id,current.runId);
+  if(failedRun){
+    const debug=await f.call(taskPath+'/chat-debug');
+    assert.equal(debug.status,200);
+    assert.deepEqual(debug.body.attempts.map(row=>[row.state,row.run?.id,row.run?.status]),[
+      ['RECORDED',failedRun.id,'VALIDATION_FAILED'],['RECORDED',current.runId,'SUCCEEDED'],
+    ]);
+    assert.notEqual(debug.body.attempts[0].revision.hash,debug.body.attempts[1].revision.hash);
+    const reads=[], readOnlyClient={request:async path=>{
+      reads.push(path);
+      const response=await f.call(path);assert.equal(response.status,200);return response.body;
+    }};
+    let cliHistory;
+    assert.equal(await runV2Cli(['agent','invited-task-debug','--id',current.id],{},
+      {client:readOnlyClient,output:s=>{cliHistory=JSON.parse(s);},error:s=>assert.fail(s)}),0);
+    const rpc=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'agent_invited_task_debug',arguments:{taskId:current.id}}},{client:readOnlyClient}));
+    assert.deepEqual(cliHistory,debug.body);
+    assert.deepEqual(rpc.result?.structuredContent,debug.body);
+    assert.deepEqual(reads,[taskPath+'/chat-debug',taskPath+'/chat-debug']);
+  }
   assert.deepEqual(f.counts(),{modelCalls:before.modelCalls+attempts.length,jobCreates:before.jobCreates+attempts.length});
   assert.equal(originalDeliveries().length,1);
   assert.equal(f.store.list('delivery_package',PROJECT).length,packageCount+1);
