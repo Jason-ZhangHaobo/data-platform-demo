@@ -1,5 +1,5 @@
 import {checkedCustomerMetrics} from './customer-asset-analysis-client.mjs';
-import {privateBatchCustomerAnalysisPath} from './private-batch-report-request.mjs';
+import {privateBatchCustomerAnalysisPath,privateBatchCustomerCsvPath} from './private-batch-report-request.mjs';
 import {reportEvidenceDigest} from './report-provenance-client.mjs';
 
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -35,4 +35,15 @@ export async function checkedPrivateBatchCustomerAnalysis(value, summary) {
 export async function readPrivateBatchCustomerAnalysis(client, summary) {
   const path=privateBatchCustomerAnalysisPath(summary.source);
   return checkedPrivateBatchCustomerAnalysis(await client.request(path),summary);
+}
+
+export async function readPrivateBatchCustomerCsv(client, {source, customerKey, analysisDigest}) {
+  const file = await client.request(privateBatchCustomerCsvPath(source, customerKey, analysisDigest));
+  const filename = typeof file?.name === 'string' &&
+    /^shuduo-customer-assets-\d{4}-\d{2}-\d{2}-([a-f0-9]{8})-([a-f0-9]{8}|customer-[1-9]\d{0,2})\.csv$/.exec(file.name);
+  if (!exact(file, ['name','content']) || !filename || filename[1] !== source.batchId.slice(0,8) ||
+      (filename[2] !== customerKey.slice(0,8) && !filename[2].startsWith('customer-')) ||
+      typeof file.content !== 'string' || !file.content.startsWith('客户,业务日,项目,分类,数值,单位,持仓市值占比,口径或来源\n'))
+    throw Error('未取得所选客户的原批次 CSV，请重新核对。');
+  return file;
 }

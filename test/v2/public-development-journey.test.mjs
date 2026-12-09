@@ -58,7 +58,8 @@ import { privateReleasePendingLabel } from '../../src/v2/private-release-stage.m
 import { serviceSourceFromLocation } from '../../web/src/service-source-binding.ts';
 import { serviceBatchFromLocation } from '../../web/src/service-batch-scope.ts';
 import { agentConsumptionLocation, agentConsumptionReceiptSelection, checkedAgentConsumptionReceipt } from '../../web/src/agent-consumption-view.ts';
-import { privateBatchCustomerAnalysisPath, privateBatchReportPath } from '../../src/v2/private-batch-report-request.mjs';
+import { privateBatchCustomerCsv } from '../../src/v2/customer-analysis-csv.mjs';
+import { privateBatchCustomerAnalysisPath, privateBatchReportPath, privateBatchCustomerCsvPath } from '../../src/v2/private-batch-report-request.mjs';
 import { reportEvidenceDigest } from '../../src/v2/report-provenance-client.mjs';
 import { batchArchiveRoute, batchArchiveListPath, batchArchiveRequestPath, prepareBatchArchive, readBatchArchive, submitBatchArchive } from '../../src/v2/private-batch-archive-client.mjs';
 import { agentArchiveHref, agentArchivePin, checkedAgentArchive, clearAgentArchivePin } from '../../web/src/agent-archive-location.ts';
@@ -318,10 +319,10 @@ async function fixture(t,{eventsEnabled=false,startupPreflight=false,structuredR
     const port=stableOrigin && base ? Number(new URL(base).port) : 0;
     await new Promise(r => app.server.listen(port, '127.0.0.1', r)); base = `http://127.0.0.1:${app.server.address().port}/api/v2`;
   };
-  const call = async (path, body, key = 'original-pilot-task', {signal, nativeDownload = false, rawResponse = false} = {}) => {
+  const call = async (path, body, key = 'original-pilot-task', {signal, nativeDownload = false, rawResponse = false, accept} = {}) => {
     const r = await fetch(base + path, { signal, method: body === undefined ? 'GET' : 'POST', headers: {
       ...(nativeDownload ? {} : { 'content-type': 'application/json', 'x-shuduo-client': 'workbench', origin: env.V2_PUBLIC_ORIGIN, 'idempotency-key': key }),
-      ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? {cookie, ...(nativeDownload ? {} : {'x-csrf-token': csrf})} : {}),
+      ...(accept ? {accept} : {}), ...(stableOrigin ? {connection:'close'} : {}), ...(cookie ? {cookie, ...(nativeDownload ? {} : {'x-csrf-token': csrf})} : {}),
     }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     if (rawResponse) return r;
     return { status: r.status, body: await r.json(), cookies: r.headers.getSetCookie(), headers: r.headers };
@@ -3411,6 +3412,40 @@ test('a killed publication CLI recovers both original batches through signed sch
     assert.equal((await fetch(f.base+analysisPath,{headers:{cookie:otherCookie}})).status,404);
     assert.equal((await fetch(f.base+analysisPath)).status,401);
     assert.equal((await f.call(analysisPath+'&download_digest='+digest)).status,422);
+    const selected = customers[index];
+    const selectedPath = privateBatchCustomerCsvPath(batch.reportSource,selected.customerKey,digest);
+    const expectedFile = privateBatchCustomerCsv(analysis.body,selected.customerKey,digest);
+    const csv = await f.call(selectedPath,undefined,undefined,{nativeDownload:true, rawResponse:true});
+    assert.equal(csv.status,200);
+    assert.equal(csv.headers.get('content-type'),'text/csv; charset=utf-8');
+    assert.equal(csv.headers.get('cache-control'),'no-store');
+    assert.equal(csv.headers.get('x-content-type-options'),'nosniff');
+    assert.equal(csv.headers.get('vary'),'Accept');
+    assert.equal(csv.headers.get('content-disposition'),`attachment; filename="${expectedFile.name}"`);
+    const csvText = await csv.text();
+    assert.equal(csvText,expectedFile.content);
+    assert.ok(csvText.includes(selected.clientLabel));
+    assert.ok(!csvText.includes(customers[1-index].clientLabel));
+    const envelope = await f.call(selectedPath,undefined,undefined,{accept:'application/json'});
+    assert.deepEqual(envelope.body,expectedFile);
+    assert.equal(envelope.headers.get('cache-control'),'no-store');
+    assert.equal(envelope.headers.get('vary'),'Accept');
+    assert.equal(envelope.headers.get('content-disposition'),null);
+    const stale = privateBatchCustomerCsvPath(batch.reportSource,selected.customerKey,'f'.repeat(64));
+    const absent = privateBatchCustomerCsvPath(batch.reportSource,'0'.repeat(64),digest);
+    const noKey = new URL(f.base+selectedPath); noKey.searchParams.delete('customer_key');
+    const invalid = new URL(f.base+selectedPath); invalid.searchParams.set('analysis_digest','invalid');
+    for (const [target,status] of [[stale,409],[absent,404],[selectedPath+'&customer_key='+selected.customerKey,422],
+      [selectedPath+'&analysis_digest='+digest,422],[selectedPath+'&download_digest='+digest,422],
+      [noKey.pathname.slice('/api/v2'.length)+noKey.search,422],[invalid.pathname.slice('/api/v2'.length)+invalid.search,422]]) {
+      const rejected = await f.call(target,undefined,undefined,{rawResponse:true});
+      assert.equal(rejected.status,status);
+      assert.equal(rejected.headers.get('content-disposition'),null);
+      assert.ok(!(await rejected.text()).includes(selected.clientLabel));
+    }
+    assert.equal((await fetch(f.base+selectedPath)).status,401);
+    assert.equal((await fetch(f.base+selectedPath,{headers:{cookie:otherCookie}})).status,404);
+
   }
   {
     const firstBatch=f.store.get('release_run',monitorBatches[0].id,PROJECT);
@@ -3427,7 +3462,7 @@ test('a killed publication CLI recovers both original batches through signed sch
   }
   const boundReport=monitorBatches[0].reportSource, boundPath=privateBatchReportPath(boundReport);
   const clientForReport={request:async path=>{
-    const response=await f.call(path);
+    const response=await f.call(path,undefined,undefined,{accept:'application/json'});
     assert.equal(response.status,200);
     return response.body;
   }};
@@ -3446,6 +3481,22 @@ test('a killed publication CLI recovers both original batches through signed sch
     params:{name:'report_batch_customer_analysis',arguments:{source:boundReport}}},{client:clientForReport}));
   assert.deepEqual(cliAnalysis,analysisFromApi.body);
   assert.deepEqual(analysisFromMcp.result.structuredContent,analysisFromApi.body);
+  const selectedFile = join(f.directory,'selected-customer.csv');
+  const customerKey = cliAnalysis.customers[1].customerKey;
+  const csvArgs = ['reports','batch-customer-csv','--source-file',sourceFile,'--customer-key',customerKey,
+    '--analysis-digest',cliAnalysis.digest,'--out-file',selectedFile];
+  let exportReceipt;
+  assert.equal(await runV2Cli(csvArgs,{},{client:clientForReport,output:s=>{exportReceipt=JSON.parse(s);},error:()=>{}}),0);
+  assert.equal(statSync(selectedFile).mode & 0o777,0o600);
+  const csvTool = JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',
+    params:{name:'report_batch_customer_csv',arguments:{source:boundReport,customerKey,analysisDigest:cliAnalysis.digest}}},
+    {client:clientForReport})).result.structuredContent;
+  assert.equal(csvTool.name,exportReceipt.name);
+  assert.equal(readFileSync(selectedFile,'utf8'),csvTool.content);
+  assert.ok(csvTool.content.includes(cliAnalysis.customers[1].clientLabel));
+  assert.ok(!csvTool.content.includes(cliAnalysis.customers[0].clientLabel));
+  assert.equal(await runV2Cli(csvArgs,{},{client:clientForReport,output:()=>{},error:()=>{}}),1);
+  assert.equal(readFileSync(selectedFile,'utf8'),csvTool.content);
   const downloadArgs=['reports','batch-summary','--source-file',sourceFile,'--download-digest',firstReport.body.digest,'--out-file',reportFile];
   assert.equal(await runV2Cli(downloadArgs,{},{client:clientForReport,output:()=>{},error:value=>{throw Error(value);}}),0);
   assert.equal(statSync(reportFile).mode&0o777,0o600);

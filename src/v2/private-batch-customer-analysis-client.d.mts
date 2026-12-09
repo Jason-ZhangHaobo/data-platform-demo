@@ -14,3 +14,7 @@ export type PrivateBatchCustomerAnalysis = {
 
 export function checkedPrivateBatchCustomerAnalysis(value:unknown, summary:PrivateBatchSummary):Promise<PrivateBatchCustomerAnalysis>;
 export function readPrivateBatchCustomerAnalysis(client:{request(path:string):Promise<unknown>}, summary:PrivateBatchSummary):Promise<PrivateBatchCustomerAnalysis>;
+
+export function readPrivateBatchCustomerCsv(client:{request(path:string):Promise<unknown>}, selection:{
+  source:PrivateBatchSummary['source']; customerKey:string; analysisDigest:string;
+}):Promise<{name:string;content:string}>;

@@ -26,6 +26,18 @@
 
 API 使用 `GET /api/v2/reports/published/customer-analysis`，来源参数与原批次汇总相同。CLI 使用 `shuduo reports batch-customer-analysis --source-file source.json`，MCP 使用 `report_batch_customer_analysis`。两者先核对原汇总，再读取并验证客户分析摘要。用户须使用该 Agent 任务所属人的有效会话。
 
+### 导出当前客户的五指标
+
+在独立 Agent 对话或运维的原批次报表中选择客户，点击「导出所选客户 CSV」。文件按业务日列出脱敏客户的资产、持仓、现金、证券数及两类分布，并记录原批次、发布版本、代码版本和快照摘要。两张分布表的分母都是该客户在所选口径下的持仓市值，现金单列。导出前会回查同一批次。切换客户、批次或失去访问权限时，当前下载随即失效。
+
+CLI 与 MCP 均可先从批次客户分析结果取出所选客户的 `customerKey` 和本次 `digest`。CLI 将文件保存到指定的新路径：
+
+```sh
+shuduo reports batch-customer-csv --source-file source.json --customer-key "$customer_key" --analysis-digest "$analysis_digest" --out-file customer.csv
+```
+
+MCP 工具 `report_batch_customer_csv` 接受 `source`、`customerKey` 与 `analysisDigest`。两者与工作台共用 `GET /api/v2/reports/published/customer-analysis/export`。原生下载使用同一来源参数及 `customer_key`、`analysis_digest`。使用 `Accept: application/json` 可读取文件名和 CSV 内容。过期摘要返回 409，客户端应重新读取当前分析并重新选择。
+
 ## 从 MySQL 持仓发布批次生成客户资产分析
 
 在独立 Agent 的发布监控选择“查看第 2 批资产分析报表”，核对来源后创建报表。保存的请求会定位到这次发布、批次、报表版本及报表运行。重新打开该链接、报表目录中的原运行或 Agent 报表历史，都可以切换客户查看五项指标。客户名称使用脱敏标签。
