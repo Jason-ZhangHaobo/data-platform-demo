@@ -6,7 +6,7 @@ const baseUrl='https://securities.example.invalid/api/v2';
 const ready=()=>Response.json({authenticated:false,mode:'INVITATION_SESSION'});
 const sentinel='synthetic-response-detail-not-for-display';
 
-function attempt(sequence) {
+function attempt(sequence,now=Date.now) {
   const calls=[], waits=[];
   const fetchImpl=async(url,options)=>{
     calls.push(url);
@@ -15,14 +15,16 @@ function attempt(sequence) {
     assert.equal(options.redirect,'error');
     assert.equal(options.credentials,'omit');
     assert.equal(options.cache,'no-store');
-    assert.deepEqual([...new Headers(options.headers).keys()],['accept']);
+    const headers=new Headers(options.headers);
+    assert.deepEqual([...headers.keys()],['accept','x-shuduo-client']);
+    assert.equal(headers.get('x-shuduo-client'),'cli');
     assert.equal(options.body,undefined);
     assert.ok(options.signal instanceof AbortSignal);
     const next=sequence[calls.length-1];
     if (next instanceof Error) throw next;
     return next;
   };
-  return {calls,waits,run:()=>waitForInvitedLogin({baseUrl,fetchImpl,wait:async ms=>{waits.push(ms);}})};
+  return {calls,waits,run:()=>waitForInvitedLogin({baseUrl,fetchImpl,now,wait:async ms=>{waits.push(ms);}})};
 }
 
 test('cold and busy invitation service requires only anonymous same-origin reads until ready',async()=>{
@@ -31,6 +33,26 @@ test('cold and busy invitation service requires only anonymous same-origin reads
   await r.run();
   assert.equal(r.calls.length,3);
   assert.deepEqual(r.waits,[1500,3500]);
+});
+
+test('anonymous readiness waits for a database recovery cooldown, including an HTTP date',async()=>{
+  const now=Date.UTC(2026,11,9,12);
+  for (const [header,expected] of [['60',60000],[new Date(now+23000).toUTCString(),23000],['invalid',1500]]) {
+    const recovery=Response.json({code:'CLOUD_STARTUP_UNAVAILABLE'},{status:503,headers:{'retry-after':header}});
+    const r=attempt([recovery,ready()],()=>now);
+    await r.run();
+    assert.deepEqual(r.waits,[expected]);assert.equal(r.calls.length,2);
+  }
+});
+
+test('cooldowns exceeding the remaining wait budget stop before an early retry',async()=>{
+  for (const headers of [['120'],['60','6']]) {
+    const r=attempt(headers.map(value=>Response.json({code:'CLOUD_STARTUP_UNAVAILABLE'},
+      {status:503,headers:{'retry-after':value}})));
+    await assert.rejects(r.run(),{code:'LOGIN_PREFLIGHT_RETRY_LATER'});
+    assert.equal(r.calls.length,headers.length);
+    assert.deepEqual(r.waits,headers.length===1?[]:[60000]);
+  }
 });
 
 test('a known transient transport or gateway failure can recover on the next read',async()=>{

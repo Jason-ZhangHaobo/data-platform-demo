@@ -199,6 +199,74 @@ test("an unreachable MySQL keeps only the public preview and restores the origin
   assert.equal(listener.server.listenerCount("request"),1);
 });
 
+test("the anonymous CLI session read can start one shared recovery after the MySQL cooldown", { timeout: 8000 }, async t => {
+  const options = fixture(t), gate = Promise.withResolvers(), reopening = Promise.withResolvers();
+  const env = { ...cloudEnv };
+  let time = 0, opens = 0;
+  const listener = startCloudV2Listener(env, {
+    ...options, host: "127.0.0.1", port: 0, retryClock: () => time,
+    openMetadataBackend: async () => {
+      if (++opens === 1) throw Object.assign(Error("Fictional MySQL outage"), {
+        code: "MYSQL_CONNECT_RETRIES_EXHAUSTED", transient: true,
+      });
+      reopening.resolve();
+      await gate.promise;
+      return new MemorySnapshotBackend();
+    },
+    createDataBackend: () => new MemoryDataStateBackend(), createRunner: () => undefined,
+  });
+  t.after(async () => { gate.resolve(); await listener.close(); });
+  await once(listener.server, "listening");
+  assert.equal(await listener.ready, undefined);
+  const base = "http://127.0.0.1:" + listener.server.address().port;
+  env.V2_PUBLIC_ORIGIN = base;
+  const path = "/api/v2/auth/session", combined = "/api/v2/status?include=session";
+  const cli = { "x-shuduo-client": "cli" }, workbench = { "x-shuduo-client": "workbench" };
+  const read = (target, init = {}) => fetch(base + target, { signal: AbortSignal.timeout(3800), ...init });
+  const cooling = await read(path, { headers: cli });
+  assert.equal(cooling.status, 503);
+  assert.equal(cooling.headers.get("retry-after"), "60");
+  assert.equal((await cooling.json()).code, "CLOUD_STARTUP_UNAVAILABLE");
+
+  time = 60_000;
+  for (const [target, headers] of [
+    [path, {}], [path, workbench], [combined, cli], [path + "?probe=1", cli], [path + "/", cli],
+    [path, { ...cli, cookie: "" }], [path, { ...cli, cookie: "session=fixture" }],
+    [path, { ...cli, authorization: "" }], [path, { ...cli, authorization: "Bearer fixture" }],
+  ]) {
+    const denied = await read(target, { headers });
+    assert.equal(denied.status, 503);
+    assert.equal((await denied.json()).code, "CLOUD_STARTUP_UNAVAILABLE");
+    assert.equal(denied.headers.get("set-cookie"), null);
+  }
+  assert.equal((await read(path, { method: "POST", headers: cli })).status, 403);
+  assert.equal((await read(path, { headers: { ...cli, origin: "https://other.invalid" } })).status, 403);
+  assert.equal((await read(path, { headers: { ...cli, "x-project-id": "foreign-project" } })).status, 403);
+  assert.equal(opens, 1);
+
+  const guestRead = read(path, { headers: cli });
+  assert.equal(await Promise.race([reopening.promise.then(() => "started"), guestRead.then(() => "returned")]), "started");
+  const arrival = once(listener.server, "request");
+  const combinedRead = read(combined, { headers: workbench });
+  await arrival;
+  const excess = await read(path, { headers: cli });
+  assert.equal(excess.status, 503);
+  assert.equal((await excess.json()).code, "CLOUD_STARTUP_PENDING");
+  assert.equal((await read("/v2/")).status, 200);
+  gate.resolve();
+
+  const [guest, status] = await Promise.all([guestRead, combinedRead]);
+  assert.equal(guest.status, 200);
+  assert.equal(guest.headers.get("set-cookie"), null);
+  const session = await guest.json();
+  assert.equal(session.authenticated, false);
+  assert.equal(session.readOnly, true);
+  assert.deepEqual(session, await (await read(path)).json());
+  assert.equal(status.status, 200);
+  assert.deepEqual((await status.json()).session, session);
+  assert.equal(opens, 2);
+});
+
 test("a failed prefetched Worker check preserves restored read-only state", async t => {
   const options = fixture(t);
   const runner = () => assert.fail("Startup must not execute Spark");

@@ -24,6 +24,7 @@ const diagnostics = new Map([
   ['SESSION_ARGUMENTS_INVALID', usage],
   ['LOGIN_EMAIL_REQUIRED', '请用 --email 指定受邀账号的邮箱。'],
   ['LOGIN_PREFLIGHT_PENDING', '服务仍在恢复或繁忙，本次尚未提交密码。请稍后再登录。'],
+  ['LOGIN_PREFLIGHT_RETRY_LATER', '服务要求的重试间隔超出本次自动等待预算（累计 65 秒）。请稍后重新运行登录命令。'],
   ['LOGIN_PREFLIGHT_RATE_LIMITED', '登录服务已限流，本次尚未提交密码。请稍后再登录。'],
   ['LOGIN_PREFLIGHT_UNCONFIRMED', '无法确认受邀登录服务已就绪，本次尚未提交密码。请核对地址和网络。'],
   ['LOGIN_INPUT_INVALID', '密码输入无效，请输入单行数舵登录密码。'],
@@ -76,10 +77,12 @@ export async function runSessionCli(argv, env=process.env, {
     }
     if(!args.email)throw Object.assign(Error(),{code:'LOGIN_EMAIL_REQUIRED'});
     assertNewSessionFile(args.file);
-    const password=await readSessionPassword(input,prompt);
     const url=new URL(baseUrl);
-    if(url.protocol==='https:'&&!['127.0.0.1','localhost','[::1]'].includes(url.hostname))
+    if(url.protocol==='https:'&&!['127.0.0.1','localhost','[::1]'].includes(url.hostname)) {
+      if(input.isTTY)prompt('正在确认登录服务，请等候密码提示。\n');
       await waitForInvitedLogin({baseUrl,fetchImpl,wait});
+    }
+    const password=await readSessionPassword(input,prompt);
     const result=await loginSession({baseUrl,projectId,email:args.email,password,path:args.file,fetchImpl});
     out(JSON.stringify(result));
     return 0;
