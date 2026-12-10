@@ -14,6 +14,7 @@ import { fundContext } from "./fund-lookthrough.mjs";
 import { fundAgentTaskConsumption } from "./fund-agent-task-consumption.mjs";
 import { privateTaskConsumption } from "./private-task-consumption.mjs";
 import { createServicePilotGuard, assertServiceMutation } from "./public-service-access.mjs";
+import {isInvitedPagesGrantKey,assertPagesGrantWindow,pagesGrantBinding,pagesGrantSelection,readPagesGrant} from './invited-pages-grant.mjs';
 import {createDurableServiceAgent} from './durable-service-agent.mjs';
 import {assertServiceAgentMutation} from './private-service-agent-policy.mjs';
 import {consumerCredentialProof,consumerDigest} from './consumer-source.mjs';
@@ -450,6 +451,13 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
     if(method==="GET" && path.endsWith("/calls") && !path.match(new RegExp(`/${uuid}/calls$`))){const id=url.searchParams.get("service_id");if(id)service(a,id);return {status:200,body:manager.listCalls(id??undefined).filter(c=>owned(a,get("data_service",c.serviceId))&&callOwned(a,c))};}
     const key=req.headers["idempotency-key"];
     const dedup=(namespace,b,create)=>{if(typeof key!=="string"||key.length<1||key.length>100)throw fail(422,"缺少幂等键");return store.deduplicate(`${project}:private-service:${owner}:${namespace}:${key}`,serviceHash(b),create);};
+    const appRequestPrefix='/api/v2/data-services/applications/requests/';
+    const pagesReadService=id=>pilot.assertService(service(a,id));
+    if(method==='GET' && path.startsWith(appRequestPrefix) && isInvitedPagesGrantKey(path.slice(appRequestPrefix.length))){
+      assertPagesGrantWindow(pilotConfig,a,ingress,now?.()??Date.now(),req.headers.authorization);
+      return {status:200,body:readPagesGrant({store,project,owner,requestId:path.slice(appRequestPrefix.length),config:pilotConfig,
+        getApplication:id=>manager.application(id),guard:pilot,readService:pagesReadService})};
+    }
     const reviewedRequest=path.match(new RegExp(`^/api/v2/data-services/applications/requests/(${uuid})$`));
     if (method==="GET" && reviewedRequest) {
       const id=store.deduplicatedId(`${project}:private-service:${owner}:app:${reviewedRequest[1]}`);
@@ -460,7 +468,8 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       return {status:200,body:serviceGrantReceipt(application)};
     }
     if(method==="POST" && path.endsWith("/applications")){
-      const b=bodyKeys(await readBody(req),["name","serviceIds","customerAccess","expectedVersionGrants"]);
+      const pages=typeof key==='string' && key.startsWith('invited-pages-');
+      const {pagesGrantDigest,...b}=bodyKeys(await readBody(req),["name","serviceIds","customerAccess","expectedVersionGrants",...(pages?["pagesGrantDigest"]:[])]);
       const reviewed=Object.hasOwn(b,"expectedVersionGrants");
       if (reviewed) serviceGrantRequestPath(key);
       if(!Array.isArray(b.serviceIds))throw fail(422,"授权服务列表无效");for(const id of b.serviceIds){
@@ -468,9 +477,20 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
         if (!pilot && item.publishedVersion?.outputContractId===fundDapiContract.id)
           throw fail(403,"基金凭证须在确切的消费窗口签发","PUBLIC_SERVICE_TARGET_MISMATCH");
       }
-      let issued;const record=dedup("app",b,()=>{
+      let binding;
+      if(pages){
+        if(!isInvitedPagesGrantKey(key)||reviewed||Object.hasOwn(b,'customerAccess'))throw fail(422,'分页签发请求格式无效');
+        assertPagesGrantWindow(pilotConfig,a,ingress,now?.()??Date.now(),req.headers.authorization);
+        if(b.name!==pilotConfig.plan.applicationName)throw fail(403,'签发名称不属于本次分页计划');
+        if(typeof pagesGrantDigest!=='string' || !/^[a-f0-9]{64}$/.test(pagesGrantDigest))
+          throw fail(422,'分页签发需要原窗口和固定版本的确认摘要','INVITED_PAGES_GRANT_DIGEST_REQUIRED');
+        binding=pagesGrantBinding(pilotConfig,b.serviceIds,pagesReadService);
+        if(pagesGrantDigest!==serviceHash(pagesGrantSelection(key,binding)))
+          throw fail(409,'原分页签发窗口或固定版本已经变化，请核对原申请','INVITED_PAGES_GRANT_BINDING_CHANGED');
+      }
+      let issued;const record=dedup(pages?'pages-grant':'app',pages?{body:b,binding}:b,()=>{
         pilot?.assertApplicationCreate(b);
-        const versions=pilot?.reviewedApplicationVersions?.(b.serviceIds);
+        const versions=pages?{[binding.dapiServiceId]:binding.dapiVersionId,[binding.xapiServiceId]:binding.xapiVersionId}:pilot?.reviewedApplicationVersions?.(b.serviceIds);
         issued=manager.createApplication(versions&&!reviewed?{...b,expectedVersionGrants:versions}:b,{expiresAt:pilot?.applicationTags.expiresAt});
         return store.update("service_app",issued.application.id,project,{createdBy:owner,...pilot?.applicationTags,
           ...(ingress==='HTTP'||ingress==='INTERNAL'?{issuanceEvidence:{mode:'AUTHENTICATED_SESSION',requestDigest:consumerDigest(key),

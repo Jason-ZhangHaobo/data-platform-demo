@@ -52,7 +52,7 @@ export function privateServiceRoute(method,path,{agentPlanning=false,agentRead=f
   else if(method==="GET" && new RegExp(`^/api/v2/data-services/(dapis|xapis)/requests/${uuid}$`).test(p))allowed=[];
   else if(method==="GET" && new RegExp(`^/api/v2/data-services/(dapis|xapis)/${uuid}/switch-requests/${uuid}$`).test(p))
     allowed=["versionId","expectedPublishedVersionId","configHash"];
-  else if(method==="GET" && new RegExp(`^/api/v2/data-services/applications/requests/${uuid}$`).test(p))allowed=[];
+  else if(method==="GET" && new RegExp(`^/api/v2/data-services/applications/requests/(?:invited-pages-)?${uuid}$`).test(p))allowed=[];
   else if(method==="POST" && new RegExp(`^/api/v2/data-services/applications/${uuid}/revoke$`).test(p))allowed=[];
   else if(method==="GET" && new RegExp(`^/api/v2/data-services/(dapis|xapis)/${uuid}(?:/(openapi|calls|recovery|history))?$`).test(p))allowed=[];
   else if(method==="POST" && new RegExp(`^/api/v2/data-services/(dapis|xapis)/${uuid}/(versions|test|publish|activate)$`).test(p))allowed=[];

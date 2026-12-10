@@ -60,6 +60,7 @@ import {readPublicationHistoryAttachment} from "../src/v2/publication-history-fi
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
+import {readInvitedPagesGrant} from "../src/v2/invited-pages-grant-client.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
 import {readServiceSwitchRequest} from "../src/v2/service-switch-request.mjs";
@@ -283,6 +284,8 @@ const tools = [
   { name: "data_service_recovery", description: "使用当前平台身份读取私有服务启动标识、快照完整性和恢复对照；不执行计算、不发凭证，单份报告不代表冷启动验收。", inputSchema: { type: "object", additionalProperties: false, properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string", format: "uuid" } }, required: ["type", "serviceId"] } },
   { name: "data_service_calls", description: "读取数据服务调用日志，可按服务过滤。", inputSchema: { type: "object", properties: { serviceId: { type: "string" } } } },
   { name: "service_application_list", description: "列出调用应用与授权，不返回令牌或令牌哈希。", inputSchema: { type: "object", properties: {} } },
+  { name:"service_invited_pages_grant",description:"在本次受邀消费窗口只读核对本人原分页签发请求，仅返回原应用、批次、授权版本及状态。",
+    inputSchema:{type:"object",properties:{requestId:{type:"string",pattern:"^invited-pages-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"}},required:["requestId"],additionalProperties:false},annotations:{readOnlyHint:true}},
   { name: "service_application_request", description: "按原请求号只读核对已审阅的凭证签发结果，不返回令牌。", inputSchema:{type:"object",additionalProperties:false,properties:{requestId:{type:"string",format:"uuid"}},required:["requestId"]},annotations:{readOnlyHint:true} },
   { name: "service_application_create", description: "创建调用应用并仅显示一次令牌。可为客户资产服务限定单一客户并脱敏指定字段。请先取得用户对服务范围和有效期的明确确认。", inputSchema: { type: "object", properties: {
     name: { type: "string" }, serviceIds: { type: "array", items: { type: "string" } },
@@ -842,6 +845,7 @@ async function callTool(name, args = {}, client=defaultClient) {
     );
   if (name === "service_application_list")
     return client.request("/data-services/applications");
+  if (name === "service_invited_pages_grant") return readInvitedPagesGrant(client,args);
   if (name === "service_application_request")
     return client.request(serviceGrantRequestPath(args.requestId));
   if (name === "service_application_create") {

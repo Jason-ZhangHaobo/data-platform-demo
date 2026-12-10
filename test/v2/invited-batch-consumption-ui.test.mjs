@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {pinInvitedPublication,pinInvitedBatch,invitedTaskSelection,invitedEditorLocation} from '../../web/src/invited-task-location.ts';
-import {prepareInvitedServices,readInvitedServiceCatalog,checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable} from '../../web/src/invited-batch-services.ts';
+import {pinInvitedPublication,pinInvitedBatch,pinInvitedPagesGrant,invitedTaskSelection,invitedEditorLocation} from '../../web/src/invited-task-location.ts';
+import {issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable} from '../../web/src/invited-batch-services.ts';
 import {runInvitedConsumptionPages,runInvitedFundConsumptionPages,checkedConsumerPage,invitedPagePlan,invitedPaginationStatus} from '../../web/src/invited-consumption-pages.ts';
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 import {fundContractId} from '../../web/src/service-composition.ts';
@@ -39,6 +39,16 @@ test('the selected batch and original request survive an editor round trip witho
   assert.equal(returned.searchParams.get('invited_batch'),pair[1]);
   assert.equal(returned.searchParams.get('invited_consume_request'),request);
   assert.equal(pinInvitedBatch(returned.href,releaseId,pair,pair[0]).searchParams.has('invited_consume_request'),false);
+  const pagesKey='invited-pages-'+uuid();
+  const issuance=pinInvitedPagesGrant(selected.href,releaseId,pair,pair[1],pagesKey);
+  assert.equal(issuance.searchParams.get('invited_pages_grant'),pagesKey.slice('invited-pages-'.length));
+  assert.equal(pinInvitedBatch(issuance.href,releaseId,pair,pair[1],request).searchParams.get('invited_pages_grant'),
+    issuance.searchParams.get('invited_pages_grant'));
+  assert.equal(pinInvitedBatch(issuance.href,releaseId,pair,pair[0]).searchParams.has('invited_pages_grant'),false);
+  assert.throws(()=>pinInvitedPagesGrant(issuance.href,releaseId,pair,pair[1],'invited-pages-'+uuid()));
+  for(const field of ['invited_batch','invited_release']){
+    const wrong=new URL(issuance);wrong.searchParams.delete(field);assert.equal(invitedTaskSelection(wrong.href),null);
+  }
   assert.throws(()=>pinInvitedBatch(selected.href,releaseId,pair,uuid()));
   assert.throws(()=>pinInvitedBatch(selected.href,uuid(),pair,pair[1]));
   for(const mutate of [q=>q.delete('invited_release'),q=>q.delete('invited_batch'),q=>q.append('invited_consume_request',request)]){
@@ -77,9 +87,17 @@ function fixture(t,total=2,{revokeFault,fund=false,corruptFundPage=false}={}){
   const unit=type=>type==='DAPI'?'FUND_EXPOSURE_ROWS':'PORTFOLIO_DATE_GROUPS';
   const app={id:uuid(),scope:source.scope,pilotId:scope.pilotId,pilotStartsAt:Date.parse(scope.startsAt),name:scope.plan.applicationName,
     expiresAt:scope.expiresAt,status:'ACTIVE',serviceIds:[all[0].id,all[2].id]};
-  let issued=false,requestId,posts=0,badRows=false,checks=0,revokeAttempts=0,revocationReads=0;
+  let issued=false,grantKey,requestId,posts=0,badRows=false,checks=0,revokeAttempts=0,revocationReads=0;
   const api=async(path,body,options)=>{
     if(body===undefined){
+      if(path.startsWith('/data-services/applications/requests/')){
+        if(!issued || !grantKey?.startsWith('invited-pages-') || path.split('/').at(-1)!==grantKey)
+          throw Object.assign(Error('no matching fixture request'),{status:404,code:'INVITED_PAGES_GRANT_NOT_FOUND'});
+        return {protocol:'shuduo-invited-pages-grant/v1',requestId:grantKey,applicationId:app.id,status:app.status,
+          pilotId:scope.pilotId,startsAt:scope.startsAt,expiresAt:scope.expiresAt,
+          sourceBinding:{taskId:source.taskId,releaseId:source.releaseId,packageDigest:source.packageDigest,sourceReleaseRunId:batchId},
+          dapiServiceId:all[0].id,dapiVersionId:all[0].currentVersion.id,xapiServiceId:all[2].id,xapiVersionId:all[2].currentVersion.id};
+      }
       if(path.startsWith('/data-services/sources?'))return [run];
       if(path.endsWith('applications')){
         if(revokeAttempts)revocationReads++;
@@ -90,7 +108,7 @@ function fixture(t,total=2,{revokeFault,fund=false,corruptFundPage=false}={}){
     }else{
       posts++;
       if(path.endsWith('/applications')){
-        assert.equal(issued,false);issued=true;
+        assert.equal(issued,false);issued=true;grantKey=options.idempotencyKey;
         return {application:app,tokenShownOnce:true,token:'sz_'+'private_'+'x'.repeat(32)};
       }
       if(path.endsWith('/consumption-jobs')){
@@ -125,7 +143,7 @@ function fixture(t,total=2,{revokeFault,fund=false,corruptFundPage=false}={}){
         {...sourceEvidence,...(corruptFundPage?{batchId:uuid()}:{})}:{protocol:'shuduo-fund-composition-source/v1',children:[sourceEvidence,sourceEvidence]}}:{}),
       data:badRows?[{client_id:'wrong'}]:rows[s.serviceType].slice((page-1)*pageSize,page*pageSize),pagination:{page,pageSize,total:pageTotal,totalPages}});
   });
-  const perform=(transport=api)=>(fund?runInvitedFundConsumptionPages:runInvitedConsumptionPages)(transport,scope,source,batchId,()=>{},id=>{requestId=id;},()=>{});
+  const perform=(transport=api,rememberGrant,retry)=>(fund?runInvitedFundConsumptionPages:runInvitedConsumptionPages)(transport,scope,source,batchId,()=>{},id=>{requestId=id;},()=>{},rememberGrant,retry);
   return {source,scope,batchId,perform,app,api,services:all,counts:()=>[posts,checks],
     revocationTraffic:()=>[revokeAttempts,revocationReads],badRows:()=>{badRows=true;}};
 }
@@ -256,12 +274,118 @@ for(const fault of ['catalog disconnect','catalog app changed','issuance respons
       return response;
     };
     await assert.rejects(f.perform(transport));
-    const confirmed=fault.startsWith('catalog');
-    assert.deepEqual(revoked,confirmed?['/data-services/applications/'+f.app.id+'/revoke']:[]);
-    assert.equal(f.app.status,confirmed?'REVOKED':'ACTIVE');
+    assert.deepEqual(revoked,['/data-services/applications/'+f.app.id+'/revoke']);
+    assert.equal(f.app.status,'REVOKED');
     const recovered=await readInvitedServiceCatalog(f.api,f.scope,f.source,f.batchId);
     assert.equal(recovered.target.application.id,f.app.id);
     await assert.rejects(f.perform());
-    assert.deepEqual(f.counts(),[confirmed?2:1,0]);
+    assert.deepEqual(f.counts(),[2,0]);
   });
+}
+
+test('the first pagination write pins the exact request, release, services, versions and window',async t=>{
+  const f=fixture(t),writes=[];
+  const transport=async(path,body,options)=>{
+    if(path==='/data-services/applications'&&body){
+      const requestId=options.idempotencyKey;
+      const [dapi,,xapi]=f.services;
+      const fingerprint=await reportEvidenceDigest({requestId,pilotId:f.scope.pilotId,startsAt:f.scope.startsAt,expiresAt:f.scope.expiresAt,
+        sourceBinding:{taskId:f.source.taskId,releaseId:f.source.releaseId,packageDigest:f.source.packageDigest,sourceReleaseRunId:f.batchId},
+        dapiServiceId:dapi.id,dapiVersionId:dapi.publishedVersion.id,xapiServiceId:xapi.id,xapiVersionId:xapi.publishedVersion.id});
+      assert.deepEqual(body,{name:f.scope.plan.applicationName,serviceIds:[dapi.id,xapi.id],pagesGrantDigest:fingerprint});
+      writes.push(fingerprint);
+    }
+    return f.api(path,body,options);
+  };
+  let saved;await f.perform(transport,(_requestId,fingerprint)=>{saved=fingerprint;});
+  assert.deepEqual(writes,[saved]);
+});
+
+for(const fault of ['no POST','wrong application','wrong version','catalog conflict','unconfirmed','window closed']){
+  test('an unresolved pagination issuance does not revoke or retry after '+fault,async t=>{
+    const f=fixture(t),writes=[],queries=[];let posted=false;
+    const transport=async(path,body,options)=>{
+      if(body!==undefined){
+        writes.push(path);
+        if(path==='/data-services/applications'){
+          posted=true;
+          if(fault!=='no POST')await f.api(path,body,options);
+          throw Error('unconfirmed issuance response');
+        }
+      }
+      if(path.includes('/applications/requests/')){
+        queries.push(path);
+        if(fault==='unconfirmed'||fault==='window closed')
+          throw Object.assign(Error('receipt unavailable'),{status:fault==='window closed'?403:503});
+        const receipt=await f.api(path,body,options);
+        if(fault==='wrong application')return {...receipt,applicationId:uuid()};
+        if(fault==='wrong version')return {...receipt,xapiVersionId:uuid()};
+        return receipt;
+      }
+      if(posted&&path==='/data-services/applications'&&body===undefined&&fault==='catalog conflict')return [];
+      return f.api(path,body,options);
+    };
+    await assert.rejects(f.perform(transport));
+    assert.deepEqual(writes,['/data-services/applications']);assert.equal(queries.length,1);
+    assert.deepEqual(f.counts(),[fault==='no POST'?0:1,0]);
+  });
+}
+test('standalone issuance preserves its identity and active grant after its response is lost', async t=>{
+  const f=fixture(t),actions=[];
+  const transport=async(path,body,options)=>{
+    if(body!==undefined){
+      actions.push([path,options?.idempotencyKey]);
+      if(path==='/data-services/applications')assert.equal(Object.hasOwn(body,'pagesGrantDigest'),false);
+    }
+    const response=await f.api(path,body,options);
+    if(body&&path==='/data-services/applications')throw Error('single grant response interrupted');
+    return response;
+  };
+  await assert.rejects(issueInvitedApplication(transport,f.scope,f.source,f.batchId,()=>{}));
+  assert.deepEqual(actions,[['/data-services/applications','invited-'+f.scope.pilotId+'-application']]);
+  assert.equal(f.app.status,'ACTIVE');assert.deepEqual(f.counts(),[1,0]);
+});
+
+for (const recovery of ['same original','late grant','changed fingerprint','unrelated 404','lost original fingerprint']){
+ test('explicit missing grant recovery: '+recovery,async t=>{
+  const f=fixture(t),writes=[],queries=[];let original;
+  const marker=(requestId,fingerprint)=>{original={requestId,fingerprint};};
+  const notDelivered=async(path,body,options)=>{
+    if(path==='/data-services/applications'&&body){
+      assert.equal(body.pagesGrantDigest,original.fingerprint);
+      assert.equal(options.idempotencyKey,original.requestId);
+      throw Error('dropped before send');
+    }
+    return f.api(path,body,options);
+  };
+  await assert.rejects(f.perform(notDelivered,marker),/尚未找到此编号/);
+  assert.match(original.requestId,/^invited-pages-[a-f0-9-]{36}$/);
+  assert.match(original.fingerprint,/^[a-f0-9]{64}$/);
+  assert.deepEqual(f.counts(),[0,0]);
+  const second=async(path,body,options)=>{
+    if(body){
+      writes.push({path,key:options?.idempotencyKey});
+      if(path==='/data-services/applications')assert.equal(body.pagesGrantDigest,original.fingerprint);
+    }
+    if(path.includes('/applications/requests/')){
+      queries.push(path);
+      if(recovery==='unrelated 404')throw Object.assign(Error('route missing'),{status:404});
+      if(recovery==='late grant')await f.api('/data-services/applications',{}, {idempotencyKey:original.requestId});
+    }
+    return f.api(path,body,options);
+  };
+  const retry={...original};
+  if(recovery==='changed fingerprint')retry.fingerprint='0'.repeat(64);
+  if(recovery==='lost original fingerprint')retry.fingerprint=undefined;
+  const run=f.perform(second,(requestId,fingerprint)=>{assert.deepEqual({requestId,fingerprint},original);},retry);
+  if(recovery==='same original'){
+    assert.equal((await run).length,2);
+    assert.deepEqual(writes.map(r=>r.path),['/data-services/applications','/data-services/agent/consumption-jobs','/data-services/applications/'+f.app.id+'/revoke']);
+    assert.equal(writes[0].key,original.requestId);assert.equal(f.app.status,'REVOKED');
+  }else{
+    await assert.rejects(run);assert.deepEqual(writes,[]);
+    if(recovery==='late grant')assert.equal(f.app.status,'ACTIVE');
+  }
+  assert.equal(queries.length,['same original','late grant','unrelated 404'].includes(recovery)?1:0);
+ });
 }

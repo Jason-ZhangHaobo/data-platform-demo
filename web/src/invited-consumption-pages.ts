@@ -1,7 +1,7 @@
 import {agentConsumptionPath,agentConsumptionReceiptPath} from '../../src/v2/agent-consumption-request.mjs';
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 import {checkedAgentConsumptionReceipt} from './agent-consumption-view.ts';
-import {invitedConsumptionRequestId,issueInvitedApplication,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Scope,type Source} from './invited-batch-services.ts';
+import {closeInvitedPagesGrant,inspectInvitedPagesGrant,pagesGrantSelection,type PagesGrantRetry,type PagesGrantSelection,invitedConsumptionRequestId,issueInvitedApplication,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Scope,type Source} from './invited-batch-services.ts';
 import {fundContractId} from './service-composition.ts';
 import type {TaskConsumption} from './agent-journey';
 
@@ -42,12 +42,18 @@ export function checkedConsumerPage(value:unknown,binding:{type:string;id:string
     value.pagination.total!==plan.total||value.pagination.totalPages!==plan.totalPages)throw bad();
   return {rows:value.data as Record<string,unknown>[],steps:value.service.steps,callId:value.callId as string};
 }
-type VerificationCallbacks=[assertOpen:()=>void,pin:(key:string)=>void,progress:(message:string)=>void];
+type VerificationCallbacks=[assertOpen:()=>void,pin:(key:string)=>void,progress:(message:string)=>void,rememberGrant?:(id:string,fingerprint:string)=>void,retry?:PagesGrantRetry];
 type ServicePages={pages:PagePlan;rows:Record<string,unknown>[]};
 
 async function checkInvitedPages(api:Api,scope:Scope,source:Source,batchId:string,fund:boolean,
-  [assertOpen,pin,progress]:VerificationCallbacks){
+  [assertOpen,pin,progress,rememberGrant,retry]:VerificationCallbacks){
   const current=await readInvitedServiceCatalog(api,scope,source,batchId);
+  if(retry){
+    const selection=pagesGrantSelection(scope,source,batchId,current.services,retry.requestId);
+    if(await reportEvidenceDigest(selection)!==retry.fingerprint)throw Error('原签发窗口或固定版本已变化，不能重发。');
+    const original=await inspectInvitedPagesGrant(api,selection,scope,source,batchId,assertOpen);
+    if(original)throw Error('原签发已登记，请按原回执核对应用。本次未重发。');
+  }
   const exposurePages=invitedPagePlan(current.rowCount);
   if(!exposurePages||current.target||![scope.plan.dapis[0],scope.plan.xapi].every(s=>isSlug(s.slug)&&s.rateLimitPerMinute>=exposurePages.totalPages+1))
     throw Error('分页核验需要 1–100 行发布结果、尚未签发的应用，以及足够完成签名与分页查询的调用限额。');
@@ -59,8 +65,23 @@ async function checkInvitedPages(api:Api,scope:Scope,source:Source,batchId:strin
   const sourceDigest=fund?await reportEvidenceDigest(sourceEvidence):undefined;
   if(location.protocol!=='https:'&&!['localhost','127.0.0.1','[::1]'].includes(location.hostname))
     throw Error('此入口无法通过加密连接核验测试应用。');
-  const {applicationId,token}=await issueInvitedApplication(api,scope,source,batchId,assertOpen);
-  if(!token)throw Error('一次性凭证未随本次签发返回。请核对原应用，可继续签名委托或撤销授权。');
+  const issueKey=retry?.requestId??'invited-pages-'+crypto.randomUUID();
+  let submitted:PagesGrantSelection|undefined, applicationId:string, token:string;
+  try {
+    const grant=await issueInvitedApplication(api,scope,source,batchId,assertOpen,{requestId:issueKey,prepare:(_selection,fingerprint)=>{
+      if(retry&&fingerprint!==retry.fingerprint)throw bad();
+      rememberGrant?.(issueKey,fingerprint);
+    },dispatch:selection=>{submitted=selection;}});
+    if(!grant.token){
+      if(retry){submitted=undefined;throw Error('原签发已登记，请核对原应用及其状态。');}
+      throw bad();
+    }
+    applicationId=grant.applicationId;token=grant.token;
+  }catch(cause){
+    if(!submitted)throw cause;
+    const state=await closeInvitedPagesGrant(api,submitted,scope,source,batchId,assertOpen);
+    throw Error(state==='REVOKED'?'原分页测试应用已撤销。本次未取得一次性凭证，分页核验未完成。':'原分页测试应用已到期，分页核验未完成。');
+  }
   const pathname=(type:string)=>'/api/v2/open/'+(type==='DAPI'?'dapis/'+scope.plan.dapis[0].slug:'xapis/'+scope.plan.xapi.slug);
   const request=(type:string,page:number,plan:PagePlan)=>{
     assertOpen();
