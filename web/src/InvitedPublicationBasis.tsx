@@ -55,8 +55,8 @@ function ReviewFiles({bundle}:{bundle:Bundle}){
   </>;
 }
 
-export function InvitedPublicationBasis({section,workflow,preflight,onClose}:{
-  section:string;workflow:Workflow;preflight:CloudPublicationPreflight;onClose:()=>void;
+export function InvitedPublicationBasis({section,workflow,preflight,onClose,preview=false}:{
+  section:string;workflow:Workflow;preflight:CloudPublicationPreflight;onClose:()=>void;preview?:boolean;
 }){
   const {package:bundle,report,verification}=workflow;
   const heading=useRef<HTMLHeadingElement>(null);
@@ -79,6 +79,6 @@ export function InvitedPublicationBasis({section,workflow,preflight,onClose}:{
       <div><dt>本次包摘要</dt><dd><code>{bundle.digest}</code></dd></div>
       <div><dt>本次审阅摘要</dt><dd><code>{preflight.reviewDigest}</code></dd></div>
     </dl>}
-    <button type="button" className="button" onClick={onClose}>返回发布前确认</button>
+    <button type="button" className="button" onClick={onClose}>{preview?'返回发布依据预览':'返回发布前确认'}</button>
   </section>;
 }

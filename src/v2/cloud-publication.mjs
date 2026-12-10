@@ -169,6 +169,8 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     if (evidence.status !== "REVIEW_EVIDENCE_READY") throw fail(409,"原文件演练与开发核验尚未绑定");
     return exactPublicationReviewBasis(evidence,businessSchedule(plan));
   }
+  const windowApprovalRequestId=(agentId,actorId,reviewDigest,window)=>
+    `approval-${hash(JSON.stringify([agentId,actorId,reviewDigest,window]))}`;
   async function publicationPreflight(agentId, input, approvalWindow) {
     const selector = internalSelector(input);
     if (standaloneManual || selector.sourceKind !== "AGENT" || !selector.sourceRunId ||
@@ -178,7 +180,8 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     const basis = reviewBasis(initial,selector.actorId);
     await ensure(initial.item);
     const fresh = reviewedSource(selection);
-    if (hash(JSON.stringify(initial)) !== hash(JSON.stringify(fresh)))
+    if (hash(JSON.stringify(initial)) !== hash(JSON.stringify(fresh)) ||
+        !isDeepStrictEqual(basis,reviewBasis(fresh,selector.actorId)))
       throw fail(409,"发布来源在读取期间变化，请重新核对");
     const reviewDigest=hash(JSON.stringify(basis));
     let approvalRequestId;
@@ -193,7 +196,7 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
           throw fail(409,"原批准与当前审阅不一致");
         approvalRequestId=saved.approvalRequestId;
       } else {
-        approvalRequestId=`approval-${hash(JSON.stringify([agentId,selector.actorId,reviewDigest,approvalWindow]))}`;
+        approvalRequestId=windowApprovalRequestId(agentId,selector.actorId,reviewDigest,approvalWindow);
       }
     }
     return {protocol:"shuduo-cloud-publication-preflight/v1", basis, reviewDigest,
@@ -309,6 +312,9 @@ export function createCloudPublication({ store, project, runner, artifactStore, 
     if (approvalOnly || approveAndDispatch) {
       businessSchedule(plan);
       const savedApprovalId=store.deduplicatedId(approvalKey);
+      if (!savedApprovalId && /^approval-[a-f0-9]{64}$/.test(idempotencyKey) &&
+          idempotencyKey!==windowApprovalRequestId(subject.id,actorId,reviewDigest,approvalWindow))
+        throw fail(409,"批准请求与当前发布窗口不一致，请重新审阅");
       const scopedSignature=hash(JSON.stringify({signature,approvalWindow,...(approveAndDispatch?{approveAndDispatch:true}:{})}));
       if (!savedApprovalId && (samePackage.length || store.list("release_approval",project).some(record=>
         record.agentTaskId===subject.id && record.submittedBy===actorId && record.packageDigest===packageDigest &&

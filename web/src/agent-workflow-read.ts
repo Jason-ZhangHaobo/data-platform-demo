@@ -10,6 +10,7 @@ import type {AssistedDevelopmentReference} from '../../src/v2/assisted-developme
 import {sqlRequirementProtocol,sqlRequirementReportMatches} from '../../src/v2/sql-requirement-contract.mjs';
 import type {SqlRequirementReport} from '../../src/v2/sql-requirement-contract.mjs';
 import type {FundExecutionBinding} from '../../src/v2/fund-preparation-client.mjs';
+import {holdingsContextIds,holdingsValidationContractId,stockCashContextIds,stockCashValidationContractId} from '../../src/v2/holdings-validation-catalog.mjs';
 
 export type Delivery = {calendarSelection?:CalendarSelection;id:string;version:number;status:string;stage:string;mode?:string;sourceKind?:string;packageId?:string;packageDigest?:string;verificationId?:string;sourceRevisionId?:string;sourceRunId?:string;sourcePinned?:boolean;rehearsalPinned?:boolean;error?:string;
  recoveredFromStoredVerification?:true;
@@ -38,7 +39,7 @@ export type Workflow = {
  delivery?:Delivery;
  package?:{id:string;digest:string;manifest:unknown;files:Record<string,string>};
  verification?:{id:string;status:string;engine?:string;engineVersion?:string;mainSqlExecuted?:boolean;durationMs?:number;error?:string;workerResult?:"CONFIRMED"|"PENDING";testSqlValidation?:{passed:boolean};validation?:{passed:boolean;regressions?:{contextId:string;passed:boolean}[]};fundReview?:FundReviewBasis;settlementEvidence?:RehearsalSettlementEvidence};
- publication:{available:boolean;scope:string;reason:string};
+ publication:{available:boolean;previewAvailable?:true;scope:string;reason:string};
 };
 export type WorkflowSelection={preparationRequestId?:string;deliveryId?:string;taskId:string;contextId?:string;revisionId?:string;runId?:string;manual:boolean;assisted?:boolean;expectedSourceBinding?:ServiceSourceBinding;fundPreparation?:FundExecutionBinding};
 const record=(v:unknown):v is Record<string,unknown>=>Boolean(v&&typeof v==='object'&&!Array.isArray(v));
@@ -61,10 +62,18 @@ export function exactDeliveryAdvance(workflow: Workflow | undefined, delivery: D
 }
 
 export type CloudPublicationPreflight = {reviewDigest:string;businessDate:string;businessScheduledFor:string;plannedBatchCount:2;approvalRequestId?:string;backgroundPublicationSupported?:true;approvalAndDispatchSupported?:true};
-export async function checkedCloudPublicationPreflight(value:unknown, workflow:Workflow):Promise<CloudPublicationPreflight> {
+export function invitedPublicationPreviewAvailable(workflow:Workflow,contextId:string){
+  const {publication,report}=workflow;
+  return publication.previewAvailable===true&&publication.scope==='PRIVATE_CLOUD_TEST'&&report.status==='PASSED'&&
+    report.contextId===contextId&&(
+      holdingsContextIds.includes(contextId)&&report.validationContractId===holdingsValidationContractId||
+      stockCashContextIds.includes(contextId)&&report.validationContractId===stockCashValidationContractId);
+}
+export async function checkedCloudPublicationPreflight(value:unknown, workflow:Workflow, purpose:'approve'|'preview'='approve'):Promise<CloudPublicationPreflight> {
  const {report,delivery,package:bundle,verification}=workflow;
  if(!delivery||!bundle||!verification||!record(bundle.manifest)||!record(bundle.manifest.files)||!record(bundle.manifest.source)||
-  !record(value)||value.protocol!=="shuduo-cloud-publication-preflight/v1"||value.schedulerAvailable!==true||!hash(value.reviewDigest)||
+  !record(value)||value.protocol!=="shuduo-cloud-publication-preflight/v1"||typeof value.schedulerAvailable!=='boolean'||
+  (!value.schedulerAvailable&&(purpose!=='preview'||value.approvalRequestId!==undefined))||!hash(value.reviewDigest)||
   !record(value.basis)||!record(value.package)||value.approvalRequestId!==undefined&&
   (typeof value.approvalRequestId!=="string"||!/^[A-Za-z0-9_-]{1,100}$/.test(value.approvalRequestId))||
   value.backgroundPublicationSupported!==undefined&&(value.backgroundPublicationSupported!==true||!value.approvalRequestId)||
@@ -96,7 +105,9 @@ export async function checkedCloudPublicationPreflight(value:unknown, workflow:W
  if(typeof businessDate!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)||!businessScheduledFor||
   !Number.isFinite(Date.parse(businessScheduledFor))||basis.businessDate!==businessDate||basis.businessScheduledFor!==businessScheduledFor||
   await digest(JSON.stringify(basis))!==value.reviewDigest)throw bad();
- return {reviewDigest:value.reviewDigest,businessDate,businessScheduledFor,plannedBatchCount:2,approvalRequestId:value.approvalRequestId as string|undefined,
+ const basisView={reviewDigest:value.reviewDigest,businessDate,businessScheduledFor,plannedBatchCount:2 as const};
+ if(purpose==='preview')return basisView;
+ return {...basisView,approvalRequestId:value.approvalRequestId as string|undefined,
   backgroundPublicationSupported:value.backgroundPublicationSupported===true?true:undefined,
   approvalAndDispatchSupported:value.approvalAndDispatchSupported===true?true:undefined};
 }

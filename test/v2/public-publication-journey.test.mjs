@@ -13,15 +13,16 @@ import { AuthManager } from '../../src/v2/auth.mjs';
 import { LocalArtifactStore } from '../../src/v2/artifact-store.mjs';
 import { createFcIngress } from '../../src/v2/fc-ingress.mjs';
 import { createDeliveryPackage, sha256 } from '../../src/v2/delivery.mjs';
-import { contextIds, getContext, referenceSql, validationContractId } from '../../src/v2/context.mjs';
+import { contextIds, getContext, referenceSql, referenceSqlForContext, validationContractId, validationFamilyForContext } from '../../src/v2/context.mjs';
 import { RemoteSparkQueueClient, SPARK_QUEUE_PREFIXES, createQueuedSparkResult } from '../../src/v2/remote-spark-queue.mjs';
 import { signSchedulerTick } from '../../src/v2/scheduler-tick.mjs';
 import { publicationHistoryPath } from '../../src/v2/publication-request.mjs';
+import { invitedTaskDeliveryPath } from '../../src/v2/invited-task-delivery.mjs';
 import { BusinessQueryStore } from '../../src/v2/data-services.mjs';
 import { consumerDigest } from '../../src/v2/consumer-source.mjs';
 import { agentCallHistoryHref, agentCallHistoryTarget, readAgentCallHistory } from '../../web/src/agent-call-history.ts';
 
-async function fixture(t,{exactReview=false}={}) {
+async function fixture(t,{exactReview=false,contextId="holdings-t1"}={}) {
   const directory = mkdtempSync(join(tmpdir(), 'shuduo-publication-journey-'));
   const artifactStore = new LocalArtifactStore(join(directory, 'artifacts'));
   const objects = new Map(), identities = {};
@@ -43,26 +44,29 @@ async function fixture(t,{exactReview=false}={}) {
   runner.durable = { prepare: (input, id) => queue.prepare(input, id),
     submit: prepared => { submitCalls++; return queue.submitPrepared(prepared); },
     read: prepared => queue.readPreparedResult(prepared), cancel: prepared => queue.cancelPrepared(prepared) };
-  const validation = { passed: true, contractId: validationContractId,
-    regressions: contextIds.map(contextId => ({ contextId, passed: true })) };
+  const family=validationFamilyForContext(contextId), sql=referenceSqlForContext(contextId);
+  const validation = { passed: true, contractId: family.id,
+    regressions: family.contextIds.map(contextId => ({ contextId, passed: true })) };
   const owner=exactReview&&new AuthManager({store,project:PROJECT,env:{}}).bootstrapAdmin({
     email:'owner@example.invalid',password:'SyntheticPublication!2026',displayName:'虚构审阅工程师',
   });
   let agent = store.create('agent',PROJECT,{status:'SUCCEEDED',mode:'LIVE_MODEL',executionMode:'DURABLE_SQL_AGENT_V1',
-    ...(exactReview&&{submittedBy:owner.id,language:'SPARK_SQL',contextId:'holdings-t1',usedTokens:100,
-      sql:referenceSql,message:'使用虚构证券数据核对客户持仓与现金'}),
+    ...(exactReview&&{submittedBy:owner.id,language:'SPARK_SQL',contextId,usedTokens:100,
+      sql,message:'使用虚构证券数据核对客户持仓与现金'}),
   });
-  const revision = store.create('revision', PROJECT, { sql: referenceSql, hash: sha256(referenceSql), contextId: 'holdings-t1',
+  const revision = store.create('revision', PROJECT, { sql, hash: sha256(sql), contextId,
     ...(exactReview&&{source:'LIVE_MODEL',author:owner.id}) });
   let sourceRun = store.create('run', PROJECT, { revisionId: revision.id, revisionHash: revision.hash,
     status: 'SUCCEEDED', engine: 'Apache Spark', engineVersion: '3.5.9', mainSqlExecuted: true,
-    isolation: 'FUNCTION_PROCESS', validation, rows: getContext('holdings-t1').expected,
+    isolation: 'FUNCTION_PROCESS', validation, rows: getContext(contextId).expected,
     log:'Synthetic saved execution fixture; no real Spark was run.',
-    ...(exactReview&&{agentTaskId:agent.id,contextId:'holdings-t1',mode:'DURABLE_REMOTE_SUBMISSION'}) });
-  const prepare=(id,testSql)=>queue.prepare({sql:referenceSql,testSql,context:getContext('holdings-t1'),
-    validationContexts:contextIds.map(id=>getContext(id))},id);
+    ...(exactReview&&{agentTaskId:agent.id,contextId,mode:'DURABLE_REMOTE_SUBMISSION',validationContractId:family.id,
+      stage:'COMPLETED',finishedAt:new Date(now-2000).toISOString()}) });
+  const prepare=(id,testSql)=>queue.prepare({sql,testSql,context:getContext(contextId),
+    validationContexts:family.contextIds.map(id=>getContext(id))},id);
   if(exactReview)sourceRun=store.update('run',sourceRun.id,PROJECT,{remoteSubmission:{prepared:prepare(sourceRun.id),submitted:true}});
   agent = store.update('agent', agent.id, PROJECT, { createdAt: new Date(now - 86400000).toISOString(),
+    ...(exactReview&&{revisionId:revision.id,runId:sourceRun.id,stage:'SUCCEEDED'}),
     attempts:[{status:'SUCCEEDED',model:exactReview?'acceptance-coder':'synthetic-publication-contract-fixture',
       revisionId:revision.id,runId:sourceRun.id}] });
   const delivery=store.create('agent_delivery_task',PROJECT,{sourceAgentTaskId:agent.id,sourceRevisionId:revision.id,
@@ -542,6 +546,114 @@ test('one reviewed publication survives controller restart with two stable exter
   for (const kind of ['release', 'release_approval', 'delivery_review']) assert.equal(f.store.list(kind, PROJECT).length, 1);
   assert.equal(f.store.list('release_run', PROJECT).length, 2);
   assert.deepEqual(f.counts(), { modelCalls: 0, jobCreates: 2, submitCalls: 2 });
+});
+
+const previewSelection=f=>({sourceKind:'AGENT',sourceRunId:f.item.sourceRunId,packageDigest:f.item.digest,verificationId:f.verification.id});
+const previewPath=(f,selector=previewSelection(f))=>f.path+'/preflight?'+new URLSearchParams(selector);
+function previewLedger(f) {
+  const docs=f.store.db.prepare('SELECT kind,id,project,version,data FROM documents ORDER BY id').all();
+  const requests=f.store.db.prepare('SELECT key,signature,result_id FROM idempotency ORDER BY key').all();
+  return {metadata:sha256(JSON.stringify([docs,requests])),work:f.counts()};
+}
+
+for (const contextId of ['holdings-t1','stock-cash-t1']) {
+  test('the original '+contextId+' review stays readable without an executor and makes no ledger writes',async t=>{
+    const f=await fixture(t,{exactReview:true,contextId}), selector=previewSelection(f);
+    const initial=await f.call(previewPath(f));
+    assert.equal(initial.status,200,initial.body.message);
+    assert.ok(initial.body.approvalRequestId);
+    f.expire();
+    const expiredBefore=previewLedger(f), expired=await f.call(previewPath(f));
+    assert.equal(expired.status,200,expired.body.message);
+    assert.equal(expired.body.reviewDigest,initial.body.reviewDigest);
+    assert.equal(expired.body.approvalRequestId,undefined);
+    assert.equal((await f.call(f.path,{...f.body,...selector,reviewDigest:initial.body.reviewDigest,approvalOnly:true},
+      {key:initial.body.approvalRequestId})).status,403);
+    assert.deepEqual(previewLedger(f),expiredBefore);
+    await f.restartReadOnly();
+    const before=previewLedger(f), r=await f.call(previewPath(f));
+    assert.equal(r.status,200,r.body.message);
+    assert.deepEqual(r.body.basis,initial.body.basis);
+    assert.equal(r.body.reviewDigest,initial.body.reviewDigest);
+    assert.equal(r.body.schedulerAvailable,false);
+    assert.equal(r.body.approvalRequestId,undefined);
+    assert.equal(r.body.approvalAndDispatchSupported,undefined);
+    const raw=await f.call(invitedTaskDeliveryPath({taskId:f.agent.id,revisionId:f.agent.revisionId,
+      revisionHash:f.item.manifest.source.sqlHash,runId:f.item.sourceRunId,deliveryId:f.item.agentDeliveryTaskId}));
+    assert.equal(raw.status,200,raw.body.message);
+    assert.equal(raw.body.publication.previewAvailable,true);
+    assert.equal(raw.body.publication.available,false);
+    assert.equal((await f.call(previewPath(f),undefined,{identity:null})).status,401);
+    assert.equal((await f.call(previewPath(f),undefined,{identity:'other'})).status,403);
+    for (const change of [{sourceRunId:randomUUID()},{verificationId:randomUUID()},{packageDigest:'f'.repeat(64)}]) {
+      assert.notEqual((await f.call(previewPath(f,{...selector,...change}))).status,200);
+    }
+    assert.deepEqual(previewLedger(f),before);
+    f.store.update('agent',f.agent.id,PROJECT,{fundPreparation:{synthetic:true}});
+    const fundBefore=previewLedger(f);
+    assert.equal((await f.call(previewPath(f))).status,403);
+    assert.deepEqual(previewLedger(f),fundBefore);
+  });
+}
+
+test('a passive preview does not expose an already published package as a new pending review',async t=>{
+  const f=await fixture(t,{exactReview:true}), selector=previewSelection(f);
+  const initial=await f.call(previewPath(f));
+  assert.equal((await f.call(f.path,{...f.body,...selector,reviewDigest:initial.body.reviewDigest})).status,202);
+  await f.restartReadOnly();
+  const before=previewLedger(f), saved=await f.call(previewPath(f));
+  assert.equal(saved.status,503);
+  const history=await f.call(f.path+'?'+new URLSearchParams(selector));
+  assert.equal(history.status,200);
+  assert.equal(history.body.readMode,'SAVED_HISTORY');
+  const detail=await f.call(invitedTaskDeliveryPath({taskId:f.agent.id,revisionId:f.agent.revisionId,
+    revisionHash:f.item.manifest.source.sqlHash,runId:f.item.sourceRunId,deliveryId:f.item.agentDeliveryTaskId}));
+  assert.equal(detail.status,200,detail.body.message);
+  assert.equal(detail.body.publication.previewAvailable,undefined);
+  assert.deepEqual(previewLedger(f),before);
+});
+
+test('a change to the original SQL during artifact verification prevents a stale preflight',async t=>{
+  const f=await fixture(t,{exactReview:true});
+  const verify=f.artifactStore.verify.bind(f.artifactStore);
+  f.artifactStore.verify=async(...args)=>{
+    const result=await verify(...args);
+    f.store.update('revision',f.item.manifest.source.revisionId,PROJECT,{sql:'SELECT 999'});
+    return result;
+  };
+  const changed=await f.call(previewPath(f));
+  assert.equal(changed.status,409);
+  assert.equal(changed.body.approvalRequestId,undefined);
+  assert.equal(f.store.list('release_approval',PROJECT).length,0);
+  assert.equal(f.store.list('release',PROJECT).length,0);
+});
+
+test('a passive preview cannot use cached package text when the original artifact read is denied',async t=>{
+  const f=await fixture(t,{exactReview:true});
+  await f.restartReadOnly();
+  const before=previewLedger(f);
+  f.artifactStore.verify=async()=>{throw Object.assign(Error('original artifact read denied'),{status:403});};
+  const denied=await f.call(previewPath(f));
+  assert.equal(denied.status,403);
+  assert.equal(denied.body.approvalRequestId,undefined);
+  assert.equal(denied.body.package,undefined);
+  assert.deepEqual(previewLedger(f),before);
+});
+
+test('an unused preflight approval key cannot cross to a later window for the same package',async t=>{
+  const f=await fixture(t,{exactReview:true}), selector=previewSelection(f);
+  const old=await f.call(previewPath(f));
+  assert.equal(old.status,200);
+  f.env.V2_PUBLIC_PUBLICATION_STARTS_AT=new Date(Date.parse(f.env.V2_PUBLIC_PUBLICATION_STARTS_AT)+1).toISOString();
+  await f.restart();
+  const current=await f.call(previewPath(f)), before=previewLedger(f);
+  assert.equal(current.status,200,current.body.message);
+  assert.notEqual(current.body.approvalRequestId,old.body.approvalRequestId);
+  assert.equal(current.body.reviewDigest,old.body.reviewDigest);
+  const approval=await f.call(f.path,{...f.body,...selector,reviewDigest:old.body.reviewDigest,approvalOnly:true},
+    {key:old.body.approvalRequestId});
+  assert.equal(approval.status,409);
+  assert.deepEqual(previewLedger(f),before);
 });
 
 async function interruptScheduledClaim(t) {

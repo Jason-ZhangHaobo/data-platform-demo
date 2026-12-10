@@ -70,6 +70,12 @@ import {readBatchServiceDocument} from '../src/v2/batch-service-document.mjs';
 const publicationIdSchema={type:"string",pattern:"^[A-Za-z0-9_-]{1,100}$"};
 const servicePlanSourceSchema={type:'object',additionalProperties:false,properties:{taskId:{type:'string',format:'uuid'},manualDeliveryTaskId:{type:'string',format:'uuid'},packageDigest:{type:'string',pattern:'^[a-f0-9]{64}$'},releaseId:{type:'string',format:'uuid'},sourceReleaseRunId:{type:'string',format:'uuid'}},required:['packageDigest','releaseId','sourceReleaseRunId'],oneOf:[{required:['taskId'],not:{required:['manualDeliveryTaskId']}},{required:['manualDeliveryTaskId'],not:{required:['taskId']}}]};
 const publicationProperties={sourceKind:{type:"string",enum:["AGENT","MANUAL"]},sourceRunId:publicationIdSchema,packageDigest:{type:"string",pattern:"^[a-f0-9]{64}$"},verificationId:publicationIdSchema,releaseId:publicationIdSchema};
+const publicationPreflightSchema = {
+  type: "object", additionalProperties: false,
+  properties: {taskId: publicationIdSchema, sourceRunId: publicationIdSchema,
+    packageDigest: publicationProperties.packageDigest, verificationId: publicationIdSchema},
+  required: ["taskId", "sourceRunId", "packageDigest", "verificationId"],
+};
 const fundConsentSchema = { type: "object", additionalProperties: false,
   required: ["scope","packageDigest","verificationId","businessDate","scheduleSpec","preflightDigest","confirmFrozenFictionalData"],
   properties: { scope:{const:"LOCAL_TEST_RELEASE"},packageDigest:publicationProperties.packageDigest,verificationId:publicationIdSchema,
@@ -254,9 +260,9 @@ const tools = [
   {name:"sync_review_evidence_read",description:"按原演练编号导出冻结持仓的只读审阅证据与摘要。",inputSchema:{type:"object",additionalProperties:false,properties:{verificationId:{type:"string",format:"uuid"}},required:["verificationId"]},annotations:{readOnlyHint:true}},
   { name: "delivery_review_create", description: "记录工程师已完成的实际审阅。冻结持仓须传入原回执的 syncRehearsalDigest；调用前需要明确确认。", inputSchema: { type: "object", properties: { packageId: { type: "string" }, packageDigest: { type: "string", pattern: "^[a-f0-9]{64}$" }, verificationId: { type: "string" }, syncRehearsalDigest:{type:"string",pattern:"^[a-f0-9]{64}$"}, reviewNote: { type: "string" }, attestations: { type: "object", properties: { code: { type: "boolean", const: true }, assertions: { type: "boolean", const: true }, deliveryFiles: { type: "boolean", const: true }, localScope: { type: "boolean", const: true } }, required: ["code", "assertions", "deliveryFiles", "localScope"], additionalProperties: false } }, required: ["packageId", "packageDigest", "verificationId", "reviewNote", "attestations"] } },
   { name: "release_approval_list", description: "列出绑定交付包摘要的发布审批记录。", inputSchema: { type: "object", properties: {} } },
+  { name: "agent_publication_preflight", description: "只读预览本人原生 Agent 任务的指定交付包、演练依据与两批测试范围。", inputSchema:publicationPreflightSchema,annotations:{readOnlyHint:true} },
   { name: "fund_agent_publication_preflight", description: "只读核对指定基金任务、开发运行、交付包及成功文件演练，返回工程师审阅和两批本机计划。",
-    inputSchema:{type:"object",additionalProperties:false,properties:{taskId:publicationIdSchema,sourceRunId:publicationIdSchema,
-      packageDigest:publicationProperties.packageDigest,verificationId:publicationIdSchema},required:["taskId","sourceRunId","packageDigest","verificationId"]},annotations:{readOnlyHint:true} },
+    inputSchema:publicationPreflightSchema,annotations:{readOnlyHint:true} },
   { name: "release_approve", description: "审批已成功演练且已有摘要绑定审阅记录的交付包；会授予本机发布资格，调用前必须取得用户明确确认。基金 Agent 须提供已核对的 fundConsent。", inputSchema: { type: "object", properties: { packageId: { type: "string" }, packageDigest: { type: "string", pattern: "^[a-f0-9]{64}$" }, reviewId: { type: "string" },distributionConsent:distributionApprovalSchema,fundConsent:fundConsentSchema,syncConsent:syncConsentSchema }, required: ["packageId", "packageDigest", "reviewId"] } },
   { name: "release_list", description: "列出本机发布版本、健康度和调度状态。", inputSchema: { type: "object", properties: {} } },
   { name: "release_detail", description: "读取指定本机发布版本及批次摘要。", inputSchema: { type: "object", properties: { releaseId: { type: "string" } }, required: ["releaseId"] } },
@@ -765,8 +771,10 @@ async function callTool(name, args = {}, client=defaultClient) {
     );
   if (name === "release_approval_list")
     return client.request("/release/approvals");
-  if (name === "fund_agent_publication_preflight") {
+  if (name === "agent_publication_preflight" || name === "fund_agent_publication_preflight") {
     const { taskId, ...selector } = args;
+    if (name === "agent_publication_preflight" && Object.keys(args).some(key=>!Object.hasOwn(publicationPreflightSchema.properties,key)))
+      throw new Error("请指定原任务、运行、包摘要和演练编号。");
     return client.request(publicationPreflightPath(taskId, { ...selector, sourceKind: "AGENT" }));
   }
   if (name === "release_approve")

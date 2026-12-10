@@ -29,6 +29,14 @@
 
 GUI、CLI 的 `shuduo agent invited-task-context` 和 MCP 的 `agent_invited_task_context` 使用同一个只读接口。直接使用 HTTP 时，在 `GET /api/v2/agent/tasks/{taskId}/chat-context` 带上 `Prefer: include="asset-summary"`，即可在符合条件的 `run.assetSummary` 读取汇总。原始客户标识与逐行数据不在这份汇总中。未声明该偏好的旧客户端继续获得原格式。
 
+### 发布窗口开放前先审阅交付
+
+在原任务的 Agent 对话中打开「测试发布与运行监控」，点击「预览发布依据」。对于已通过文件演练、尚待发布的证券持仓或股票持仓任务，原创建者可以依次核对加工 SQL、断言与演练、调度与部署文件以及两批测试范围。打开「调度与部署文件」可切换调度文件、部署清单与交易日历。默认只读模式也可读取已经保存并通过核验的包。
+
+退出预览后，交付包保留原状态。进入有效的发布窗口时，工作台重新核对包、演练及审阅摘要，工程师须逐项确认四份依据。点击「保存此版本的批准」只登记批准；计划中的两个测试批次在实际发起发布后登记。原包或依赖在读取期间变化时，重新核对材料。基金沿用专属发布窗口。
+
+CLI 的 `shuduo agent publication-preflight` 和 MCP 的 `agent_publication_preflight` 读取同一份材料。指定原任务、开发运行、包摘要和演练编号，CLI 另传 `--source-kind AGENT`。两者使用 `GET /api/v2/agent/tasks/{taskId}/publication/preflight`。预检返回的 `reviewDigest` 标识这次看到的材料。
+
 ### 在受邀对话中回看 SQL 调试过程
 
 在原任务的「Agent 对话」点击「查看调试过程」，可按顺序查看最多三次尝试。每个已执行的尝试显示自己的 SQL 版本、Spark 批次和已保存的回归检查。失败的检查列出场景、涉及的结果字段和差错类型。展开相邻两版的 SQL 差异，可以核对 Agent 修改了哪一行。两个版本均有确切运行记录时，可以对照前一次未通过的场景是否在下一次通过。
