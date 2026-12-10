@@ -5,7 +5,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 import { createV2Server, PROJECT } from '../../src/v2/server.mjs';
+import {runV2Cli} from '../../bin/shuduo.mjs';
+import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
 import { MetadataStore } from '../../src/v2/store.mjs';
 import { createFcIngress } from '../../src/v2/fc-ingress.mjs';
 import { BusinessQueryStore } from '../../src/v2/data-services.mjs';
@@ -226,4 +230,106 @@ test('interrupted service preparation recovers the original draft, passed test, 
   await f.restart({removeScope:true});
   assert.equal((await f.call(revoke,{})).body.code,'PUBLIC_READ_ONLY');
   assert.equal(f.computeCalls(),0);
+});
+
+async function confirmedPagesGrant(f,services,requestId){
+  const session=(await f.call('/auth/session')).body;
+  const {holdings,overview}=services;
+  const selection={requestId,pilotId:session.consumptionPilotId,startsAt:session.consumptionStartsAt,expiresAt:session.consumptionExpiresAt,
+    sourceBinding:{taskId:f.agent.id,releaseId:f.release.id,packageDigest:f.bundle.digest,sourceReleaseRunId:f.run.id},
+    dapiServiceId:holdings.id,dapiVersionId:holdings.publishedVersionId,xapiServiceId:overview.id,xapiVersionId:overview.publishedVersionId};
+  return {name:f.plan.applicationName,serviceIds:[holdings.id,overview.id],pagesGrantDigest:await reportEvidenceDigest(selection)};
+}
+
+test('a lost invited pagination issuance is recovered by the original owner and exact operation after restart',async t=>{
+  const f=await fixture(t),s=await f.services(),key='invited-pages-'+randomUUID();
+  const base='/data-services/applications',receiptPath=base+'/requests/'+key;
+  const grant=await confirmedPagesGrant(f,s,key);
+  assert.equal((await f.call(receiptPath)).status,404);
+  assert.equal((await f.call(base,{...grant,serviceIds:[s.cash.id,s.overview.id]},{key})).status,403);
+  const issued=await f.call(base,grant,{key});
+  assert.equal(issued.status,201,issued.body.code);
+  const authorization='Bearer '+issued.body.token;
+  for(const [type,service] of [['dapis',s.holdings],['xapis',s.overview]]){
+    const query=await f.call('/open/'+type+'/'+service.slug+'?page=1&page_size=1',undefined,{identity:null,headers:{authorization}});
+    assert.equal(query.status,200,query.body.code);
+    assert.equal(query.body.service.versionId,service.publishedVersionId);
+  }
+  await f.restart();
+  const {id:applicationId,pilotId}=issued.body.application;
+  const expected={protocol:'shuduo-invited-pages-grant/v1',requestId:key,applicationId,status:'ACTIVE',pilotId,
+    startsAt:f.env.V2_PUBLIC_SERVICE_STARTS_AT,expiresAt:f.env.V2_PUBLIC_SERVICE_EXPIRES_AT,
+    sourceBinding:{taskId:f.agent.id,releaseId:f.release.id,packageDigest:f.bundle.digest,sourceReleaseRunId:f.run.id},
+    dapiServiceId:s.holdings.id,dapiVersionId:s.holdings.publishedVersionId,xapiServiceId:s.overview.id,xapiVersionId:s.overview.publishedVersionId};
+  const before=structuredClone(f.store.get('service_app',applicationId,PROJECT));
+  assert.deepEqual((await f.call(receiptPath)).body,expected);
+  const reads=[];
+  const client={request:async(path,options)=>{
+    assert.equal(options,undefined);reads.push(path);
+    const reply=await f.call(path);assert.equal(reply.status,200);return reply.body;
+  }};
+  let cliReceipt;
+  assert.equal(await runV2Cli(['apps','pages-grant','--request-id',key],{},
+    {client,output:s=>{cliReceipt=JSON.parse(s);},error:s=>assert.fail(s)}),0);
+  assert.deepEqual(cliReceipt,expected);
+  const rpc=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',
+    params:{name:'service_invited_pages_grant',arguments:{requestId:key}}},{client}));
+  assert.deepEqual(rpc.result?.structuredContent,expected);
+  assert.deepEqual(reads,[receiptPath,receiptPath]);
+
+  assert.deepEqual(f.store.get('service_app',applicationId,PROJECT),before);
+  for(const opts of [{identity:null},{identity:'other'},{headers:{authorization:'Bearer synthetic-fixture'}}]){
+    const rejected=await f.call(receiptPath,undefined,opts);
+    assert.ok([401,403,404].includes(rejected.status));assert.equal(rejected.body.applicationId,undefined);
+  }
+  assert.notEqual((await f.call(receiptPath+'?task=wrong')).status,200);
+  assert.equal((await f.call(base+'/requests/invited-pages-'+randomUUID())).status,404);
+  const versions=before.versionGrants;
+  f.store.update('service_app',applicationId,PROJECT,{versionGrants:{...versions,[s.holdings.id]:randomUUID()}});
+  assert.equal((await f.call(receiptPath)).status,404);
+  f.store.update('service_app',applicationId,PROJECT,{versionGrants:versions});
+  const replay=await f.call(base,grant,{key});
+  assert.equal(replay.status,200);assert.equal(replay.body.application.id,applicationId);assert.equal(replay.body.token,null);
+  assert.equal(f.store.list('service_app',PROJECT).length,1);
+  assert.equal((await f.call(base+'/'+applicationId+'/revoke',{})).status,200);
+  assert.deepEqual((await f.call(receiptPath)).body,{...expected,status:'REVOKED'});
+  const originalPlan=f.env.V2_PUBLIC_SERVICE_PLAN;
+  f.env.V2_PUBLIC_SERVICE_PLAN=JSON.stringify({...f.plan,sourceReleaseRunId:randomUUID()});
+  await f.restart();assert.ok([403,404].includes((await f.call(receiptPath)).status));
+  f.env.V2_PUBLIC_SERVICE_PLAN=originalPlan;
+  f.env.V2_PUBLIC_SERVICE_STARTS_AT=new Date(Date.parse(expected.startsAt)+1).toISOString();
+  await f.restart();
+  assert.ok([403,404].includes((await f.call(receiptPath)).status));
+  f.expire();assert.equal((await f.call(receiptPath)).status,403);
+  await f.restart({removeScope:true});assert.notEqual((await f.call(receiptPath)).status,200);
+  assert.equal(f.computeCalls(),0);
+});
+
+test('a standalone invited grant cannot be recovered as a pagination issue by matching its display name',async t=>{
+  const f=await fixture(t),s=await f.services(),key=randomUUID();
+  const grant={name:f.plan.applicationName,serviceIds:[s.holdings.id,s.overview.id]};
+  assert.equal((await f.call('/data-services/applications',grant,{key})).status,201);
+  const lookup=await f.call('/data-services/applications/requests/invited-pages-'+key);
+  assert.equal(lookup.status,404);
+  assert.equal(f.store.list('service_app',PROJECT)[0].status,'ACTIVE');
+});
+
+test('a never-received pagination issue cannot create an application after the same plan reopens',async t=>{
+  const f=await fixture(t),s=await f.services(),key='invited-pages-'+randomUUID(),base='/data-services/applications';
+  const original=await confirmedPagesGrant(f,s,key),{pagesGrantDigest,...ordinary}=original;
+  assert.equal((await f.call(base,ordinary,{key})).status,422);
+  assert.equal((await f.call(base,original,{key:randomUUID()})).status,422);
+  assert.equal((await f.call(base,original,{key:'invited-pages-'+randomUUID()})).body.code,'INVITED_PAGES_GRANT_BINDING_CHANGED');
+  assert.equal((await f.call(base+'/requests/'+key)).status,404);
+  f.env.V2_PUBLIC_SERVICE_STARTS_AT=new Date(Date.parse(f.env.V2_PUBLIC_SERVICE_STARTS_AT)+1).toISOString();
+  await f.restart();
+  const late=await f.call(base,original,{key});
+  assert.equal(late.status,409);
+  assert.equal(late.body.code,'INVITED_PAGES_GRANT_BINDING_CHANGED');
+  assert.equal(f.store.list('service_app',PROJECT).length,0);
+  assert.equal((await f.call(base+'/requests/'+key)).status,404);
+  const freshKey='invited-pages-'+randomUUID(),fresh=await confirmedPagesGrant(f,s,freshKey);
+  const issued=await f.call(base,fresh,{key:freshKey});
+  assert.equal(issued.status,201,issued.body.code);
+  assert.equal((await f.call(base+'/'+issued.body.application.id+'/revoke',{})).status,200);
 });

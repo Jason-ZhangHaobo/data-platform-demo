@@ -5812,6 +5812,7 @@ export function createV2Server(options = {}) {
       ) {
         const body = await readBody(req),
           key = text(req.headers["idempotency-key"], 1, 100);
+        if (Object.hasOwn(body,"pagesGrantDigest")) throw fail(422,"分页签发摘要仅用于指定的受邀分页请求");
         let issued;
         const reviewed = Object.hasOwn(body,"expectedVersionGrants");
         const actor = reviewed ? workspaceReadActor(req) : undefined;

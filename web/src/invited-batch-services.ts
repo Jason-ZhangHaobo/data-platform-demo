@@ -1,3 +1,5 @@
+import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
+import {readInvitedPagesGrant} from '../../src/v2/invited-pages-grant-client.mjs';
 import {readAgentConsumption, type AgentConsumptionInput} from '../../src/v2/agent-consumption-request.mjs';
 import {revokeServiceApplication} from '../../src/v2/service-revocation-client.mjs';
 import {agentConsumptionTarget} from './agent-consumption-view.ts';
@@ -119,13 +121,34 @@ export async function prepareInvitedServices(api:Api,scope:Scope,source:Source,b
   }
 }
 
-export async function issueInvitedApplication(api:Api,scope:Scope,source:Source,batchId:string,assertOpen:()=>void){
+export function pagesGrantSelection(scope:Scope,source:Source,batchId:string,services:Service[],requestId:string){
+  if(!matchesInvitedConsumption(scope,source,batchId)||!scope.startsAt||!scope.expiresAt)throw bad();
+  const {serviceIds:[dapiServiceId,xapiServiceId]}=consumptionApplicationInput(scope,services);
+  const version=(id:string)=>services.find(s=>s.id===id)?.publishedVersion?.id;
+  const dapiVersionId=version(dapiServiceId),xapiVersionId=version(xapiServiceId);
+  if(!dapiVersionId||!xapiVersionId)throw bad();
+  return {requestId,pilotId:scope.pilotId,startsAt:scope.startsAt,expiresAt:scope.expiresAt,
+    sourceBinding:{taskId:source.taskId,releaseId:source.releaseId,packageDigest:source.packageDigest,sourceReleaseRunId:batchId},
+    dapiServiceId,dapiVersionId,xapiServiceId,xapiVersionId};
+}
+export type PagesGrantSelection=ReturnType<typeof pagesGrantSelection>;
+export async function issueInvitedApplication(api:Api,scope:Scope,source:Source,batchId:string,assertOpen:()=>void,
+  pages?:{requestId:string;prepare:(selection:PagesGrantSelection,fingerprint:string)=>void;dispatch:(selection:PagesGrantSelection)=>void}){
   const current=await readInvitedServiceCatalog(api,scope,source,batchId);
   if(current.target)throw Error('本窗已签发测试应用，可按原应用继续委托或撤销。');
   const body=consumptionApplicationInput(scope,current.services);
+  let writeBody:typeof body & {pagesGrantDigest?:string}=body;
   assertOpen();
-  const issued=await api<{application:Application;token:string|null;tokenShownOnce:boolean}>('/data-services/applications',body,
-    {idempotencyKey:'invited-'+scope.pilotId+'-application'});
+  if(pages){
+    const selection=pagesGrantSelection(scope,source,batchId,current.services,pages.requestId);
+    const fingerprint=await reportEvidenceDigest(selection);
+    assertOpen();
+    pages.prepare(selection,fingerprint);
+    writeBody={...body,pagesGrantDigest:fingerprint};
+    pages.dispatch(selection);
+  }
+  const issued=await api<{application:Application;token:string|null;tokenShownOnce:boolean}>('/data-services/applications',writeBody,
+    {idempotencyKey:pages?.requestId??'invited-'+scope.pilotId+'-application'});
   const app=issued.application;
   if(!app||!uuid(app.id)||app.scope!==source.scope||app.pilotId!==scope.pilotId||app.name!==body.name||
     app.customerAccess!==undefined||!applicationWindowMatches(app,scope)||!Array.isArray(app.serviceIds)||
@@ -134,6 +157,57 @@ export async function issueInvitedApplication(api:Api,scope:Scope,source:Source,
   return {applicationId:app.id,token:issued.tokenShownOnce===true?issued.token:null};
 }
 
+// The GET is owner-, window- and request-bound. Read once before a cleanup;
+// a missing or ambiguous receipt must never select an application by name.
+type PagesReceipt=Awaited<ReturnType<typeof readInvitedPagesGrant>>;
+export function assertPagesGrantCatalog(receipt:PagesReceipt,catalog:Awaited<ReturnType<typeof readInvitedServiceCatalog>>){
+  const target=catalog.target;
+  if(!catalog.grantCurrent||!target||target.application.id!==receipt.applicationId||target.application.status!==receipt.status||
+    target.input.dapiVersionId!==receipt.dapiVersionId||target.input.xapiVersionId!==receipt.xapiVersionId)throw bad();
+}
+export async function inspectInvitedPagesGrant(api:Api,selection:PagesGrantSelection,scope:Scope,source:Source,batchId:string,
+  assertOpen:()=>void){
+  assertOpen();
+  let receipt:PagesReceipt|undefined;
+  try{receipt=await readInvitedPagesGrant({request:path=>api(path)},selection);}
+  catch(error){
+    const rejected=error as {status?:number;code?:string};
+    if(rejected.status!==404||rejected.code!=='INVITED_PAGES_GRANT_NOT_FOUND')throw error;
+  }
+  assertOpen();
+  const catalog=await readInvitedServiceCatalog(api,scope,source,batchId);
+  const fresh=pagesGrantSelection(scope,source,batchId,catalog.services,selection.requestId);
+  if(await reportEvidenceDigest(fresh)!==await reportEvidenceDigest(selection))throw bad();
+  assertOpen();
+  if(receipt)assertPagesGrantCatalog(receipt,catalog);
+  else if(catalog.target)throw bad();
+  return receipt;
+}
+export async function closeInvitedPagesGrant(api:Api,selection:PagesGrantSelection,scope:Scope,source:Source,batchId:string,
+  assertOpen:()=>void,knownId?:string){
+  const receipt=await inspectInvitedPagesGrant(api,selection,scope,source,batchId,assertOpen);
+  if(!receipt)throw Error('尚未找到此编号的签发回执。请先核对原请求。');
+  if(knownId!==undefined&&receipt.applicationId!==knownId)throw bad();
+  if(receipt.status==='ACTIVE') {
+    await revokeInvitedApplication(api,receipt.applicationId,assertOpen);
+    return 'REVOKED';
+  }
+  return receipt.status;
+}
+export type PagesGrantRetry={requestId:string;fingerprint:string};
+const storageKey=(id:string)=>'shuduo:invited-pages-grant:'+id;
+export function savedPagesFingerprint(id:string){
+  try{
+    const fingerprint=sessionStorage.getItem(storageKey(id));
+    return fingerprint&&/^[a-f0-9]{64}$/.test(fingerprint)?fingerprint:undefined;
+  }catch{return;}
+}
+export function keepPagesFingerprint(id:string,fingerprint:string){
+  try{sessionStorage.setItem(storageKey(id),fingerprint);}catch{/* The original request can still be checked without storage. */}
+}
+export function clearPagesFingerprint(id:string){
+  try{sessionStorage.removeItem(storageKey(id));}catch{/* No access to this tab's storage. */}
+}
 export function revokeInvitedApplication(api:Api,applicationId:string,assertOpen:()=>void){
   assertOpen();
   return revokeServiceApplication({request:(path,options)=>api(path,options?.body)},applicationId);

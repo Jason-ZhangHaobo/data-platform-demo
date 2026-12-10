@@ -49,6 +49,7 @@ import {cloudWindowCheckpointBinding} from "../scripts/first-cloud-v3-window.mjs
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {isServiceGrantRequestId,serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
+import {readInvitedPagesGrant} from "../src/v2/invited-pages-grant-client.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
 import {readServiceSwitchRequest} from "../src/v2/service-switch-request.mjs";
@@ -262,6 +263,7 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo apps list
   shuduo apps create --name 名称 --service-ids ID,ID [--ttl-seconds 300] [--customer-id CLIENT-001 --mask-fields client_id,available_cash]
       [--expected-versions SERVICE_ID=VERSION_ID,SERVICE_ID=VERSION_ID --request-id UUID]
+  shuduo apps pages-grant --request-id INVITED_PAGES_REQUEST
   shuduo apps request --request-id UUID
   shuduo apps revoke --id ID
   shuduo sources list
@@ -1367,7 +1369,12 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       );
     } else if (resource === "apps" && action === "list")
       result = await client.request("/data-services/applications");
-    else if (resource === "apps" && action === "request")
+    else if (resource === "apps" && action === "pages-grant") {
+      const flags=new Set(['--base-url','--request-id']);
+      if(parsed.positionals.length!==2 || argv.filter(token=>token.startsWith('--')).some(flag=>!flags.delete(flag)))
+        throw Error('分页签发回读仅接受原请求编号');
+      result=await readInvitedPagesGrant(client,{requestId:required(parsed.options,'request_id')});
+    } else if (resource === "apps" && action === "request")
       result = await client.request(serviceGrantRequestPath(required(parsed.options,"request_id")));
     else if (resource === "apps" && action === "create") {
       const customer = parsed.options.customer_id, masks = parsed.options.mask_fields;
