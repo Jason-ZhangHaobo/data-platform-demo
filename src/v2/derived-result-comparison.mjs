@@ -2,36 +2,13 @@ import { agentContextDerivationRequest, checkedDeliveryDerivation, validStoredAg
 import { allContextIds, getContext } from "./context.mjs";
 import { verifiedStoredCloudDevelopment } from "./agent-development-workflow.mjs";
 import { liveEvidenceProvenance } from "./live-lifecycle-provenance.mjs";
-import { amountFields, formatCents, amountInCents as cents } from "./derived-amounts.mjs";
+import { amountFields, formatCents, observedAssetRows, sumAssetRows } from "./derived-amounts.mjs";
 
 const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
-const rowFields = ["client_id", ...amountFields, "security_count"];
 const forbidden = () => Object.assign(new Error("仅可对照本人在当前项目的已派生任务"), {
   status: 403, code: "AGENT_DERIVATION_COMPARISON_FORBIDDEN",
 });
 
-
-function count(value) {
-  if (typeof value !== "number" && typeof value !== "string") return;
-  const match = /^(\d{1,16})(?:\.0{1,38})?$/.exec(String(value));
-  if (match && BigInt(match[1]) <= maxSafe) return BigInt(match[1]);
-}
-
-function observedRows(rows) {
-  if (!Array.isArray(rows) || !rows.length || rows.length > 1000) return;
-  const mapped = new Map();
-  for (const row of rows) {
-    if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).length !== rowFields.length ||
-        !rowFields.every(key => Object.hasOwn(row, key)) || typeof row.client_id !== "string" ||
-        !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(row.client_id) || mapped.has(row.client_id)) return;
-    const amounts = Object.fromEntries(amountFields.map(field => [field, cents(row[field])]));
-    const securities = count(row.security_count);
-    if (Object.values(amounts).some(v => v === undefined) || securities === undefined ||
-        amounts.holding_market_value + amounts.available_cash !== amounts.total_assets) return;
-    mapped.set(row.client_id, { ...amounts, security_count: securities });
-  }
-  return mapped;
-}
 
 function valuesAt(before, after) {
   const delta = {}, output = {};
@@ -43,12 +20,6 @@ function valuesAt(before, after) {
   return output;
 }
 
-function sum(rows) {
-  const result = { holding_market_value: 0n, available_cash: 0n, total_assets: 0n, security_count: 0n };
-  for (const values of rows.values()) for (const field of Object.keys(result)) result[field] += values[field];
-  return result;
-}
-
 function domainFailure(error) {
   return ["AGENT_CONTEXT_SOURCE_INVALID", "AGENT_CONTEXT_DERIVATION_INVALID"].includes(error?.code);
 }
@@ -57,7 +28,7 @@ function verifiedSide({ task, selector, currentSql, read, actorId, project, cont
   const run = read("run", selector.runId);
   if (!run || run.agentTaskId !== task.id || run.projectId !== project || run.contextId !== context.id ||
       run.revisionId !== selector.revisionId || run.revisionHash !== selector.revisionHash) return {};
-  const rows = observedRows(run.rows);
+  const rows = observedAssetRows(run.rows);
   if (!rows) return { reason: "INVALID_ROWS" };
   let receipt;
   try {
@@ -121,7 +92,7 @@ export function readDerivedResultComparison({task, project, actorId, read: readS
   if (!child.source) return unavailable(child.reason ?? "CHILD_UNCONFIRMED");
   if (parent.rows.size !== child.rows.size || [...parent.rows.keys()].some(id => !child.rows.has(id)))
     return unavailable("CUSTOMER_SCOPE_CHANGED");
-  const before = sum(parent.rows), after = sum(child.rows);
+  const before = sumAssetRows(parent.rows), after = sumAssetRows(child.rows);
   if (before.security_count > maxSafe || after.security_count > maxSafe) return unavailable("INVALID_ROWS");
   return { ...base, state: "MATCHED", parent: parent.source, child: child.source,
     rows: [...parent.rows.keys()].sort().map(clientId => ({ clientId, ...valuesAt(parent.rows.get(clientId), child.rows.get(clientId)) })),

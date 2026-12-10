@@ -4,6 +4,10 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
+import {runV2Cli} from '../../bin/shuduo.mjs';
+import {handleV2Mcp} from '../../bin/shuduo-mcp.mjs';
+import {V2Client} from '../../src/v2/client.mjs';
+import {assetSummaryPreference} from '../../src/v2/invited-sql-context-preference.mjs';
 import {MetadataStore} from '../../src/v2/store.mjs';
 import {createV2Server,PROJECT} from '../../src/v2/server.mjs';
 import {createFcIngress} from '../../src/v2/fc-ingress.mjs';
@@ -61,7 +65,7 @@ async function fixture(t,readOnly) {
     const key=randomUUID();store.deduplicate(PROJECT+':durable-agent:'+owner.id+':'+key,'fixture',()=>task);
     return {...f,task,run,key,path:'/agent/tasks/'+task.id+'/chat-context'};
   }
-  return {store,owner,call,seed,cookie:logged.cookie,csrf:logged.body.csrfToken,other:other.cookie,effects};
+  return {base,store,owner,call,seed,cookie:logged.cookie,csrf:logged.body.csrfToken,other:other.cookie,effects};
 }
 
 for(const [label,readOnly] of [['FC read-only',true],['development-only FC',false]]){
@@ -96,6 +100,58 @@ for(const [label,readOnly] of [['FC read-only',true],['development-only FC',fals
     assert.deepEqual(f.effects,[]);
   });
 }
+
+test('the invited owner sees the same stored cash change amounts by HTTP, CLI and MCP before release',async t=>{
+  const f=await fixture(t,true);
+  const saved=f.seed('cash-change');
+  const path=saved.path+'?request_id='+saved.key;
+  const headers={Prefer:assetSummaryPreference};
+  const response=await f.call(path,f.cookie,undefined,headers);
+  assert.equal(response.status,200);
+  const summary=response.body.run?.assetSummary;
+  assert.ok(summary,'the saved, validated execution should have an asset summary');
+  assert.deepEqual(
+    [summary.customerCount,summary.holdingMarketValue,summary.availableCash,summary.totalAssets],
+    [2,'2250.00','1000.00','3250.00']
+  );
+  assert.deepEqual([summary.taskId,summary.runId,summary.revisionId,summary.revisionHash],
+    [saved.task.id,saved.run.id,saved.revision.id,saved.revision.hash]);
+  assert.doesNotMatch(JSON.stringify(summary),/CLIENT-|client_id|"rows"|SYNTHETIC_PRIVATE/);
+
+  const reads=[];
+  const clientFor=name=>new V2Client({baseUrl:f.base,client:name,fetchImpl:(url,options)=>{
+    assert.equal(options.method,'GET');
+    assert.equal(options.headers.Prefer,assetSummaryPreference);
+    reads.push(url);
+    return fetch(url,{...options,headers:{...options.headers,Cookie:f.cookie}});
+  }});
+  let cliReceipt;
+  const exit=await runV2Cli(['agent','invited-task-context','--id',saved.task.id,'--request-id',saved.key],{},{
+    client:clientFor('cli'),output:value=>{cliReceipt=JSON.parse(value);},error:()=>{}
+  });
+  assert.equal(exit,0);
+  const rpc=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{
+    name:'agent_invited_task_context',arguments:{taskId:saved.task.id,requestId:saved.key}
+  }},{client:clientFor('mcp')}));
+  assert.deepEqual(cliReceipt.run.assetSummary,summary);
+  assert.deepEqual(rpc.result.structuredContent.run.assetSummary,summary);
+  assert.deepEqual(reads,[f.base+path,f.base+path]);
+  assert.equal((await f.call(path,undefined,undefined,headers)).status,401);
+  assert.equal((await f.call(path,f.other,undefined,headers)).status,404);
+  const legacy=await f.call(path,f.cookie);
+  assert.equal(legacy.status,200);
+  const {assetSummary,...oldRun}=response.body.run;
+  assert.deepEqual(legacy.body,{...response.body,run:oldRun});
+
+  // Keep the historical pass flag and remove one actual client row.
+  f.store.update('run',saved.run.id,PROJECT,{rows:saved.run.rows.slice(1)});
+  const changed=await f.call(path,f.cookie,undefined,headers);
+  assert.equal(changed.status,200);
+  assert.equal(changed.body.run?.assetSummary,undefined);
+  for(const kind of ['release','release_run','data_service','service_call'])
+    assert.equal(f.store.list(kind,PROJECT).length,0);
+  assert.deepEqual(f.effects,[]);
+});
 
 test('the invited creator can reopen the single task that already occupies the active window',async t=>{
   const f=await fixture(t,false);

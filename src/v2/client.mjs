@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readSessionCredential } from "./session-credential.mjs";
+import { invitedTaskReadHeaders } from "./invited-sql-context-preference.mjs";
 
 export const V2_OPERATIONS = Object.freeze([
   'agent_clarification_source',
@@ -329,6 +330,7 @@ export class V2Client {
           Accept: "application/json",
           "X-Shuduo-Client": this.client,
           "X-Project-Id": this.projectId,
+          ...invitedTaskReadHeaders(method,path),
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
           ...(method === "GET"
             ? {}

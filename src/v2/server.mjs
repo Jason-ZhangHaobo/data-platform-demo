@@ -207,6 +207,7 @@ import { agentEvidenceJourney } from "./agent-journey.mjs";
 import { storedAgentReviewEvidence } from "./agent-review-evidence.mjs";
 import { storedAgentExecutionEvidence } from "./agent-execution-evidence.mjs";
 import { invitedTaskDebug } from "./invited-task-debug.mjs";
+import { assetSummaryPreference } from "./invited-sql-context-preference.mjs";
 import { invitedDeliveryRecord, invitedRehearsalChecks, invitedTaskContext, savedInvitedTaskDelivery, supportsInvitedSqlContext } from "./invited-task-context.mjs";
 import { readInvitedDeliverySelection } from "./invited-task-delivery.mjs";
 import { storedBackgroundPreparationEvidence } from "./delivery-preparation-evidence.mjs";
@@ -4557,7 +4558,8 @@ export function createV2Server(options = {}) {
           throw fail(422,'请指定原任务、可选的创建请求，以及支持的上下文来源');
         const fields=include?.split(',')??[];
         return json(res,200,invitedTaskContext({store,project:PROJECT,actorId:session.user.id,taskId:invitedContextRoute[1],
-          requestId,includeFundPreparation:fields.includes('fund-preparation'),includeClarification:fields.includes('clarification')}));
+          requestId,includeFundPreparation:fields.includes('fund-preparation'),includeClarification:fields.includes('clarification'),
+          includeAssetSummary:req.headers.prefer===assetSummaryPreference}));
       }
       const agentRequestLookup=path.match(/^\/api\/v2\/agent\/requests\/([A-Za-z0-9_-]{1,100})(\/execution-evidence)?$/);
       if(agentRequestLookup&&method==="GET"){

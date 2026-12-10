@@ -1,4 +1,6 @@
-import {validationFamilyForContext} from './context.mjs';
+import {getContext,validationFamilyForContext} from './context.mjs';
+import {holdingsContextIds,stockCashContextIds} from './holdings-validation-catalog.mjs';
+import {formatCents,observedAssetRows,sumAssetRows} from './derived-amounts.mjs';
 import {validStoredAgentDerivation} from './agent-context-derivation.mjs';
 import {durableDeliveryMode,verifiedStoredCloudDevelopment} from './agent-development-workflow.mjs';
 import {storedExecutionStages,checkedLiveExecutionProjection} from './live-lifecycle-execution.mjs';
@@ -12,6 +14,37 @@ const stages=new Set([...taskStatuses,'READY_FOR_MODEL','READY_FOR_RUN','WAITING
 const pending=status=>status==='QUEUED'||status==='RUNNING';
 const invalid=()=>Object.assign(Error('原开发任务的登记信息尚未核实'),{status:409,code:'INVITED_TASK_CONTEXT_UNCONFIRMED'});
 const missing=()=>Object.assign(Error('没有找到本人在当前项目的原生 SQL 开发任务'),{status:404,code:'INVITED_TASK_CONTEXT_NOT_FOUND'});
+
+// Called only after verifiedStoredCloudDevelopment compares each measured row with
+// the registered independent answers and validates all five scenarios for this revision.
+function measuredAssetSummary(task,revision,run,family) {
+  const contextId=task.contextId;
+  const scope=holdingsContextIds.includes(contextId)?'ALL_HOLDINGS_AND_AVAILABLE_CASH':
+    stockCashContextIds.includes(contextId)?'STOCK_HOLDINGS_AND_AVAILABLE_CASH':undefined;
+  if (!scope || task.sourceRunId!==undefined || task.fundPreparation || run.syncInput || run.fundPreparation) return;
+  const conflicts=(recorded,expected)=>recorded!==undefined && recorded!==expected;
+  if (conflicts(run.submittedBy,task.submittedBy) || conflicts(run.remoteSubmission.prepared.job.projectId,task.projectId) ||
+      conflicts(run.resultUnknown,false) || conflicts(run.validation.selectedPassed,true) ||
+      (run.testSqlValidation!==undefined && run.testSqlValidation?.passed!==true)) return;
+  const context=getContext(contextId);
+  if ([task,revision,run].some(record=>conflicts(record.businessDate,context.businessDate) || conflicts(record.advisorId,context.advisorId)) ||
+      (run.inputEvidence!==undefined && run.inputEvidence?.contextId!==contextId)) return;
+  if ([run.truncated,run.rowsTruncated].some(value=>conflicts(value,false)) ||
+      [run.rowCount,run.totalRows].some(count=>conflicts(count,run.rows.length))) return;
+  for (const check of [run.validation,...run.validation.regressions]) {
+    if (check.issues!==undefined && (!Array.isArray(check.issues) || check.issues.length)) return;
+    if (check.comparison!==undefined && (check.comparison?.schema!=='shuduo-result-comparison/v1' ||
+        check.comparison.truncated!==false || check.comparison.totalMismatches!==0 ||
+        !Array.isArray(check.comparison.mismatches) || check.comparison.mismatches.length)) return;
+  }
+  const rows=observedAssetRows(run.rows);
+  if (!rows) return;
+  const amounts=sumAssetRows(rows);
+  return {protocol:'shuduo-invited-asset-summary/v1',taskId:task.id,revisionId:revision.id,revisionHash:revision.hash,
+    runId:run.id,contextId,validationContractId:family.id,businessDate:context.businessDate,scope,customerCount:rows.size,
+    holdingMarketValue:formatCents(amounts.holding_market_value),availableCash:formatCents(amounts.available_cash),
+    totalAssets:formatCents(amounts.total_assets)};
+}
 
 export function supportsInvitedSqlContext(task) {
   return task?.executionMode==='DURABLE_SQL_AGENT_V1' && task.language==='SPARK_SQL' && task.mode==='LIVE_MODEL' &&
@@ -73,7 +106,7 @@ export function readOwnedInvitedTask({store,project,actorId,taskId,requestId}) {
 }
 
 export function invitedTaskContext(input) {
-  const {store,project,actorId,taskId,requestId,includeFundPreparation=false,includeClarification=false}=input;
+  const {store,project,actorId,taskId,requestId,includeFundPreparation=false,includeClarification=false,includeAssetSummary=false}=input;
   const {task,read,family}=readOwnedInvitedTask(input);
   let clarification;
   if (includeClarification && task.humanClarified && !task.derivedFrom && !task.clarification) throw invalid();
@@ -138,10 +171,11 @@ export function invitedTaskContext(input) {
     try {fundPreparation=fundAgentDeliveryAttribution({agent:task,revision,run}).preparation;}
     catch {return unknown;}
   }
+  const assetSummary=includeAssetSummary===true && state==='PASSED'?measuredAssetSummary(task,revision,run,family):undefined;
   return {...view,revision:code,evidenceState:retained?'RECORDED':'PENDING',
     ...(fundPreparation?{fundPreparation}:{}),
     run:{id:run.id,revisionId:revision.id,revisionHash:revision.hash,status:run.status,
       ...(run.engine==='Apache Spark'?{engine:run.engine}:{}),
       ...(typeof run.engineVersion==='string' && /^\d+\.\d+\.\d+$/.test(run.engineVersion)?{engineVersion:run.engineVersion}:{}),
-      validation:{state,contractId:family.id,regressions}}};
+      validation:{state,contractId:family.id,regressions},...(assetSummary?{assetSummary}:{})}};
 }

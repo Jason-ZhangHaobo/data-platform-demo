@@ -14,6 +14,11 @@
 .invited-chat-evidence dt{font-size:12px;color:#586c61}.invited-chat-evidence dd{margin:3px 0;font-weight:600;overflow-wrap:anywhere}
 .invited-chat-evidence pre{box-sizing:border-box;max-height:320px;max-width:100%;overflow:auto;white-space:pre;margin:14px 0;padding:14px;border-radius:6px;background:#162b22;color:#eef6ef;font:13px/1.6 ui-monospace,monospace}
 .invited-chat-evidence h4{margin-bottom:5px}.invited-chat-evidence p{margin:6px 0}
+.invited-asset-result{margin:16px 0;padding:12px clamp(10px,2vw,16px);background:#eff5ef;border-radius:6px}
+.invited-asset-result header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px}
+.invited-asset-result header h4{margin:0;font-size:14px}.invited-asset-result header small,.invited-asset-unavailable{font-size:12px;color:#51685a}
+.invited-chat-evidence .invited-asset-result dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr));gap:10px 14px;margin:12px 0 0}
+.invited-asset-result dl>div{min-width:0}.invited-asset-result dd{font-variant-numeric:tabular-nums}.invited-asset-total dd{color:#1b6143}
 .invited-chat-checks{padding:0;list-style:none}.invited-chat-checks li{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px solid #dce6dc;font-size:13px;overflow-wrap:anywhere}
 .invited-delivery{margin-top:20px;padding:clamp(12px,2vw,20px);border:1px solid #dce6dc;border-radius:8px;min-width:0;--ad-border:#d5dfd6}
 .invited-delivery>header,.invited-delivery-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}

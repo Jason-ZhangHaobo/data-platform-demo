@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "rea
 import { createRoot } from "react-dom/client";
 import { WorkbenchBoundary } from "./WorkbenchBoundary";
 import {validationFamilyForContextId} from "./validation-family";
+import {invitedTaskReadHeaders} from "../../src/v2/invited-sql-context-preference.mjs";
 import {
   Activity,
   ArrowDownToLine,
@@ -324,17 +325,19 @@ async function requestApi<T>(
 ): Promise<T> {
   let response: Response;
   const reconcilableAdvance = body !== undefined && /^\/agent\/tasks\/[0-9a-f-]{36}\/advance$/.test(path);
+  const method=body===undefined?'GET':'POST';
   const outcomeError = (message: string) => Object.assign(new Error(message),
     reconcilableAdvance ? { code: "REQUEST_OUTCOME_UNCONFIRMED" } : {});
   try {
     response = await fetch("/api/v2" + path, {
       credentials: "same-origin",
       signal: AbortSignal.timeout(privatePreview || path.endsWith("/advance") ? 180000 : 15000),
-      method: body === undefined ? "GET" : "POST",
+      method,
       headers: {
         Accept: "application/json",
         "Content-Type": "application/json",
         "X-Shuduo-Client": "workbench",
+        ...invitedTaskReadHeaders(method,path),
         ...(requestOptions.actorId
           ? { "X-Actor-Id": requestOptions.actorId }
           : {}),

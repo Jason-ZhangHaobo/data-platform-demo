@@ -1,6 +1,6 @@
 import {lazy,Suspense,useEffect,useState} from 'react';
 import {ArrowRight,FileCode2,RefreshCw} from 'lucide-react';
-import {readInvitedSqlContext,type InvitedSqlContextReceipt} from '../../src/v2/invited-sql-context-client.mjs';
+import {readInvitedSqlContext,supportsInvitedAssetSummary,type InvitedAssetSummary,type InvitedSqlContextReceipt} from '../../src/v2/invited-sql-context-client.mjs';
 import {invitedEditorLocation,invitedEditorSource,invitedTaskSelection,type InvitedTaskSelection} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import './invited-task-chat.css';
@@ -31,6 +31,23 @@ export function invitedBackgroundState(receipt:BackgroundReceipt|null, taskId:st
 }
 const backgroundLabels={ACTIVE:'后台已接收委托',INACTIVE:'原任务已登记，尚未确认后台委托。可在原任务编辑器查看并继续。',PAUSED:'后台委托当前未运行，可在原任务编辑器核对。',UNKNOWN:'后台委托状态待核对，可重新读取原任务。'};
 
+function displayAmount(amount:string){
+  const [whole,fraction]=amount.split('.');
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g,',')+'.'+fraction;
+}
+
+function AssetResult({summary}:{summary:InvitedAssetSummary}){
+  const stock=summary.scope==='STOCK_HOLDINGS_AND_AVAILABLE_CASH';
+  return <section className="invited-asset-result" aria-label="本次资产结果">
+    <header><h4>{stock?'股票持仓与可用现金':'证券持仓与可用现金'}</h4>
+      <small><time dateTime={summary.businessDate}>{summary.businessDate}</time> · 金额单位为元</small></header>
+    <dl><div><dt>客户数</dt><dd>{summary.customerCount} 人</dd></div>
+      <div><dt>{stock?'股票':'证券'}持仓市值</dt><dd>{displayAmount(summary.holdingMarketValue)}</dd></div>
+      <div><dt>可用现金</dt><dd>{displayAmount(summary.availableCash)}</dd></div>
+      <div className="invited-asset-total"><dt>口径内总资产</dt><dd>{displayAmount(summary.totalAssets)}</dd></div></dl>
+  </section>;
+}
+
 export function InvitedDebugDisclosure({api,task,contexts,onReloadTask}:{api:Props['api'];task:InvitedSqlContextReceipt;contexts?:InvitedStartWindow['contexts'];onReloadTask:()=>void}) {
   const [open,setOpen]=useState(false);
   return <div className="invited-debug-disclosure">
@@ -55,6 +72,8 @@ export function InvitedTaskEvidence({value}:{value:InvitedSqlContextReceipt}){
         {revision&&<div><dt>代码版本</dt><dd><code title={revision.id}>{revision.id.slice(0,8)}</code></dd></div>}
         {run&&<div><dt>运行批次</dt><dd><code title={run.id}>{run.id.slice(0,8)}</code></dd></div>}
       </dl>
+      {run?.validation.state==='PASSED'&&value.evidenceSource==='STORED_METADATA'&&supportsInvitedAssetSummary(value.contextId)&&
+        (run.assetSummary?<AssetResult summary={run.assetSummary}/>:<p className="invited-asset-unavailable">本次运行没有可核对的资产汇总。</p>)}
       {revision&&<pre tabIndex={0} aria-label="已保存的 SQL"><code>{revision.sql}</code></pre>}
       {!needsAnswer&&value.evidenceState==='PENDING'&&<p role="status">{stages[value.taskStage]??'正在等待下一条执行记录'}。</p>}
       {!needsAnswer&&value.evidenceState==='UNCONFIRMED'&&<p role="status">原版本和运行依据尚待核对。</p>}

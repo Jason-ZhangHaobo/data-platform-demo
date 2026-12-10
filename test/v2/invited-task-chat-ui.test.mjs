@@ -74,6 +74,21 @@ test('an unconfirmed test-harness receipt discloses its source beside the run an
   assert.doesNotMatch(html,/核验结果<\/dt><dd>通过/);
 });
 
+test('the pre-publication asset result shows money exactly in its chosen scope and leaves other contracts alone',()=>{
+  const summary={scope:'ALL_HOLDINGS_AND_AVAILABLE_CASH',businessDate:'2026-09-10',
+    customerCount:2,holdingMarketValue:'2250.00',availableCash:'1000.00',totalAssets:'3250.00'};
+  const render=(contextId,assetSummary)=>markup({...recorded,contextId,run:{...recorded.run,assetSummary}});
+  const all=render('cash-change',summary);
+  for(const label of ['本次资产结果','2026-09-10','金额单位为元','证券持仓市值','可用现金','客户数',
+    '2,250.00','1,000.00','3,250.00','口径内总资产'])assert.ok(all.includes(label),label);
+  const stock=render('stock-cash-cash-change',{...summary,scope:'STOCK_HOLDINGS_AND_AVAILABLE_CASH',
+    holdingMarketValue:'90071992547409930.00',availableCash:'-0.01',totalAssets:'90071992547409929.99'});
+  assert.match(stock,/股票持仓市值/);assert.match(stock,/90,071,992,547,409,929\.99/);assert.match(stock,/-0\.01/);
+  assert.doesNotMatch(stock,/证券持仓市值/);
+  assert.match(render('cash-change',undefined),/没有可核对的资产汇总/);
+  assert.doesNotMatch(render('fund-lookthrough',undefined),/资产汇总|资产结果|口径内总资产/);
+});
+
 test('the clarification answer keeps its original request on the parent and opens only the bound child conversation',()=>{
   const parent=invitedEditorLocation(origin,selection), reply=randomUUID(), child=randomUUID();
   const waiting=pinInvitedClarificationReply(parent.href,selection.taskId,reply);
