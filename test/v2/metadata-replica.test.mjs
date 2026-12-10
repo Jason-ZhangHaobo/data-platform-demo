@@ -6,6 +6,11 @@ import {
 } from "../../src/v2/metadata-replica.mjs";
 import { AuthManager } from "../../src/v2/auth.mjs";
 import { PROJECT } from "../../src/v2/server.mjs";
+import { runPreparedServiceRace } from "./fixtures/prepared-service-race.mjs";
+
+test("frozen service test claims survive replica conflict and pending or settled replay", async () => {
+  await runPreparedServiceRace({backend:new MemorySnapshotBackend()});
+});
 
 test("replicated metadata survives reopening with documents and idempotency", async () => {
   const backend = new MemorySnapshotBackend(),

@@ -214,13 +214,19 @@ test('row counts outside the signed query limit cannot issue a pagination grant'
   assert.deepEqual(f.counts(),[0,0]);
 });
 
-test('interrupted preparation finds the issued draft and the previously passed test before publishing once',async t=>{
-  const f=fixture(t),drafts=[],tested=new Set(),creates=[],successfulPublishes=[];
-  let lost=true;
+function preparationFixture(t,{loseTest=false,losePublish=false,testError,alterTest,afterTest,reviewedFund=false}={}){
+  const f=fixture(t,2,{fund:reviewedFund}),drafts=[],tests=new Map(),creates=[],testRequests=[],publishes=[];
+  if(reviewedFund){
+    drafts.push(...f.services.map(service=>({...service,authorizedPilotId:f.scope.pilotId})));
+    const composition=drafts[2];
+    composition.status='DRAFT';composition.publishedVersion=undefined;
+    f.scope.plan.reviewedFundDraft={planId:uuid(),proposalHash:'9'.repeat(64),serviceId:composition.id,
+      versionId:composition.currentVersion.id,configHash:composition.currentVersion.configHash};
+  }
   const api=async(path,body,options)=>{
     if(path.includes('/sources?')||path.endsWith('/applications'))return f.api(path,body,options);
-    const [,resource,id,action]=path.split('/').slice(1),type=resource==='dapis'?'DAPI':'XAPI';
-    if(body===undefined)return id?drafts.find(s=>s.id===id):drafts.filter(s=>s.serviceType===type);
+    const [,resource,id,action]=path.split('/').slice(1),kind=resource==='dapis'?'DAPI':'XAPI';
+    if(body===undefined)return id?drafts.find(s=>s.id===id):drafts.filter(s=>s.serviceType===kind);
     if(!id){
       const src=f.services.find(s=>s.slug===body.slug);
       assert.ok(src);assert.ok(!drafts.some(s=>s.id===src.id));
@@ -228,21 +234,86 @@ test('interrupted preparation finds the issued draft and the previously passed t
       drafts.push(draft);creates.push(options.idempotencyKey);return draft;
     }
     const draft=drafts.find(s=>s.id===id);assert.ok(draft);
+    const version=draft.currentVersion;
+    const binding={pilotId:f.scope.pilotId,startsAt:f.scope.startsAt,expiresAt:f.scope.expiresAt,
+      sourceReleaseRunId:f.batchId,versionId:version.id,configHash:version.configHash};
     if(action==='test'){
-      assert.ok(!tested.has(id));tested.add(id);
-      if(lost){lost=false;throw Error('Test response unavailable');}
-      return {test:{status:'PASSED',versionId:draft.currentVersion.id,configHash:draft.currentVersion.configHash}};
+      assert.deepEqual(body,{preparation:binding});testRequests.push(id);
+      if(testError)throw Object.assign(Error('saved preparation test did not pass'),{code:testError});
+      const replayed=tests.has(id);
+      if(!replayed)tests.set(id,{id:uuid(),status:'PASSED',serviceId:id,versionId:version.id,
+        configHash:version.configHash,rowCount:2,resultHash:'7'.repeat(64),parameters:{page:1,pageSize:20},durationMs:1});
+      if(loseTest){loseTest=false;throw Error('Test response unavailable');}
+      afterTest?.();
+      return {test:alterTest?alterTest(tests.get(id)):tests.get(id),replayed};
     }
-    assert.equal(action,'publish');
-    if(!tested.has(id))throw Object.assign(Error(),{code:'SERVICE_TEST_REQUIRED'});
-    draft.status='PUBLISHED';draft.publishedVersion=draft.currentVersion;successfulPublishes.push(id);return {};
+    assert.equal(action,'publish');const test=tests.get(id);
+    assert.deepEqual(body,{configHash:version.configHash,preparation:binding,testId:test.id});
+    draft.status='PUBLISHED';draft.currentVersionId=version.id;draft.publishedVersionId=version.id;
+    draft.endpoint='/api/v2/open/'+resource+'/'+draft.slug;
+    draft.publishedVersion={...version,serviceId:id,serviceType:kind,status:'PUBLISHED',testId:test.id,publishedAt:new Date().toISOString()};
+    publishes.push(id);
+    if(losePublish){losePublish=false;throw Error('Publish response unavailable');}
+    return {service:draft,version:draft.publishedVersion,test};
   };
-  const prepare=()=>prepareInvitedServices(api,f.scope,f.source,f.batchId,()=>{});
-  await assert.rejects(prepare(),/Test response unavailable/);
-  await prepare();await prepare();
-  assert.equal(new Set(creates).size,3);assert.equal(tested.size,3);assert.equal(successfulPublishes.length,3);
+  return {...f,drafts,tests,creates,testRequests,publishes,prepare:(guard=()=>{},progress)=>
+    prepareInvitedServices(api,f.scope,f.source,f.batchId,guard,progress)};
+}
+
+test('resumed preparation tests only the pinned versions and publishes using their original test receipts',async t=>{
+  const f=preparationFixture(t,{loseTest:true}),progress=[];
+  await assert.rejects(f.prepare(undefined,msg=>progress.push(msg)),/Test response unavailable/);
+  assert.equal(f.publishes.length,0);
+  await f.prepare(undefined,msg=>progress.push(msg));await f.prepare();
+  assert.equal(new Set(f.creates).size,3);
+  assert.deepEqual(f.testRequests,[f.drafts[0].id,...f.drafts.map(s=>s.id)]);
+  assert.equal(f.tests.size,3);assert.deepEqual(f.publishes,f.drafts.map(s=>s.id));
+  assert.ok(progress.some(m=>m.includes('2/3')&&m.includes(f.scope.plan.xapi.name)));
   assert.equal(f.counts()[0],0);
 });
+
+test('resuming a lost publish acknowledgement skips the already published version',async t=>{
+  const f=preparationFixture(t,{losePublish:true});
+  await assert.rejects(f.prepare(),/Publish response unavailable/);
+  await f.prepare();
+  assert.equal(f.tests.size,3);assert.equal(f.testRequests.length,3);assert.equal(f.publishes.length,3);
+});
+
+for (const state of ['SERVICE_PREPARATION_TEST_FAILED','SERVICE_PREPARATION_TEST_UNCONFIRMED']) {
+  test('preparation stops at the original draft with '+state,async t=>{
+    const f=preparationFixture(t,{testError:state});
+    await assert.rejects(f.prepare(),error=>error.code===state&&error.message.includes(f.drafts[0].currentVersion.id.slice(0,8)));
+    assert.equal(f.creates.length,1);assert.equal(f.testRequests.length,1);assert.equal(f.publishes.length,0);
+  });
+}
+test('a stale test response stops publication of the pending version',async t=>{
+  const wrong=preparationFixture(t,{alterTest:test=>({...test,versionId:uuid()})});
+  await assert.rejects(wrong.prepare());assert.equal(wrong.publishes.length,0);
+});
+test('changing the window after the test stops publication of the pending version',async t=>{
+  let open=true;
+  const closed=preparationFixture(t,{afterTest:()=>{open=false;}});
+  await assert.rejects(closed.prepare(()=>{if(!open)throw Error('changed window');}),/changed window/);
+  assert.equal(closed.publishes.length,0);
+});
+
+test('a reviewed fund plan only prepares the original composition against its two published child versions',async t=>{
+  const f=preparationFixture(t,{reviewedFund:true});
+  await f.prepare();
+  assert.deepEqual(f.testRequests,[f.drafts[2].id]);assert.deepEqual(f.publishes,[f.drafts[2].id]);
+  assert.equal(f.creates.length,0);
+});
+
+for(const mismatch of ['version','digest','child']){
+  test('a fund review with a changed '+mismatch+' stops before any writes',async t=>{
+    const f=preparationFixture(t,{reviewedFund:true});
+    if(mismatch==='version')f.scope.plan.reviewedFundDraft.versionId=uuid();
+    if(mismatch==='digest')f.scope.plan.reviewedFundDraft.configHash='8'.repeat(64);
+    if(mismatch==='child')f.drafts[0].publishedVersion={...f.drafts[0].currentVersion,configHash:'8'.repeat(64)};
+    await assert.rejects(f.prepare());
+    assert.deepEqual([f.creates.length,f.testRequests.length,f.publishes.length],[0,0,0]);
+  });
+}
 
 test('issued applications show only allowlisted details for the selected service set',()=>{
   const serviceId=uuid(),applicationId=uuid(),now=new Date().toISOString();

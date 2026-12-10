@@ -3,14 +3,14 @@ import {RefreshCw} from 'lucide-react';
 import AgentConsumptionPanel from './AgentConsumptionPanel';
 import {InvitedServiceContract} from './InvitedServiceContract';
 import {checkedBatchConsumption} from './agent-delivery-evidence-read';
-import {serviceEvidencePath} from './service-source-binding';
+import {serviceEvidencePath,serviceHandoffLocation} from './service-source-binding';
 import {applicationStatusText,serviceApplicationStatus} from './service-consumption-scope';
 import {consumptionWindowOpen} from './service-consumption-window';
 import {pinInvitedBatch,pinInvitedPagesGrant} from './invited-task-location';
 import type {InvitedStartWindow} from './invited-chat-start';
 import {InvitedPagesGrantRecovery} from './InvitedPagesGrantRecovery';
 import {savedPagesFingerprint,keepPagesFingerprint,clearPagesFingerprint,closeInvitedPagesGrant,pagesGrantSelection,checkedInvitedApplications,invitedConsumptionRequestId,invitedConsumptionRequests,invitedConsumptionWritable,matchesInvitedConsumption,
-  issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Original,type Source} from './invited-batch-services';
+  countPreparedServices,issueInvitedApplication,prepareInvitedServices,readInvitedServiceCatalog,revokeInvitedApplication,type Api,type Original,type Source} from './invited-batch-services';
 import {fundPaginationNotice,invitedPagePlan,invitedPaginationStatus,runInvitedConsumptionPages,runInvitedFundConsumptionPages} from './invited-consumption-pages';
 import {fundContractId} from './service-composition';
 import {readFundPublicationPagination,type FundPublicationPaginationTarget} from './fund-publication-pagination';
@@ -98,7 +98,7 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
   const scope=access.consumptionScope;
   const [record,setRecord]=useState<RecordState>(),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false),[reading,setReading]=useState(true),[confirmRevoke,setConfirmRevoke]=useState(false);
-  const [confirmPages,setConfirmPages]=useState(false);
+  const [confirmPages,setConfirmPages]=useState(false),[preparationStopped,setPreparationStopped]=useState(false);
   const [observed,setObserved]=useState(0);
   const [pagesKey,setPagesKey]=useState(()=>{
     const id=new URL(location.href).searchParams.get('invited_pages_grant');
@@ -115,7 +115,9 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
   const versionHistory=!fund&&!writable;
   function assertOpen(){
     const q=new URL(location.href).searchParams;
-    if(!mounted.current||!latest.current.verified||!invitedConsumptionWritable(latest.current.access.consumptionScope,source,batchId,latest.current.access)||
+    const currentScope=latest.current.access.consumptionScope;
+    if(!mounted.current||!latest.current.verified||!invitedConsumptionWritable(currentScope,source,batchId,latest.current.access)||
+      currentScope?.pilotId!==scope?.pilotId||currentScope?.startsAt!==scope?.startsAt||currentScope?.expiresAt!==scope?.expiresAt||
       q.get('invited_release')!==source.releaseId||(q.get('invited_batch')??batchIds[0])!==batchId)
       throw Error('消费窗口或所选批次已变化，请重新核对本批记录。');
   }
@@ -157,7 +159,8 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
         const status=await closeInvitedPagesGrant(api,selection,scope,source,batchId,guard,confirmation);
         if(mounted.current)setNotice(status==='REVOKED'?'原分页测试应用已撤销。':'原分页测试应用已到期。');
       }else if(action==='prepare'){
-        await prepareInvitedServices(api,scope,source,batchId,assertOpen);
+        setPreparationStopped(false);
+        await prepareInvitedServices(api,scope,source,batchId,assertOpen,message=>{if(mounted.current)setNotice(message);});
         if(mounted.current)setNotice('本批两个 DAPI 和一个 XAPI 已测试并发布。');
       }else if(action==='issue'){
         await issueInvitedApplication(api,scope,source,batchId,assertOpen);
@@ -189,7 +192,13 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
         await revokeInvitedApplication(api,target.application.id,assertOpen);
         if(mounted.current)setNotice('已撤销本批测试应用。');
       }
-    }catch(cause){if(mounted.current)setNotice('请按原批次核对已保存进度。'+(cause as Error).message);}
+    }catch(cause){
+      if(mounted.current){
+        const code=(cause as {code?:string})?.code;
+        setPreparationStopped(action==='prepare'&&(code==='SERVICE_PREPARATION_TEST_FAILED'||code==='SERVICE_PREPARATION_TEST_UNCONFIRMED'));
+        setNotice('请按原批次核对已保存进度。'+(cause as Error).message);
+      }
+    }
     finally{working.current=false;if(mounted.current){onWorking(false);setBusy(false);setConfirmRevoke(false);setConfirmPages(false);await load();}}
   }
   const pin=new URL(location.href).searchParams.get('invited_consume_request')??undefined;
@@ -209,7 +218,10 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
     clearOverview();
   }
   const mayAct=writable&&!reading&&!busy&&!checkingPair;
-  const versionsReady=record?.catalog?.services.filter(s=>s.status==='PUBLISHED'&&s.currentVersion?.id===s.publishedVersion?.id).length===3;
+  const preparedCount=countPreparedServices(record?.catalog?.services??[]);
+  const versionsReady=preparedCount===3;
+  const serviceWorkspace=preparationStopped?serviceHandoffLocation(location.href,source):undefined;
+  serviceWorkspace?.searchParams.set('release_batch',batchId);
   const pages=invitedPagePlan(record?.catalog?.rowCount);
   const canVerifyPages=pages&&matches&&fund===(scope.plan.outputContractId===fundContractId)&&
     [scope.plan.dapis[0],scope.plan.xapi].every(service=>service.rateLimitPerMinute>=pages.totalPages+1);
@@ -219,6 +231,7 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
     {error&&<p role="alert">{error}</p>}
     {reading&&!record&&<p role="status">正在核对本批接口与调用…</p>}
     {notice&&<p role="status">{notice}</p>}
+    {serviceWorkspace&&<a className="button" href={serviceWorkspace.href}>打开本批数据服务</a>}
     {record&&<>
       {verified&&!fund&&!reading&&!busy&&!error&&supportsBatchCustomerAnalysis(contextId)&&
         <Suspense fallback={null}><PrivateBatchCustomerAnalysis api={api} sequence={batchIds.indexOf(batchId)+1}
@@ -243,7 +256,7 @@ function BatchRecord({api,source,contextId,batchIds,batchId,access,verified,fund
         canAct={mayAct} onRevoke={id=>void mutate('close-pages',id)} onRetry={fingerprint=>void mutate('retry-pages',fingerprint)}/>}
       {matches&&record.catalog&&!target&&writable&&!pin&&!pagesKey&&!record.truncated&&<>
         {!versionsReady?<><h5>{scope.plan.reviewedFundDraft?'已审阅的基金 XAPI 草稿':'准备冻结计划中的接口'}</h5>
-        <p>{scope.plan.reviewedFundDraft?'沿用两个已发布的固定 DAPI。原草稿通过查询测试后发布同一版本。':
+        <p>已发布 {preparedCount}/3 个接口。{scope.plan.reviewedFundDraft?'沿用两个已发布的固定 DAPI。原草稿通过查询测试后发布同一版本。':
           `${scope.plan.dapis.map(s=>s.name).join('、')} 和 ${scope.plan.xapi.name}。查询测试通过后发布固定版本。`}</p>
         <button type="button" className="button" disabled={!mayAct} onClick={()=>void mutate('prepare')}>
           {scope.plan.reviewedFundDraft?'测试并发布原草稿':'准备本批接口'}</button></>:<>

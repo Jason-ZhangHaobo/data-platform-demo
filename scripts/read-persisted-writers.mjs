@@ -4,7 +4,7 @@ import mysql from "mysql2/promise";
 import { PROJECT } from "../src/v2/request-scope.mjs";
 import {
   modelRecordKinds, persistedWriteRecords, remoteRecordKinds, rollbackRecordKinds as kinds,
-  settledRemoteJobStatuses, settledServiceCallOutcomes,
+  settledRemoteJobStatuses, settledServiceCallOutcomes, settledServiceTestStatuses,
 } from "../src/v2/rollback-write-records.mjs";
 const rowLimit = 4096;
 const protocol = "shuduo-persisted-writer-evidence/v1";
@@ -60,6 +60,7 @@ const query = `
         OR (${fieldType("resultUnknown")} = 'BOOLEAN' AND ${recordValue("resultUnknown")} = 'false'))
       THEN NOT COALESCE(
         (CAST(d.kind AS BINARY) = 'service_call' AND ${recordValue("outcome")} IN (${sqlList(settledServiceCallOutcomes)}))
+        OR (CAST(d.kind AS BINARY) = 'data_service_test' AND ${jobStatus} IN (${sqlList(settledServiceTestStatuses)}))
         OR (CAST(d.kind AS BINARY) IN (${sqlList(remoteRecordKinds)})
           AND ${jobStatus} IN (${settledStatuses}) AND ${settledStage})
         OR (CAST(d.kind AS BINARY) IN (${sqlList(modelRecordKinds)})

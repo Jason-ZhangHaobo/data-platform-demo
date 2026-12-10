@@ -29,7 +29,7 @@ test("rollback evidence separates registered future schedules, active records an
   const observed = snapshot(1);
   assert.equal(observed.status, "PENDING_RECORDS");
   assert.deepEqual(observed.pending, { activeOperations: 1, activeBackgroundGrants: 1, agentWakes: 2, signedWakes: 1,
-    releaseTicks: 1, dispatchTicks: 0, serviceCalls: 0, modelResults: 2, remoteResults: 3, persistencePending: false });
+    releaseTicks: 1, dispatchTicks: 0, serviceCalls: 0, serviceTests: 0, modelResults: 2, remoteResults: 3, persistencePending: false });
   documents.agent_wake.push({ status: "fictional-unknown" });
   assert.equal(snapshot().status, "UNCONFIRMED");
   assert.equal(snapshot().unrecognizedStates, 1);
@@ -75,6 +75,7 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
     assert.match(sql, /'run','agent_delivery_task','manual_delivery_task','release_run'/);
     assert.match(sql, /'agent','service_agent_plan'/);
     assert.match(sql, /'SUCCEEDED','FAILED','VALIDATION_FAILED','CANCELLED'/);
+    assert.match(sql, /'data_service_test' AND .* IN \('PASSED','FAILED'\)/);
     assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|CREATE|GRANT)\b/i);
     assert.doesNotMatch(sql, /\bas (?:password|token|sql|payload)\b/i);
     assert.equal(timeout, 6000);
@@ -119,6 +120,14 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
   assert.equal(admitted.pending.dispatchTicks, 1);
   assert.equal(admitted.pending.serviceCalls, 1);
   assert.equal(admitted.pending.remoteResults, 1);
+  rows = [{ ...first, kind: "data_service_test", job_status: "RUNNING" }];
+  const testing = await observed();
+  assert.equal(testing.status, "PENDING_RECORDS");
+  assert.equal(testing.pending.serviceTests, 1);
+  rows[0].job_status = "PASSED";
+  assert.equal((await observed()).status, "NO_PENDING_RECORDS");
+  rows[0].job_status = "UNKNOWN";
+  assert.equal((await observed()).status, "UNCONFIRMED");
   rows = [{ ...first, kind: "publication_wake", signed_state: "unrecognized fixture state" }];
   const unrecognized = await observed();
   assert.equal(unrecognized.status, "UNCONFIRMED");
@@ -134,4 +143,21 @@ test("legacy metadata can be observed through one bounded SELECT without upgradi
   assert.equal((await observed()).reason, "METADATA_RECORD_LIMIT");
   assert.equal((await readPersistedWriters({ execute: async () => { throw Error("unsafe raw driver detail"); } })).reason,
     "METADATA_READ_FAILED");
+});
+
+test("the rollback inventory counts an admitted test until its receipt has a known result", () => {
+  const row = {status:"RUNNING"};
+  const list = kind => kind === "data_service_test" ? [row,{status:"PASSED"},{status:"FAILED"}] : [];
+  const clean = {healthy:true, dirty:false, remoteRevision:1};
+  const read = () => rollbackWriteRecords({store:{list}, project:PROJECT, metadata:clean,
+    persistence:{healthy:true,dataState:clean}, activeOperations:0});
+  assert.equal(read().status, "PENDING_RECORDS");
+  assert.equal(read().pending.serviceTests, 1);
+  for (const settled of ["PASSED","FAILED"]) {
+    row.status = settled;
+    assert.equal(read().status, "NO_PENDING_RECORDS");
+    assert.equal(read().pending.serviceTests, 0);
+  }
+  row.status = "UNKNOWN";
+  assert.equal(read().status, "UNCONFIRMED");
 });

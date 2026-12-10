@@ -5954,8 +5954,11 @@ export function createV2Server(options = {}) {
             );
           return json(res, dedup.replayed ? 200 : 201, get("data_service_version", dedup.id));
         }
-        if (method === "POST" && action === "test")
-          return json(res, 200, await dataServices.test(service.id, await readBody(req)));
+        if (method === "POST" && action === "test") {
+          const body=await readBody(req);
+          if (Object.hasOwn(body,"preparation")) throw fail(422,"冻结准备测试只适用于原受邀消费窗口");
+          return json(res, 200, await dataServices.test(service.id, body));
+        }
         if (method === "POST" && action === "publish")
           return json(res, 200, publishServiceReviewed(dataServices,service.id,await readBody(req)));
         if (method === "POST" && action === "activate") {

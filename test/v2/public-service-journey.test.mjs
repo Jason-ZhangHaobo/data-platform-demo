@@ -2,7 +2,7 @@
 // synthetic; this suite is not evidence of cloud execution or external delivery.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -80,7 +80,7 @@ async function fixture(t) {
     const overview=await create('xapis',{...x,steps:[{alias:steps[0].alias,dapiId:holdings.id,dapiVersionId:holdings.publishedVersionId},{alias:steps[1].alias,dapiId:cash.id,dapiVersionId:cash.publishedVersionId}]});
     return {holdings,cash,overview};
   };
-  return {call,plan,run,release,bundle,agent,services,env,
+  return {call,plan,run,release,bundle,agent,services,env,directory,
     get store(){return store;},get internalHeaders(){return ingress.internalHeaders;},get app(){return app;},computeCalls:()=>callsToCompute,
     restart:async({removeScope=false}={})=>{await close();if(removeScope){delete env.V2_FC_PUBLIC_WRITE_SCOPE;readonly=true;}await open();},
     expire:()=>{now=Date.parse(env.V2_PUBLIC_SERVICE_EXPIRES_AT);}};
@@ -332,4 +332,148 @@ test('a never-received pagination issue cannot create an application after the s
   const issued=await f.call(base,fresh,{key:freshKey});
   assert.equal(issued.status,201,issued.body.code);
   assert.equal((await f.call(base+'/'+issued.body.application.id+'/revoke',{})).status,200);
+});
+
+test('two invited preparations share a durable test, and publication uses that exact receipt',async t=>{
+  const f=await fixture(t),base='/data-services/dapis';
+  const create=await f.call(base,{...f.plan.dapis[0],sourceReleaseRunId:f.run.id},{key:'prepared-holdings'});
+  assert.equal(create.status,201);
+  const service=create.body,path=base+'/'+service.id,v=service.currentVersion;
+  const preparation={pilotId:service.pilotId,startsAt:f.env.V2_PUBLIC_SERVICE_STARTS_AT,
+    expiresAt:f.env.V2_PUBLIC_SERVICE_EXPIRES_AT,sourceReleaseRunId:f.run.id,versionId:v.id,configHash:v.configHash};
+  const target=path+'/test',publish=path+'/publish',input={preparation};
+  const file=join(f.directory,'preparation.json');
+  writeFileSync(file,JSON.stringify(preparation));
+  const clientFor=channel=>({request:async(endpoint,options)=>{
+    assert.equal(options.method,'POST');
+    const reply=await f.call(endpoint,options.body,{headers:{'x-shuduo-client':channel}});
+    assert.equal(reply.status,200,reply.body.message);return reply.body;
+  }});
+  const runCli=async(action,testId)=>{
+    let result;
+    const flags=['services',action,'--type','dapi','--id',service.id,'--preparation-file',file];
+    if(testId)flags.push('--config-hash',v.configHash,'--test-id',testId);
+    assert.equal(await runV2Cli(flags,{},{client:clientFor('cli'),output:s=>{result=JSON.parse(s);},error:s=>assert.fail(s)}),0);
+    return result;
+  };
+  const runMcp=async(action,testId)=>{
+    const args={type:'dapi',serviceId:service.id,preparation,...(testId?{configHash:v.configHash,testId}:{})};
+    const rpc=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'data_service_'+action,arguments:args}},{client:clientFor('mcp')}));
+    assert.equal(rpc.error,undefined,rpc.error?.message);
+    return rpc.result.structuredContent;
+  };
+  for(const [body,opts,status] of [
+    [input,{identity:null},403],[input,{identity:'other'},403],
+    [{preparation:{...preparation,versionId:randomUUID()}},{},409],
+    [{preparation:{...preparation,configHash:'b'.repeat(64)}},{},409],
+    [{preparation:{...preparation,sourceReleaseRunId:randomUUID()}},{},409],
+    [{preparation:{...preparation,extra:true}},{},422],
+    [{preparation,page:2},{},422],
+  ]) assert.equal((await f.call(target,body,opts)).status,status);
+  assert.equal(f.store.list('data_service_test',PROJECT).length,0);
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  let queries=0;
+  const business=f.app.businessStore,query=business.queryAssets.bind(business);
+  business.queryAssets=async(...args)=>{queries++;entered.resolve();await release.promise;return query(...args);};
+  t.after(()=>release.resolve());
+  const first=f.call(target,input,{key:'first-tab'});
+  await entered.promise;
+  assert.equal(f.store.list('data_service_test',PROJECT)[0].status,'RUNNING');
+  const arriving=new Promise(resolve=>f.app.server.once('request',resolve));
+  const second=f.call(target,input,{key:'second-tab'});
+  await arriving;
+  release.resolve();
+  const [a,b]=await Promise.all([first,second]);
+  assert.equal(a.status,200);assert.equal(b.status,200);assert.equal(queries,1);assert.equal(a.body.replayed,false);
+  assert.equal(b.body.replayed,true);assert.deepEqual(a.body.test,b.body.test);
+  assert.deepEqual(Object.keys(a.body).sort(),['replayed','test']);
+  assert.deepEqual(a.body.test.parameters,{page:1,pageSize:20});
+  assert.equal(a.body.test.serviceId,service.id);assert.equal(a.body.test.versionId,v.id);
+  assert.equal(a.body.test.configHash,v.configHash);assert.equal(a.body.test.status,'PASSED');
+  assert.equal(a.body.test.rowCount,2);assert.match(a.body.test.resultHash,/^[a-f0-9]{64}$/);
+  await f.restart();
+  assert.deepEqual((await f.call(target,input)).body,{test:a.body.test,replayed:true});
+  for(const replay of [await runCli('test'),await runMcp('test')]){
+    assert.deepEqual(replay,{test:a.body.test,replayed:true});
+  }
+  assert.equal(f.store.list('data_service_test',PROJECT).length,1);
+  const ordinary=await f.call(target,{});
+  assert.equal(ordinary.status,200);assert.notEqual(ordinary.body.test.id,a.body.test.id);
+  const pin={configHash:v.configHash,preparation,testId:a.body.test.id};
+  assert.equal((await f.call(publish,{...pin,testId:ordinary.body.test.id})).status,409);
+  assert.equal((await f.call(publish,{...pin,testId:randomUUID()})).status,409);
+  assert.equal((await f.call(publish,{...pin,preparation:{...preparation,versionId:randomUUID()}})).status,409);
+  assert.equal(f.store.get('data_service',service.id,PROJECT).status,'DRAFT');
+  const published=await runCli('publish',a.body.test.id);
+  assert.equal(published.replayed,false);
+  assert.deepEqual(published.test,a.body.test);assert.equal(published.version.testId,a.body.test.id);
+  const at=published.version.publishedAt;
+  assert.deepEqual(await runMcp('publish',a.body.test.id),{...published,replayed:true});
+  const again=await f.call(publish,pin);
+  assert.equal(again.body.replayed,true);assert.equal(again.body.version.publishedAt,at);
+  f.env.V2_PUBLIC_SERVICE_STARTS_AT=new Date(Date.parse(preparation.startsAt)+1).toISOString();
+  await f.restart();
+  assert.equal((await f.call(target,input)).status,409);assert.equal((await f.call(publish,pin)).status,409);
+  assert.equal(f.store.list('data_service_test',PROJECT).length,2);
+  assert.equal(f.computeCalls(),0);
+});
+
+test('frozen preparation only adopts a matching successful ordinary test from its own scope',async t=>{
+  const f=await fixture(t),base='/data-services/dapis';
+  const made=await f.call(base,{...f.plan.dapis[1],sourceReleaseRunId:f.run.id},{key:'prepared-cash'});
+  const s=made.body,v=s.currentVersion,path=base+'/'+s.id+'/test';
+  const prep={pilotId:s.pilotId,startsAt:f.env.V2_PUBLIC_SERVICE_STARTS_AT,
+    expiresAt:f.env.V2_PUBLIC_SERVICE_EXPIRES_AT,sourceReleaseRunId:f.run.id,versionId:v.id,configHash:v.configHash};
+  const original=await f.call(path,{});assert.equal(original.status,200);
+  const filtered=await f.call(path,{client_id:'CLIENT-001'});assert.equal(filtered.status,200);
+  const withoutOwner=await f.call(path,{});
+  f.store.update('data_service_test',withoutOwner.body.test.id,PROJECT,{preparationHash:undefined});
+  assert.notEqual(filtered.body.test.id,original.body.test.id);
+  const reused=await f.call(path,{preparation:prep});
+  assert.equal(reused.status,200);assert.equal(reused.body.replayed,true);
+  assert.equal(reused.body.test.id,original.body.test.id);assert.equal(reused.body.test.rowCount,2);
+  assert.equal(f.store.list('data_service_test',PROJECT).length,3);
+});
+
+test('an unsuccessful frozen test stays non-publishable and is not executed again on restart',async t=>{
+  const f=await fixture(t),base='/data-services/dapis';
+  const made=await f.call(base,{...f.plan.dapis[0],sourceReleaseRunId:f.run.id},{key:'failed-preparation'});
+  const s=made.body,v=s.currentVersion,path=base+'/'+s.id;
+  const preparation={pilotId:s.pilotId,startsAt:f.env.V2_PUBLIC_SERVICE_STARTS_AT,
+    expiresAt:f.env.V2_PUBLIC_SERVICE_EXPIRES_AT,sourceReleaseRunId:f.run.id,versionId:v.id,configHash:v.configHash};
+  let queries=0;
+  f.app.businessStore.queryAssets=()=>{queries++;throw Error('fictional query failure');};
+  const failed=await f.call(path+'/test',{preparation});
+  assert.equal(failed.status,409);assert.equal(failed.body.code,'SERVICE_PREPARATION_TEST_FAILED');
+  const [row]=f.store.list('data_service_test',PROJECT);
+  assert.equal(row.status,'FAILED');assert.equal(queries,1);
+  await f.restart();
+  assert.equal((await f.call(path+'/test',{preparation})).body.code,'SERVICE_PREPARATION_TEST_FAILED');
+  assert.equal((await f.call(path+'/publish',{preparation,configHash:v.configHash,testId:row.id})).status,409);
+  assert.equal(f.store.list('data_service_test',PROJECT).length,1);
+  assert.equal(f.store.get('data_service',s.id,PROJECT).status,'DRAFT');
+});
+
+test('a timed-out frozen read retains an unknown receipt after the underlying query finishes',async t=>{
+  const f=await fixture(t),base='/data-services/dapis';
+  const made=await f.call(base,{...f.plan.dapis[0],sourceReleaseRunId:f.run.id},{key:'timed-out-preparation'});
+  const s=made.body,v=s.currentVersion,path=base+'/'+s.id;
+  const preparation={pilotId:s.pilotId,startsAt:f.env.V2_PUBLIC_SERVICE_STARTS_AT,
+    expiresAt:f.env.V2_PUBLIC_SERVICE_EXPIRES_AT,sourceReleaseRunId:f.run.id,versionId:v.id,configHash:v.configHash};
+  const finish=Promise.withResolvers(),business=f.app.businessStore,query=business.queryAssets.bind(business);
+  let queries=0;
+  business.queryAssets=async(...args)=>{queries++;await finish.promise;return query(...args);};
+  try {
+    const outcome=await f.call(path+'/test',{preparation});
+    assert.equal(outcome.status,409);
+    assert.equal(outcome.body.code,'SERVICE_PREPARATION_TEST_UNCONFIRMED');
+  } finally { finish.resolve(); }
+  await f.restart();
+  const [row]=f.store.list('data_service_test',PROJECT);
+  assert.equal(row.status,'UNKNOWN');
+  assert.equal((await f.call(path+'/test',{preparation})).body.code,'SERVICE_PREPARATION_TEST_UNCONFIRMED');
+  assert.equal((await f.call(path+'/publish',{preparation,configHash:v.configHash,testId:row.id})).status,409);
+  assert.equal(f.store.list('data_service_test',PROJECT).length,1);
+  assert.equal(queries,1);
 });
