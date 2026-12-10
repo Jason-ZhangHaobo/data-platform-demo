@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {existsSync} from "node:fs";
-import {mkdtemp, rm, writeFile} from "node:fs/promises";
+import {mkdtemp, rename, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
-import {dirname, isAbsolute, resolve} from "node:path";
+import {basename, dirname, isAbsolute, join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {parseArgs} from "node:util";
@@ -41,8 +41,10 @@ function loopbackModel(env) {
     V2_MODEL_TOKEN_BUDGET:"32000",V2_SQL_MODEL_TIMEOUT_MS:"120000"}};
 }
 
-async function comparePath(path, liveModel) {
-  const directory = await mkdtemp(resolve(tmpdir(), "shuduo-developer-comparison-"));
+async function comparePath(path, liveModel, evidenceRoot) {
+  const directory = await mkdtemp(resolve(evidenceRoot ?? tmpdir(), "shuduo-developer-comparison-"));
+  const operatorEvents = [];
+  let phase = "DEVELOPMENT", startedAt;
   const actions = [];
   const engineRuns = [];
   const modelAttempts = [];
@@ -50,7 +52,7 @@ async function comparePath(path, liveModel) {
   const runtime = {...runtimeConfig(process.env, repository), artifactRoot:directory, retainArtifacts:false};
   let app;
   try {
-    assert.ok(runtime.available, "Prepare the local Spark runtime first");
+    if (!runtime.available) throw Object.assign(Error("Prepare the local Spark runtime first"), {code:"LOCAL_SPARK_UNAVAILABLE"});
     const generator = async input => {
       assert.equal(path, "AGENT_FIXTURE", "Manual flow must never invoke a model");
       assert.equal(input.context.id, context.id);
@@ -65,7 +67,7 @@ async function comparePath(path, liveModel) {
     const runner = async input => {
       const start = performance.now();
       const result = await runSpark(input,runtime);
-      engineRuns.push({sqlDigest:sha256(input.sql),kind:input.testSql ? "REHEARSAL" : "DEVELOPMENT",
+      engineRuns.push({sqlDigest:sha256(input.sql),kind:phase==="DELIVERY_AND_CONSUMPTION" ? "SCHEDULED_BATCH" : input.testSql ? "REHEARSAL" : "DEVELOPMENT",
         elapsedMs:elapsed(start),status:result.status,engineVersion:result.engineVersion});
       return result;
     };
@@ -80,17 +82,20 @@ async function comparePath(path, liveModel) {
         return response;
       } finally { observation.elapsedMs=elapsed(started); }
     });
-    app = createV2Server({root:directory,env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:"DISABLED",...liveModel?.env},
+    app = createV2Server({root:directory,env:{V2_LOCAL_DEVELOPMENT:"true",V2_RELEASE_SCHEDULER_MODE:evidenceRoot?"LOCAL_TIMER":"DISABLED",...liveModel?.env},
       runner,...(liveModel ? {sqlModelFetch} : {generator})});
     const server = app.server;
     await new Promise((ready,reject)=>server.listen(0,"127.0.0.1",ready).once("error",reject));
     const base = "http://127.0.0.1:" + server.address().port + "/api/v2";
     const request = async (route, body, action) => {
-      const response = await fetch(base+route, {method:body===undefined?"GET":"POST",signal:AbortSignal.timeout(10000),
+      const event = evidenceRoot && action ? {action,phase,submittedMs:elapsed(startedAt)} : undefined;
+      if (event) operatorEvents.push(event);
+      const response = await fetch(base+route, {method:body===undefined?"GET":"POST",signal:AbortSignal.timeout(30000),
         headers:{"Content-Type":"application/json","Idempotency-Key":randomUUID(),"X-Shuduo-Client":"cli"},
         ...(body!==undefined && {body:JSON.stringify(body)})});
       const value = await response.json();
-      assert.ok(response.ok, `HTTP ${response.status}: ${value.code ?? value.message ?? route}`);
+      if (event) Object.assign(event,{httpStatus:response.status,receivedMs:elapsed(startedAt)});
+      if (!response.ok) throw Object.assign(Error(`HTTP ${response.status}`),{status:response.status,code:value.code});
       if (action) actions.push(action);
       return value;
     };
@@ -104,7 +109,8 @@ async function comparePath(path, liveModel) {
       throw Error("Local workflow evidence timed out");
     };
     const start = performance.now();
-    let finalRun, bundle, rehearsal, firstCorrectMs, initialFailure, correctionCount, modelTokens;
+    startedAt=start;
+    let taskId,finalRun, bundle, rehearsal, firstCorrectMs, initialFailure, correctionCount, modelTokens;
     if (path === "MANUAL") {
       const submit = async (sql, repair) => {
         const revision = await request("/revisions",{contextId:context.id,sql},repair?"SAVE_CORRECTION":"SAVE_INITIAL_SQL");
@@ -115,6 +121,7 @@ async function comparePath(path, liveModel) {
       assert.equal(initialFailure.status,"VALIDATION_FAILED");
       finalRun = await submit(correctedSql,true);
       firstCorrectMs=elapsed(start);
+      phase="DELIVERY_PREPARATION";
       correctionCount=1;
       bundle = await request("/delivery/packages",{name:"现金变更对照",sourceRunId:finalRun.id},"PREPARE_PACKAGE");
       const draft = await request("/delivery/packages/"+bundle.id+"/verify",
@@ -123,6 +130,7 @@ async function comparePath(path, liveModel) {
     } else {
       const draft = await request("/agent/tasks",{contextId:context.id,language:"SPARK_SQL",message:requirement,
         sql:incorrectSql},"SUBMIT_REQUIREMENT");
+      taskId=draft.id;
       const completed = await finish("/agent/tasks/"+draft.id);
       if (liveModel) {
         modelTokens=completed.usedTokens;
@@ -130,7 +138,9 @@ async function comparePath(path, liveModel) {
         correctionCount=Math.max(0,completed.attempts.length-1);
         if (completed.status!=="SUCCEEDED") {
           return {path,status:completed.status,elapsedMs:elapsed(start),actions,correctionCount,
-            approvals:0,modelAttempts,modelRequests,modelTokens,engineRuns};
+            approvals:0,modelAttempts,modelRequests,modelTokens,engineRuns,
+            ...(evidenceRoot&&{projectDirectory:basename(directory),taskId,operatorEvents,stoppedStage:phase,
+              ...(/^[A-Z0-9_]{1,80}$/.test(completed.code??"")&&{failureCode:completed.code})})};
         }
         assert.ok(modelRequests.length>0 && modelRequests.at(-1).httpStatus===200);
         assert.equal(completed.attempts.at(-1).model,liveModel.env.V2_MODEL);
@@ -141,6 +151,7 @@ async function comparePath(path, liveModel) {
       assert.equal(completed.status,"SUCCEEDED",completed.error);
       correctionCount=completed.attempts.length-1;
       firstCorrectMs=elapsed(start);
+      phase="DELIVERY_PREPARATION";
       finalRun = await request("/runs/"+completed.attempts.at(-1).runId);
       const delivery = await request("/agent/tasks/"+draft.id+"/prepare-delivery",{},"PREPARE_AND_REHEARSE");
       const prepared = await finish("/agent/deliveries/"+delivery.id);
@@ -172,35 +183,93 @@ async function comparePath(path, liveModel) {
     assert.equal(rehearsal.testSqlValidation?.passed,true);
     assert.deepEqual(rehearsal.rows,expectedRows);
     assert.ok(validationMatchesFamily(rehearsal.validation,family));
+    const rehearsalReadyMs=elapsed(start), developmentActionCount=actions.length;
+    let delivery;
+    if (evidenceRoot) {
+      phase="DELIVERY_AND_CONSUMPTION";
+      await writeFile(join(directory,"reviewed-input.json"),JSON.stringify({
+        phase:"REHEARSED_AWAITING_TEST_REVIEW",sourceKind:path==="MANUAL"?"MANUAL":"AGENT",taskId,
+        revisionId:finalRun.revisionId,developmentRunId:finalRun.id,packageId:bundle.id,
+        packageDigest:bundle.digest,verificationId:rehearsal.id,
+        firstCorrectMs,rehearsalReadyMs,developmentActionCount,
+      })+"\n",{flag:"wx",mode:0o600});
+      const {runComparisonDelivery}=await import("./holdings-comparison-delivery.mjs");
+      delivery=await runComparisonDelivery({request,bundle,rehearsal,finalRun,expectedRows,context,
+        sourceKind:path==="MANUAL"?"MANUAL":"AGENT",taskId,start,origin:new URL(base).origin,directory});
+    }
     return {path,...(liveModel && {status:"SUCCEEDED",modelRequests,modelTokens}),
-      firstCorrectMs,rehearsalReadyMs:elapsed(start),actions,correctionCount,
-      approvals:0,modelAttempts,engineRuns,packageFiles:Object.keys(bundle.files).length,
+      ...(delivery&&{status:"SUCCEEDED",projectDirectory:basename(directory),operatorEvents,developmentActionCount,
+        delivery,fullElapsedMs:elapsed(start)}),
+      firstCorrectMs,rehearsalReadyMs,actions,correctionCount,
+      approvals:delivery?1:0,modelAttempts,engineRuns,packageFiles:Object.keys(bundle.files).length,
       source:{contextId:context.id,contractId:family.id,inputDigest:sha256(JSON.stringify(plan.fixtures)),
         rowsDigest:sha256(JSON.stringify(finalRun.rows)),sqlDigest:plan.source.sqlHash,
         testSqlDigest:sha256(bundle.files["tests.sql"])}, assertions:family.contextIds.length};
+  } catch (error) {
+    if (!evidenceRoot) throw error;
+    const failureCode = /^[A-Z0-9_]{1,80}$/.test(error?.code??"") ? error.code : "BENCHMARK_UNCONFIRMED";
+    return {path,status:"FAILED",stoppedStage:phase,failureCode,httpStatus:error?.status,
+      projectDirectory:basename(directory),actions,operatorEvents,engineRuns,modelRequests,modelAttempts,
+      elapsedMs:startedAt===undefined?undefined:elapsed(startedAt)};
   } finally {
     if (app?.server.listening) {
       app.server.closeAllConnections();
       await new Promise(done=>app.server.close(done));
     }
-    await rm(directory,{recursive:true,force:true});
+    app?.dispose();
+    app?.store.close();
+    if (!evidenceRoot) await rm(directory,{recursive:true,force:true});
   }
 }
 
-const {values} = parseArgs({options:{out:{type:"string"},"live-local-model":{type:"boolean"}}});
+const {values} = parseArgs({options:{out:{type:"string"},"live-local-model":{type:"boolean"},"through-consumption":{type:"boolean"}}});
 assert.ok(isAbsolute(values.out ?? "") && !existsSync(values.out), "Provide a new absolute --out report path");
 assert.notEqual(incorrectSql,correctedSql);
 const liveModel=values["live-local-model"] ? loopbackModel(process.env) : undefined;
-const manual=await comparePath("MANUAL");
-const agent=await comparePath(liveModel?"AGENT_LIVE":"AGENT_FIXTURE",liveModel);
-if (!liveModel) assert.deepEqual(manual.source,agent.source);
-if (liveModel && agent.status==="SUCCEEDED")
-  for (const field of ["contextId","contractId","inputDigest","rowsDigest"]) assert.equal(agent.source[field],manual.source[field]);
-const report={protocol:"shuduo-developer-workflow-comparison/v1",scope:liveModel?"LOCAL_SPARK_WITH_LIVE_LOCAL_MODEL":"LOCAL_SPARK_WITH_MODEL_FIXTURE",
-  recordedAt:new Date().toISOString(),requirement,formalE2ECasesAdded:0,realModelCalls:agent.modelRequests?.length??0,
+const full=values["through-consumption"]===true;
+const evidenceRoot=full?await mkdtemp(join(dirname(values.out),"paired-evidence-")):undefined;
+const report={protocol:full?"shuduo-developer-workflow-comparison/v2":"shuduo-developer-workflow-comparison/v1",
+  scope:liveModel?"LOCAL_SPARK_WITH_LIVE_LOCAL_MODEL":"LOCAL_SPARK_WITH_MODEL_FIXTURE",
+  recordedAt:new Date().toISOString(),requirement,formalE2ECasesAdded:0,
   actionDefinition:"Explicit workflow mutations issued by the scripted operator; polling, reading, and human authoring time excluded.",
-  manual,agent};
-await writeFile(values.out,JSON.stringify(report,null,2)+"\n",{flag:"wx",mode:0o600});
-console.log(JSON.stringify({scope:report.scope,paths:[manual,agent].map(({path,firstCorrectMs,rehearsalReadyMs,actions,correctionCount})=>
-  ({path,firstCorrectMs,rehearsalReadyMs,operatorActions:actions.length,correctionCount}))}));
-if (liveModel && agent.status!=="SUCCEEDED") process.exitCode=2;
+  ...(full&&{status:"IN_PROGRESS",activePath:"MANUAL",evidenceDirectory:basename(evidenceRoot),
+    operator:"SCRIPTED_OPERATOR",review:"SCRIPTED_LOCAL_TEST_REVIEW",modelWaitBoundary:"REQUEST_TO_RESPONSE_HEADERS",
+    routeOrder:["MANUAL",liveModel?"AGENT_LIVE":"AGENT_FIXTURE"]})};
+
+async function saveProgress() {
+  const temp=values.out+"."+randomUUID()+".tmp";
+  await writeFile(temp,JSON.stringify(report,null,2)+"\n",{flag:"wx",mode:0o600});
+  await rename(temp,values.out);
+}
+if(full)await writeFile(values.out,JSON.stringify(report,null,2)+"\n",{flag:"wx",mode:0o600});
+const manual=await comparePath("MANUAL",undefined,evidenceRoot);
+report.manual=manual;
+if (full) {
+  report.activePath=manual.status==="SUCCEEDED"?report.routeOrder[1]:null;
+  await saveProgress();
+}
+const agent=full&&manual.status!=="SUCCEEDED"?{path:report.routeOrder[1],status:"NOT_RUN",actions:[]}
+  :await comparePath(liveModel?"AGENT_LIVE":"AGENT_FIXTURE",liveModel,evidenceRoot);
+report.agent=agent;
+report.realModelCalls=agent.modelRequests?.length??0;
+if (full) {
+  report.activePath=null;
+  report.status=manual.status==="SUCCEEDED" && agent.status==="SUCCEEDED" ? "SUCCEEDED" : "INCOMPLETE";
+  if(report.status==="SUCCEEDED") {
+    const {summarizePairedLifecycle}=await import("./holdings-comparison-delivery.mjs");
+    try {report.comparison=summarizePairedLifecycle(manual,agent);}
+    catch {report.status="INCOMPLETE";report.failureCode="PAIRED_EVIDENCE_MISMATCH";}
+  }
+  report.finishedAt=new Date().toISOString();
+  await saveProgress();
+} else {
+  report.recordedAt=new Date().toISOString();
+  if (!liveModel) assert.deepEqual(manual.source,agent.source);
+  if (liveModel && agent.status==="SUCCEEDED")
+    for (const field of ["contextId","contractId","inputDigest","rowsDigest"]) assert.equal(agent.source[field],manual.source[field]);
+  await writeFile(values.out,JSON.stringify(report,null,2)+"\n",{flag:"wx",mode:0o600});
+}
+console.log(JSON.stringify({scope:report.scope,...(full&&{status:report.status,comparison:report.comparison}),paths:[manual,agent].map(
+  ({path,firstCorrectMs,rehearsalReadyMs,fullElapsedMs,actions,correctionCount})=>
+    ({path,firstCorrectMs,rehearsalReadyMs,fullElapsedMs,operatorActions:actions.length,correctionCount}))}));
+if (full ? report.status!=="SUCCEEDED" : liveModel&&agent.status!=="SUCCEEDED") process.exitCode=2;

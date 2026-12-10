@@ -91,3 +91,20 @@ test("workflow comparison rejects non-loopback and ambiguous model endpoints bef
     assert.equal(existsSync(out), false);
   }
 });
+
+test("an unavailable runtime records an incomplete pair without starting the other path or overwriting its report",t=>{
+  const dir=rootFor(t),out=join(dir,"full.json");
+  const args=["scripts/compare-v2-developer-workflows.mjs","--through-consumption","--out",out];
+  const options={env:{PATH:process.env.PATH,JAVA_HOME:join(dir,"missing-java"),V2_PYTHON:join(dir,"missing-python")},stdio:"pipe",timeout:5000};
+  assert.throws(()=>execFileSync(process.execPath,args,options),error=>error.status===2);
+  const bytes=readFileSync(out,"utf8"),report=JSON.parse(bytes);
+  assert.equal(report.status,"INCOMPLETE");
+  assert.equal(report.manual.failureCode,"LOCAL_SPARK_UNAVAILABLE");
+  assert.equal(report.manual.stoppedStage,"DEVELOPMENT");
+  assert.equal(report.agent.status,"NOT_RUN");
+  assert.equal(report.realModelCalls,0);
+  assert.equal(report.comparison,undefined);
+  assert.ok(existsSync(join(dir,report.evidenceDirectory,report.manual.projectDirectory)));
+  assert.throws(()=>execFileSync(process.execPath,args,options));
+  assert.equal(readFileSync(out,"utf8"),bytes);
+});
