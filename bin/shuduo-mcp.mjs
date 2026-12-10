@@ -60,6 +60,7 @@ import {readPublicationHistoryAttachment} from "../src/v2/publication-history-fi
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
+import {servicePreparationSchema,submitPreparedServiceAction} from "../src/v2/service-preparation-request.mjs";
 import {readInvitedPagesGrant} from "../src/v2/invited-pages-grant-client.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
@@ -272,8 +273,16 @@ const tools = [
     type:{enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"},requestId:{type:"string",format:"uuid"},
     versionId:{type:"string",format:"uuid"},expectedPublishedVersionId:{type:"string",format:"uuid"},configHash:{type:"string",pattern:"^[a-f0-9]{64}$"}},
     required:["type","serviceId","requestId","versionId","expectedPublishedVersionId","configHash"]},annotations:{readOnlyHint:true} },
-  { name: "data_service_test", description: "实际执行当前DAPI/XAPI版本并保存测试证据。", inputSchema: { type: "object", properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string" }, clientId: { type: "string" } }, required: ["type", "serviceId"] } },
-  { name: "data_service_publish", description: "发布已有成功测试证据的当前版本。调用前应向用户展示服务、版本摘要和端点；必须提交审阅过的configHash。", inputSchema: { type: "object", properties: { type: { type: "string", enum: ["dapi", "xapi"] }, serviceId: { type: "string" },configHash:{type:"string",pattern:"^[a-f0-9]{64}$"} }, required: ["type", "serviceId", "configHash"] } },
+  { name: "data_service_test", description: "测试当前接口，提供 preparation 时按本批固定版本复用已确认的默认查询测试。", inputSchema: {
+    type:"object",properties:{type:{enum:["dapi","xapi"]},serviceId:{type:"string"},clientId:{type:"string"},preparation:servicePreparationSchema},
+    required:["type","serviceId"],allOf:[{if:{required:["preparation"]},then:{not:{required:["clientId"]}}}],
+  } },
+  { name: "data_service_publish", description: "调用前向用户展示服务、版本摘要和端点，发布审阅过的 configHash。冻结发布同时提供 preparation 和原测试回执的 testId。", inputSchema: {
+    type:"object",properties:{type:{enum:["dapi","xapi"]},serviceId:{type:"string"},configHash:{type:"string",pattern:"^[a-f0-9]{64}$"},
+      preparation:servicePreparationSchema,testId:{type:"string",format:"uuid"}},
+    required:["type","serviceId","configHash"],allOf:[{if:{required:["preparation"]},then:{required:["testId"]}},
+      {if:{required:["testId"]},then:{required:["preparation"]}}],
+  } },
   { name: "data_service_detail", description: "读取指定服务当前草稿、线上版本与不可变版本列表。", inputSchema: { type:"object",additionalProperties:false,properties:{type:{type:"string",enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"}},required:["type","serviceId"]}},
   { name: "data_service_history", description: "只读版本切换/回滚回执，不包含调用密钥。", inputSchema: { type:"object",additionalProperties:false,properties:{type:{type:"string",enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"}},required:["type","serviceId"]}},
   { name: "data_service_new_version", description: "创建新草稿，不测试、发布或改变已有线上端点；XAPI未传steps时保留原固定子版本。", inputSchema:{type:"object",additionalProperties:false,properties:{type:{type:"string",enum:["dapi","xapi"]},serviceId:{type:"string",format:"uuid"},input:{type:"object",additionalProperties:false,properties:{sourceReleaseRunId:{type:"string",format:"uuid"},fields:{type:"array",items:{type:"string"}},timeoutMs:{type:"integer",minimum:100,maximum:5000},rateLimitPerMinute:{type:"integer",minimum:1,maximum:600},steps:{type:"array",items:{type:"object"}}}}},required:["type","serviceId","input"]}},
@@ -824,6 +833,10 @@ async function callTool(name, args = {}, client=defaultClient) {
     return client.request(`/data-services/${typePath(args.type)}/${encodeURIComponent(args.serviceId)}/activate`,{method:"POST",idempotencyKey:args.requestId,body:{versionId:args.versionId,expectedPublishedVersionId:args.expectedPublishedVersionId,configHash:args.configHash}});
   }
   if (["data_service_test", "data_service_publish", "data_service_openapi", "data_service_recovery"].includes(name)) {
+    if (args.preparation!==undefined || args.testId!==undefined) {
+      if (!["data_service_test","data_service_publish"].includes(name)) throw Error("此读取不接受准备参数");
+      return submitPreparedServiceAction(client,name==="data_service_test"?"test":"publish",args);
+    }
     if(name==="data_service_publish"&&!/^[a-f0-9]{64}$/.test(args.configHash??""))throw new Error("发布必须携带审阅过的configHash");
     const action = { data_service_test: "test", data_service_publish: "publish", data_service_openapi: "openapi", data_service_recovery: "recovery" }[name],
       path = `/data-services/${typePath(args.type)}/${encodeURIComponent(args.serviceId)}/${action}`;

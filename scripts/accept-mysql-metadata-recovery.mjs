@@ -14,6 +14,7 @@ import { startCloudV2Listener } from "../src/v2/cloud-server.mjs";
 import { contextIds, referenceSql, validationContractId } from "../src/v2/context.mjs";
 import { createDeliveryPackage, sha256 } from "../src/v2/delivery.mjs";
 import { ReplicatedMetadataStore } from "../src/v2/metadata-replica.mjs";
+import { runPreparedServiceRace } from "../test/v2/fixtures/prepared-service-race.mjs";
 import { MySqlMetadataBackend } from "../src/v2/mysql-metadata-backend.mjs";
 import { OssDataStateBackend } from "../src/v2/oss-data-state-backend.mjs";
 import { PROJECT } from "../src/v2/request-scope.mjs";
@@ -173,6 +174,13 @@ function metadataFixtureEnvironment(database = "shuduo_metadata_test") {
     V2_MYSQL_PASSWORD: mysqlPassword, V2_MYSQL_CONNECT_ATTEMPTS: "1" };
 }
 
+export async function verifyMysqlPreparedServiceRace() {
+  const backend = await MySqlMetadataBackend.open(metadataFixtureEnvironment());
+  try {
+    return {invitedPreparedServiceRace:await runPreparedServiceRace({backend})};
+  } finally {await backend.close();}
+}
+
 export async function verifyMysqlWriterInventory() {
   const env = metadataFixtureEnvironment("shuduo_writer_inventory_test");
   const inspector = await MySqlMetadataBackend.open(env);
@@ -195,6 +203,7 @@ export async function verifyMysqlWriterInventory() {
       ({ kind, id: randomUUID(), project: PROJECT, version: 1, data: JSON.stringify(data) }));
     const settledFixture = records([
       ...Array.from({ length: 4097 }, () => ["service_call", { outcome: "SUCCEEDED" }]),
+      ...Array.from({ length: 4097 }, (_, index) => ["data_service_test", { status: index % 2 ? "PASSED" : "FAILED" }]),
       ...Array.from({ length: 4097 }, (_, index) => index % 2 === 0
         ? ["run", { status: "SUCCEEDED", stage: "COMPLETED", remoteSubmission: { signedBody: "synthetic job data" } }]
         : ["agent", { status: "SUCCEEDED", stage: "COMPLETED", message: "synthetic settled request" }]),
@@ -204,6 +213,18 @@ export async function verifyMysqlWriterInventory() {
     const settledWriters = await read();
     assert.equal(settledWriters.status, "NO_PENDING_RECORDS", [settledWriters.reason, queryCode].filter(Boolean).join(" "));
     assert.equal(settledWriters.metadataRevision, idleSnapshot.revision + 1);
+    const [activeTest] = records([["data_service_test", { status: "RUNNING" }]]);
+    const testPayload = { ...historyPayload, documents: [...historyPayload.documents, activeTest] };
+    await inspector.compareAndSwap(PROJECT, settledWriters.metadataRevision, testPayload);
+    const liveTest = await read();
+    assert.equal(liveTest.status, "PENDING_RECORDS", [liveTest.reason, queryCode].filter(Boolean).join(" "));
+    assert.equal(liveTest.pending.serviceTests, 1);
+    const completeTest = { ...activeTest, version: 2, data: JSON.stringify({ status: "PASSED" }) };
+    await inspector.compareAndSwap(PROJECT, liveTest.metadataRevision,
+      { ...historyPayload, documents: [...historyPayload.documents, completeTest] });
+    const settledTest = await read();
+    assert.equal(settledTest.status, "NO_PENDING_RECORDS");
+    assert.equal(settledTest.pending.serviceTests, 0);
     const writerFixture = records([
       ["release_run", { status: "SCHEDULED" }],
       ["run", { status: "RUNNING", remoteSubmission: { signedBody: "synthetic job data" } }],
@@ -216,11 +237,11 @@ export async function verifyMysqlWriterInventory() {
       ["agent_tick", { finishedAt: Date.now(), result: { state: "ADVANCED" } }],
       ["service_call", { outcome: "PENDING" }],
     ]);
-    await inspector.compareAndSwap(PROJECT, settledWriters.metadataRevision,
+    await inspector.compareAndSwap(PROJECT, settledTest.metadataRevision,
       { ...historyPayload, documents: [...historyPayload.documents, ...writerFixture] });
     const pendingWriters = await read();
     assert.equal(pendingWriters.status, "PENDING_RECORDS", [pendingWriters.reason, queryCode].filter(Boolean).join(" "));
-    assert.equal(pendingWriters.metadataRevision, settledWriters.metadataRevision + 1);
+    assert.equal(pendingWriters.metadataRevision, settledTest.metadataRevision + 1);
     assert.equal(pendingWriters.scheduledBatches, 1);
     assert.equal(pendingWriters.pending.remoteResults, 4);
     assert.equal(pendingWriters.pending.modelResults, 1);

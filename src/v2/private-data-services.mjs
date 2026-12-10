@@ -1,3 +1,4 @@
+import {preparationTestBinding,assertPreparationSelection} from './invited-preparation-test.mjs';
 import { DataServiceManager, serviceHash, serviceVersionConfigValid } from "./data-services.mjs";
 import { readPrivateReleaseBatch } from "./private-release-source.mjs";
 import {servicePlanSourceBinding,servicePlanSourceQuery} from './service-plan-request.mjs';
@@ -31,7 +32,7 @@ const fail=(status,message,code="PRIVATE_SERVICE_ACCESS_DENIED")=>Object.assign(
 // One shared allowlist for the private transport, temporary preview and router.
 export { privateServiceRoute } from "./private-service-routes.mjs";
 
-export function createPrivateDataServices({store,businessStore,project,auth,now,origin,bootId,pilotConfig,ownerOnlyReviewedSources=Boolean(pilotConfig),persist=async()=>{},consumptionTransport,
+export function createPrivateDataServices({store,businessStore,project,auth,now,origin,bootId,pilotConfig,ownerOnlyReviewedSources=Boolean(pilotConfig),persist=async()=>store.flush?.(),consumptionTransport,
   agentConfig,planner,assertModelBudget=()=>{throw Error('Model budget not configured');},budgetOverview=()=>{throw Error('Budget not configured');},modelLeaseMs,waitForModel,backgroundView,dispatchPlan,cancelPlan}) {
   const get=(kind,id)=>typeof id==="string"?store.get(kind,id,project):undefined;
   const source=id=>readPrivateReleaseBatch(store,project,id).batch;
@@ -521,8 +522,36 @@ export function createPrivateDataServices({store,businessStore,project,auth,now,
       const b=await readBody(req);
       assertServiceMutation(pilotConfig,a,method,path,now?.()??Date.now());
       if(action==="versions"){checkInput(a,type,b,true);const d=dedup(`${type}:${s.id}:version`,b,()=>type==="DAPI"?manager.createDapiVersion(s.id,b):manager.createXapiVersion(s.id,b));return {status:d.replayed?200:201,body:get("data_service_version",d.id)};}
-      if(action==="test")return {status:200,body:await manager.test(s.id,b)};
+      const currentBinding=()=>{
+        const session=actor(req),active=service(session,s.id);
+        pilot?.assertServiceMutation(active,action);
+        return preparationTestBinding(pilotConfig,session,ingress,now?.()??Date.now(),req.headers.authorization,active);
+      };
+      if(action==="test"){
+        if(Object.hasOwn(b,'preparation')){
+          bodyKeys(b,['preparation']);
+          const {binding,preparation}=currentBinding();
+          assertPreparationSelection(b.preparation,preparation);
+          return {status:200,body:await manager.testPrepared(s.id,binding,()=>{
+            const renewed=currentBinding();
+            assertPreparationSelection(b.preparation,renewed.preparation);
+            if(renewed.binding.owner!==binding.owner)throw fail(403,'请使用原测试账号');
+          })};
+        }
+        const sameWindow=ingress==='HTTP' && pilotConfig?.sourceKind==='AGENT_TASK' && req.headers.authorization===undefined;
+        const hash=sameWindow?serviceHash(currentBinding().binding):undefined;
+        return {status:200,body:await manager.test(s.id,b,hash)};
+      }
       if(action==="publish"){
+        if(Object.hasOwn(b,'preparation') || Object.hasOwn(b,'testId')){
+          bodyKeys(b,['configHash','preparation','testId']);
+          const {binding,preparation}=currentBinding();
+          assertPreparationSelection(b.preparation,preparation);
+          if(b.configHash!==binding.configHash || typeof b.testId!=='string' || !(new RegExp('^'+uuid+'$')).test(b.testId))
+            throw fail(422,'准备发布需要原配置摘要与测试回执','INVALID_SERVICE_PREPARATION_BINDING');
+          const result=manager.publishPrepared(s.id,binding,b.testId);
+          return {status:200,body:{...result,service:projectService(result.service)}};
+        }
         const result=publishServiceReviewed(manager,s.id,b);
         return {status:200,body:{...result,service:projectService(result.service)}};
       }

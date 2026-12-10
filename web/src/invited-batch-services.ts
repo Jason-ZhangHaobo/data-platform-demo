@@ -1,3 +1,4 @@
+import {checkedServicePreparation,checkedPreparedServiceTest,checkedPreparedServicePublication} from '../../src/v2/service-preparation-request.mjs';
 import {reportEvidenceDigest} from '../../src/v2/report-provenance-client.mjs';
 import {readInvitedPagesGrant} from '../../src/v2/invited-pages-grant-client.mjs';
 import {readAgentConsumption, type AgentConsumptionInput} from '../../src/v2/agent-consumption-request.mjs';
@@ -10,7 +11,7 @@ export type Api=<T>(path:string,body?:unknown,options?:{idempotencyKey?:string})
 export type Source=ServiceSourceBinding & {sourceKind:'AGENT';taskId:string;runId:string;revisionId:string;scope:'PRIVATE_CLOUD_TEST'};
 export type Scope=ConsumptionScope & {pilotId:string;plan:NonNullable<ConsumptionScope['plan']>};
 type Run=Parameters<typeof sourceRunMatches>[0] & {rowCount?:number;businessDate?:string;sourceEvidence?:unknown};
-type Service=Parameters<typeof agentConsumptionTarget>[2][number] & {scope:string;currentVersion?:{configHash:string}};
+type Service=Parameters<typeof agentConsumptionTarget>[2][number] & {scope:string;currentVersion?:{configHash:string};publishedVersion?:{configHash:string}};
 type Application=Parameters<typeof agentConsumptionTarget>[3][number] & {pilotStartsAt?:number;createdAt?:string};
 function applicationWindowMatches(app:Application,scope:Scope){
   const starts=Date.parse(scope.startsAt??''),ends=Date.parse(scope.expiresAt??'');
@@ -78,8 +79,14 @@ export async function readInvitedServiceCatalog(api:Api,scope:Scope,source:Sourc
   return {services,target,grantCurrent,rowCount:selected[0].rowCount,
     businessDate:selected[0].businessDate,sourceEvidence:selected[0].sourceEvidence};
 }
-// A user may resume this preparation after the issuer has returned only part of the plan.
-export async function prepareInvitedServices(api:Api,scope:Scope,source:Source,batchId:string,assertOpen:()=>void){
+const publishedVersionMatches=(service:Service|undefined)=>Boolean(service?.currentVersion&&
+  service.status==='PUBLISHED'&&service.publishedVersion?.id===service.currentVersion.id&&
+  service.publishedVersion.configHash===service.currentVersion.configHash);
+export const countPreparedServices=(services:Service[])=>services.filter(publishedVersionMatches).length;
+
+// Each prepared test is tied to the accepted window, source batch and immutable version.
+export async function prepareInvitedServices(api:Api,scope:Scope,source:Source,batchId:string,assertOpen:()=>void,
+  progress?:(message:string)=>void){
   const current=await readInvitedServiceCatalog(api,scope,source,batchId);
   let services=current.services;
   function remember(item:Service,slug:string){
@@ -89,35 +96,51 @@ export async function prepareInvitedServices(api:Api,scope:Scope,source:Source,b
     if(next.filter(s=>s.slug===slug).length!==1||!consumptionServices(next,scope).includes(item))throw bad();
     services=next;return item;
   }
+  if(!scope.startsAt||!scope.expiresAt)throw bad();
   const specs=[...scope.plan.dapis,scope.plan.xapi];
+  const reviewed=scope.plan.reviewedFundDraft;
+  if(reviewed){
+    const original=services.find(s=>s.slug===scope.plan.xapi.slug);
+    if(!scope.plan.dapis.every(spec=>publishedVersionMatches(services.find(s=>s.slug===spec.slug)))||
+       original?.id!==reviewed.serviceId||original.currentVersion?.id!==reviewed.versionId||
+       original.currentVersion.configHash!==reviewed.configHash)throw bad();
+  }
   for(const [index,spec] of specs.entries()){
     const base='/data-services/'+(index<2?'dapis':'xapis');
     let service=services.find(item=>item.slug===spec.slug);
-    if(service?.status==='PUBLISHED'&&service.publishedVersion)continue;
-    const existing=Boolean(service);
+    if(publishedVersionMatches(service))continue;
+    assertOpen();
     if(!service){
+      progress?.(`已发布 ${countPreparedServices(services)}/3 个接口，正在创建「${spec.name}」。`);
       const body=index<2?consumptionDapiInput(scope,index):consumptionXapiInput(scope,services);
-      assertOpen();
       service=remember(await api<Service>(base,body,{idempotencyKey:'invited-'+scope.pilotId+'-service-'+index}),spec.slug);
-      if(service.status==='PUBLISHED'&&service.publishedVersion)continue;
+      if(publishedVersionMatches(service))continue;
     }
-    if(!service?.currentVersion)throw bad();
-    const path=base+'/'+service.id,version=service.currentVersion;
-    const publish=()=>{assertOpen();return api(path+'/publish',{configHash:version.configHash});};
-    // A passing test may have been saved before the original response was lost.
-    let needsTest=true;
-    if(existing){
-      try{await publish();needsTest=false;}
-      catch(error){if((error as {code?:string}).code!=='SERVICE_TEST_REQUIRED')throw error;}
+    const version=service.currentVersion;
+    if(!version||service.status==='PUBLISHED')throw bad();
+    const path=base+'/'+service.id;
+    const preparation=checkedServicePreparation({pilotId:scope.pilotId,startsAt:scope.startsAt,expiresAt:scope.expiresAt,
+      sourceReleaseRunId:batchId,versionId:version.id,configHash:version.configHash});
+    assertOpen();
+    progress?.(`已发布 ${countPreparedServices(services)}/3 个接口，正在核对「${spec.name}」的测试。`);
+    let raw:unknown;
+    try{raw=await api<unknown>(path+'/test',{preparation});}
+    catch(cause){
+      const code=(cause as {code?:string})?.code;
+      if(code==='SERVICE_PREPARATION_TEST_FAILED'||code==='SERVICE_PREPARATION_TEST_UNCONFIRMED'){
+        const state=code==='SERVICE_PREPARATION_TEST_FAILED'?'测试失败':'测试结果待核对';
+        throw Object.assign(Error(`「${spec.name}」版本 ${version.id.slice(0,8)} ${state}。可在本批数据服务中核对该版本并手动测试。`),{code});
+      }
+      throw cause;
     }
-    if(needsTest){
-      assertOpen();
-      const {test}=await api<{test:{status:string;versionId:string;configHash:string}}>(path+'/test',{});
-      if(test.status!=='PASSED'||test.versionId!==version.id||test.configHash!==version.configHash)throw bad();
-      await publish();
-    }
+    const {test}=checkedPreparedServiceTest(raw,{serviceId:service.id,preparation});
+    assertOpen();
+    progress?.(`正在发布「${spec.name}」已通过测试的版本。`);
+    const receipt=await api<unknown>(path+'/publish',{configHash:version.configHash,preparation,testId:test.id});
+    checkedPreparedServicePublication(receipt,{type:index<2?'dapi':'xapi',serviceId:service.id,preparation,testId:test.id});
     const published=remember(await api<Service>(path),spec.slug);
-    if(published.id!==service.id||published.status!=='PUBLISHED'||published.publishedVersion?.id!==version.id)throw bad();
+    if(published.id!==service.id||!publishedVersionMatches(published)||published.publishedVersion?.id!==version.id||
+      published.currentVersion?.configHash!==version.configHash)throw bad();
   }
 }
 

@@ -622,38 +622,106 @@ export class DataServiceManager {
     return { ...common, steps: this.#steps(value.steps) };
   }
 
-  async test(serviceId, input = {}) {
-    const service = this.#service(serviceId),
-      version = this.#version(service.currentVersionId),
-      started = this.now();
+  #preparationTests = new Map();
+
+  async #evaluateTest(version, parameters, started) {
+    const response = await this.#execute(version, parameters);
+    return { response, outcome: {status:"PASSED",rowCount:response.data.length,
+      resultHash:serviceHash(response.data),durationMs:this.now()-started,parameters} };
+  }
+
+  async test(serviceId, input = {}, preparationHash) {
+    const service = this.#service(serviceId), version = this.#version(service.currentVersionId), started = this.now();
+    const identity = {serviceId:service.id,versionId:version.id,configHash:version.configHash,
+      ...(preparationHash && {preparationHash})};
     try {
-      const query = queryFor(version.outputContractId, input);
-      const response = await this.#execute(version, query);
-      const test = this.store.create("data_service_test", this.project, {
-        serviceId: service.id,
-        versionId: version.id,
-        configHash: version.configHash,
-        status: "PASSED",
-        rowCount: response.data.length,
-        resultHash: serviceHash(response.data),
-        durationMs: this.now() - started,
-        parameters: query,
-      });
-      return { test, response };
+      const {response,outcome} = await this.#evaluateTest(version,queryFor(version.outputContractId,input),started);
+      const test = this.store.create("data_service_test",this.project,{...identity,...outcome});
+      return {test,response};
     } catch (error) {
-      this.store.create("data_service_test", this.project, {
-        serviceId: service.id,
-        versionId: version.id,
-        configHash: version.configHash,
-        status: "FAILED",
-        durationMs: this.now() - started,
-        error: error.message,
-      });
+      this.store.create("data_service_test",this.project,{...identity,status:"FAILED",
+        durationMs:this.now()-started,error:error.message});
       throw error;
     }
   }
 
-  publish(serviceId) {
+  #preparationScope(serviceId, binding) {
+    const version=this.#version(this.#service(serviceId).currentVersionId);
+    if (version.id!==binding.versionId || version.configHash!==binding.configHash || serviceId!==binding.serviceId)
+      throw fail(409,'准备测试所选版本已变化。','SERVICE_PREPARATION_CHANGED');
+    const parameters=Object.fromEntries(Object.entries(queryFor(version.outputContractId,{})).filter(([,v])=>v!==undefined));
+    const preparationHash=serviceHash(binding);
+    const key=this.project+':invited-service-test:'+serviceHash([binding.owner,binding.pilotId,binding.startsAt,
+      binding.expiresAt,serviceId,version.id]);
+    const identity={serviceId,versionId:version.id,configHash:version.configHash,preparationHash};
+    const matches=test=>test?.projectId===this.project && Object.entries(identity).every(([k,v])=>test[k]===v) &&
+      serviceHash(test.parameters??{})===serviceHash(parameters);
+    const passed=test=>matches(test) && test.status==='PASSED' && Number.isSafeInteger(test.rowCount) &&
+      test.rowCount>=0 && test.rowCount<=parameters.pageSize && /^[a-f0-9]{64}$/.test(test.resultHash??'') && Number.isFinite(test.durationMs) && test.durationMs>=0;
+    return {version,parameters,key,identity,matches,passed,preparationHash};
+  }
+
+  publishPrepared(serviceId,binding,testId) {
+    const {key,preparationHash,version,passed}=this.#preparationScope(serviceId,binding);
+    const id=this.store.deduplicatedId(key,preparationHash);
+    if (id!==testId || !passed(this.store.get('data_service_test',testId,this.project)) ||
+        (version.status==='PUBLISHED' && version.testId!==testId))
+      throw fail(409,'原准备测试与所选接口版本不符。','SERVICE_PREPARATION_TEST_UNCONFIRMED');
+    return this.publish(serviceId,testId);
+  }
+
+  async testPrepared(serviceId, binding, assertCurrent) {
+    const {version,parameters,key,identity,matches,passed,preparationHash}=this.#preparationScope(serviceId,binding);
+    const persist=this.persistAdmission ?? (()=>this.store.flush?.());
+    const unconfirmed=()=>fail(409,'原准备测试的结果尚未确认，请核对原版本。','SERVICE_PREPARATION_TEST_UNCONFIRMED');
+    const failed=()=>fail(409,'原准备测试未通过，请核对接口及原批次。','SERVICE_PREPARATION_TEST_FAILED');
+    const claim=this.store.deduplicate(key,preparationHash,()=>
+      this.store.list('data_service_test',this.project).find(passed) ??
+        this.store.create('data_service_test',this.project,{...identity,parameters,status:'RUNNING'}));
+    const read=()=>this.store.get('data_service_test',claim.id,this.project);
+    const record=read();
+    if (!matches(record)) throw unconfirmed();
+    const active=this.#preparationTests.get(claim.id);
+    if (active) await active;
+    else if (!claim.replayed && record.status==='RUNNING') {
+      const execute=async()=>{
+        // Only the instance that persisted the reservation may run the query.
+        await persist();
+        const started=this.now();
+        const settle=async patch=>{
+          this.store.update('data_service_test',claim.id,this.project,patch,{expectedVersion:record.version});
+          await persist();
+        };
+        let outcome;
+        try {
+          assertCurrent();
+          ({outcome}=await this.#evaluateTest(version,parameters,started).catch(error=>{
+            // A timeout may leave the original read in flight.
+            throw error?.code==='SERVICE_TIMEOUT' ? unconfirmed() : failed();
+          }));
+          assertCurrent();
+        } catch (error) {
+          // A changed scope has a known result: this preparation can never publish.
+          const uncertain=error?.code==='SERVICE_PREPARATION_TEST_UNCONFIRMED';
+          await settle({status:uncertain?'UNKNOWN':'FAILED',durationMs:this.now()-started});
+          throw error;
+        }
+        await settle(outcome);
+      };
+      const pending=execute();
+      this.#preparationTests.set(claim.id,pending);
+      try { await pending; } finally { this.#preparationTests.delete(claim.id); }
+    } else await persist();
+    assertCurrent();
+    const settled=read();
+    if (matches(settled) && settled.status==='FAILED') throw failed();
+    if (!passed(settled)) throw unconfirmed();
+    const {id,status,rowCount,resultHash,durationMs}=settled;
+    return {test:{id,serviceId,versionId:version.id,configHash:version.configHash,status,rowCount,resultHash,parameters,durationMs},
+      replayed:claim.replayed || record.status==='PASSED'};
+  }
+
+  publish(serviceId, selectedTestId) {
     const service = this.#service(serviceId),
       version = this.#version(service.currentVersionId),
       test = this.store
@@ -663,7 +731,7 @@ export class DataServiceManager {
             item.serviceId === service.id &&
             item.versionId === version.id &&
             item.configHash === version.configHash &&
-            item.status === "PASSED",
+            item.status === "PASSED" && (selectedTestId===undefined || item.id===selectedTestId),
         );
     if (!test)
       throw fail(
@@ -683,6 +751,18 @@ export class DataServiceManager {
     if(service.publishedVersionId===version.id && version.status==='PUBLISHED')
       return {service,version,test,replayed:true};
     const contractGate=this.contractGate?.evaluate({service,version,dataVersions,action:'PUBLISH'});
+    const write = () => this.#recordPublication(service,version,test,contractGate);
+    if (selectedTestId === undefined) return write();
+    // Keep the gate's independent ALLOW/BLOCK audit; commit all publication pointers together.
+    return this.store.transaction(() => {
+      if (this.#service(serviceId).version!==service.version || this.#version(version.id).version!==version.version ||
+          this.store.get("data_service_test",test.id,this.project)?.version!==test.version)
+        throw fail(409,"冻结接口或测试回执已变化，请重新核对。","SERVICE_PREPARATION_CHANGED");
+      return write();
+    });
+  }
+
+  #recordPublication(service,version,test,contractGate) {
     if (service.publishedVersionId) {
       const prior = this.#version(service.publishedVersionId);
       if (prior.id !== version.id)

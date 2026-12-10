@@ -7,6 +7,7 @@ const inactiveGrants = new Set(["CANCELLED", "EXPIRED", "PAUSED", "NEEDS_CONFIRM
 const pendingAgentWakes = new Set(["PREPARED", "SENT", "CLAIMED"]);
 const completedDispatchStates = new Set(["ADVANCED", "IDLE", "STEP_FAILED"]);
 export const settledServiceCallOutcomes = Object.freeze(["SUCCEEDED", "FAILED", "TIMED_OUT", "RATE_LIMITED"]);
+export const settledServiceTestStatuses = Object.freeze(["PASSED", "FAILED"]);
 const completedSignedWakes = {
   publication_wake: "RELEASED",
   rehearsal_wake: "BATCH_RESERVED",
@@ -15,7 +16,7 @@ const completedSignedWakes = {
 export const modelRecordKinds = Object.freeze(["agent", "service_agent_plan"]);
 export const remoteRecordKinds = Object.freeze(["run", "agent_delivery_task", "manual_delivery_task", "release_run"]);
 export const rollbackRecordKinds = Object.freeze([
-  "agent_background", "agent_wake", "agent_tick", "cloud_release_tick", "service_call", ...Object.keys(completedSignedWakes),
+  "agent_background", "agent_wake", "agent_tick", "cloud_release_tick", "service_call", "data_service_test", ...Object.keys(completedSignedWakes),
   ...modelRecordKinds, ...remoteRecordKinds,
 ]);
 
@@ -24,7 +25,7 @@ const confirmedStore = value => value?.healthy === true && typeof value.dirty ==
 
 export function persistedWriteRecords({ store, project, now }) {
   const pending = { activeBackgroundGrants: 0, agentWakes: 0, signedWakes: 0, releaseTicks: 0,
-    dispatchTicks: 0, serviceCalls: 0, modelResults: 0, remoteResults: 0 };
+    dispatchTicks: 0, serviceCalls: 0, serviceTests: 0, modelResults: 0, remoteResults: 0 };
   let unrecognizedStates = 0, scheduledBatches = 0;
   for (const grant of store.list("agent_background", project)) {
     if (grant.status === "ACTIVE" && Number.isFinite(grant.expiresAt)) {
@@ -53,6 +54,10 @@ export function persistedWriteRecords({ store, project, now }) {
   for (const call of store.list("service_call", project)) {
     if (call.outcome === "PENDING") pending.serviceCalls++;
     else if (!settledServiceCallOutcomes.includes(call.outcome)) unrecognizedStates++;
+  }
+  for (const test of store.list("data_service_test", project)) {
+    if (test.status === "RUNNING") pending.serviceTests++;
+    else if (!settledServiceTestStatuses.includes(test.status)) unrecognizedStates++;
   }
   for (const kind of modelRecordKinds) {
     for (const record of store.list(kind, project)) if (pendingModelStages.has(record.stage)) pending.modelResults++;

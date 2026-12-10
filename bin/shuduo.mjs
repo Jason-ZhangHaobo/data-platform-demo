@@ -49,6 +49,7 @@ import {cloudWindowCheckpointBinding} from "../scripts/first-cloud-v3-window.mjs
 import {agentExecutionEvidencePath} from "../src/v2/agent-execution-evidence.mjs";
 import {serviceSourceReadPath} from "../src/v2/service-source-request.mjs";
 import {isServiceGrantRequestId,serviceGrantRequestPath} from "../src/v2/service-grant-request.mjs";
+import {submitPreparedServiceAction} from "../src/v2/service-preparation-request.mjs";
 import {readInvitedPagesGrant} from "../src/v2/invited-pages-grant-client.mjs";
 import {revokeServiceApplication} from "../src/v2/service-revocation-client.mjs";
 import {readServiceDraftRequest,serviceDraftRequestPath} from "../src/v2/service-draft-request.mjs";
@@ -248,6 +249,8 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo services create-dapi --name 名称 --slug path --source-run-id ID [--fields a,b] [--request-id UUID]
   shuduo services draft-request --type dapi|xapi --request-id UUID
   shuduo services create-xapi --name 名称 --slug path --steps alias:DAPI_ID,alias:DAPI_ID [--request-id UUID]
+  shuduo services test --type dapi|xapi --id ID --preparation-file binding.json
+  shuduo services publish --type dapi|xapi --id ID --preparation-file binding.json --config-hash SHA256 --test-id TEST_ID
   shuduo services test --type dapi|xapi --id ID [--client-id CLIENT-001 | --portfolio-id ID --trade-date YYYY-MM-DD --asset-class 类别] [--page N --page-size N]
   shuduo services publish --type dapi|xapi --id ID [--config-hash SHA256]
   shuduo services sources [--agent-task-id ID | --manual-delivery-task-id ID] [--package-digest SHA256 --release-id RELEASE_ID]
@@ -580,7 +583,15 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       return 0;
     }
     let result;
-    if(resource==='manual'&&['publication','publish','stop-publication'].includes(action)){
+    if (resource==='services' && argv.some(flag=>/^--(?:preparation[-_]file|test[-_]id)(?:=|$)/.test(flag))) {
+      const flags=new Set(['--type','--id','--base-url','--preparation-file',...(action==='publish'?['--config-hash','--test-id']:[])]);
+      if (!['test','publish'].includes(action) || parsed.positionals.length!==2 ||
+          argv.filter(token=>token.startsWith('--')).some(flag=>!flags.delete(flag))) throw Error('冻结准备仅接受原窗口、当前版本和原测试回执');
+      const file=required(parsed.options,'preparation_file'),stat=lstatSync(file);
+      if (!stat.isFile() || stat.size<1 || stat.size>8192) throw Error('请选择不超过 8 KiB 的准备范围文件');
+      result=await submitPreparedServiceAction(client,action,{type:required(parsed.options,'type'),serviceId:required(parsed.options,'id'),
+        preparation:jsonObject(readFileSync(file,'utf8'),'准备范围'),...(action==='publish'?{testId:required(parsed.options,'test_id'),configHash:required(parsed.options,'config_hash')}:{})});
+    } else if(resource==='manual'&&['publication','publish','stop-publication'].includes(action)){
       const common=['source_run_id','id','package_digest','verification_id'],fields=action==='publication'?[...common,'release_id']:action==='publish'?[...common,'request_id','file','confirm']:[...common,'release_id','confirm'],allowed=new Set([...fields,'base_url','help']),seen=new Set();
       if(parsed.positionals.length!==2)throw Error('手工发布命令包含额外参数');for(const token of argv.filter(v=>v.startsWith('--'))){const flag=token.slice(2).replaceAll('-','_');if(!allowed.has(flag)||seen.has(flag))throw Error('手工发布命令包含未知或重复参数');seen.add(flag);}
       const selected={sourceRunId:required(parsed.options,'source_run_id'),taskId:required(parsed.options,'id'),packageDigest:required(parsed.options,'package_digest'),verificationId:required(parsed.options,'verification_id'),...(parsed.options.release_id?{releaseId:parsed.options.release_id}:{})};
