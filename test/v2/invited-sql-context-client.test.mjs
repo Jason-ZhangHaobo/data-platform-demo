@@ -1,3 +1,5 @@
+import {assetSummaryPreference} from '../../src/v2/invited-sql-context-preference.mjs';
+import {invitedTaskHttpFixture} from './fixtures/invited-task-http.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
@@ -167,4 +169,33 @@ test('history opened by task ID reads only an explicitly requested, matching cla
     {taskId,includeClarification:true}));
   await assert.rejects(readInvitedSqlContext({request:async()=>({...receipt,message:'另一个答复',clarification:history})},
     {taskId,includeClarification:true}));
+});
+
+test('CLI and MCP read the same saved cash change amounts as the invited HTTP endpoint',async t=>{
+  const f=await invitedTaskHttpFixture(t,true);
+  const saved=f.seed('cash-change');
+  const path=saved.path+'?request_id='+saved.key;
+  const response=await f.call(path,f.cookie,undefined,{Prefer:assetSummaryPreference});
+  assert.equal(response.status,200);
+  const summary=response.body.run.assetSummary;
+  assert.equal(summary.totalAssets,'3250.00');
+  const reads=[];
+  const clientFor=name=>new V2Client({baseUrl:f.base,client:name,fetchImpl:(url,options)=>{
+    assert.equal(options.method,'GET');
+    assert.equal(options.headers.Prefer,assetSummaryPreference);
+    reads.push(url);
+    return fetch(url,{...options,headers:{...options.headers,Cookie:f.cookie}});
+  }});
+  let cliReceipt;
+  const exit=await runV2Cli(['agent','invited-task-context','--id',saved.task.id,'--request-id',saved.key],{},{
+    client:clientFor('cli'),output:value=>{cliReceipt=JSON.parse(value);},error:()=>{}
+  });
+  assert.equal(exit,0);
+  const rpc=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{
+    name:'agent_invited_task_context',arguments:{taskId:saved.task.id,requestId:saved.key}
+  }},{client:clientFor('mcp')}));
+  assert.deepEqual(cliReceipt.run.assetSummary,summary);
+  assert.deepEqual(rpc.result.structuredContent.run.assetSummary,summary);
+  assert.deepEqual(reads,[f.base+path,f.base+path]);
+  assert.deepEqual(f.effects,[]);
 });
