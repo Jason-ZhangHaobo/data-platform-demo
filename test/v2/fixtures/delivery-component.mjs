@@ -28,6 +28,12 @@ async function componentUrl(name) {
   }
   if (name === 'DeliveryWorkbench') for (const child of ['SyncOutputSchemaDetails','LocalSyncBatchConsumption','TradingCalendarPanel'])
     source = source.replace(`from "./${child}"`, `from ${JSON.stringify(await componentUrl(child))}`);
+  if(name==='InvitedPublicationBasis'){
+    source=source.replace(/import ['"]\.\/invited-publication-basis\.css['"];/,'')
+      .replace('from "../../src/v2/publication-file-comparison.mjs"',`from ${JSON.stringify(new URL('../../../src/v2/publication-file-comparison.mjs',import.meta.url).href)}`);
+  }
+  if(name==='InvitedPublicationPreview')for(const child of ['AgentPublicationReview','InvitedPublicationBasis'])
+    source=source.replace(`from "./${child}"`,`from ${JSON.stringify(await componentUrl(child))}`);
   return `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
 }
 export async function component(name, exportName = name) {

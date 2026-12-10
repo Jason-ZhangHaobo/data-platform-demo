@@ -1,7 +1,39 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {createElement} from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {component} from './fixtures/delivery-component.mjs';
+import {invitedPublicationPreviewAvailable} from '../../web/src/agent-workflow-read.ts';
+import {holdingsValidationContractId,stockCashValidationContractId} from '../../src/v2/holdings-validation-catalog.mjs';
 import {invitedApprovalProgress,invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from '../../web/src/invited-publication-monitor.ts';
+
+test('a verified ordinary invited holding has a passive publication preview only when its saved workflow advertises one',async()=>{
+  const workflow={report:{contextId:'cash-change',validationContractId:holdingsValidationContractId,status:'PASSED',
+    revisionId:randomUUID(),runId:randomUUID()},verification:{id:randomUUID()},package:{digest:'e'.repeat(64)},
+    publication:{previewAvailable:true,available:false,scope:'PRIVATE_CLOUD_TEST'}};
+  assert.equal(invitedPublicationPreviewAvailable(workflow,'cash-change'),true);
+  const stock={...workflow,report:{...workflow.report,contextId:'stock-cash-t1',validationContractId:stockCashValidationContractId}};
+  assert.equal(invitedPublicationPreviewAvailable(stock,'stock-cash-t1'),true);
+  assert.equal(invitedPublicationPreviewAvailable(stock,'cash-change'),false);
+  for(const change of [
+    w=>{delete w.publication.previewAvailable;},w=>{w.publication.previewAvailable='true';},
+    w=>{w.publication.scope='LOCAL_TEST_RELEASE';},w=>{w.report.validationContractId='other';},
+    w=>{w.report.status='PENDING';},w=>{w.report.contextId='fund-lookthrough';},
+  ]){
+    const changed=structuredClone(workflow);change(changed);
+    assert.equal(invitedPublicationPreviewAvailable(changed,changed.report.contextId),false);
+  }
+  const basis={reviewDigest:'a'.repeat(64),businessDate:'2026-09-10',businessScheduledFor:'2026-09-11T09:00:00+08:00',plannedBatchCount:2};
+  const Preview=await component('InvitedPublicationPreview','default'),Contents=await component('InvitedPublicationPreview','PublicationPreviewContents');
+  const inactive=()=>assert.fail('rendering a preview must not perform an operation');
+  const closed=renderToStaticMarkup(createElement(Preview,{workflow,read:inactive,onVerified:inactive}));
+  assert.match(closed,/预览发布依据/);assert.doesNotMatch(closed,/type="checkbox"|本次审阅摘要/);
+  const html=renderToStaticMarkup(createElement(Contents,{workflow,basis,onClose:inactive}));
+  for(const text of ['加工 SQL','断言与演练','调度与部署文件','两批测试范围','关闭预览',workflow.package.digest,
+    workflow.verification.id,workflow.report.revisionId,workflow.report.runId,basis.reviewDigest,basis.businessDate])assert.ok(html.includes(text),text);
+  assert.doesNotMatch(html,/type="checkbox"|保存此版本的批准|确认并发布|委托后台/);
+});
 
 test('an original approval retains a continuation or waits for its known queued event',()=>{
   assert.equal(invitedApprovalProgress().action,'审阅并发布两个测试批次');

@@ -3000,7 +3000,31 @@ test('a killed publication CLI recovers both original batches through signed sch
   assert.equal(f.store.list('release_approval',PROJECT).length,0);
   const selector={sourceKind:'AGENT',sourceRunId:source.runId,packageDigest:pending.packageDigest,verificationId:verification.id};
   const proofPath=publicationPreflightPath(task.id,selector);
+  const previewReply=await f.call(proofPath);
+  assert.equal(previewReply.status,200);assert.equal(previewReply.body.schedulerAvailable,false);
+  const previewWorkflow=await checkedAgentWorkflow((await f.call(taskPath+'/workflow')).body,
+    {taskId:task.id,contextId:task.contextId,revisionId:source.revisionId,runId:source.runId,manual:false});
+  const preview=await checkedCloudPublicationPreflight(previewReply.body,previewWorkflow,'preview');
+  assert.equal(preview.reviewDigest,draft.reviewDigest);assert.equal(preview.plannedBatchCount,2);
+  assert.equal(Object.hasOwn(preview,'approvalRequestId'),false);
+  await assert.rejects(checkedCloudPublicationPreflight(previewReply.body,previewWorkflow));
+  for(const field of ['packageDigest','verificationId']){
+    const changed=structuredClone(previewReply.body);
+    changed.basis.evidence.delivery[field]=field==='packageDigest'?'9'.repeat(64):randomUUID();
+    changed.reviewDigest=sha256(JSON.stringify(changed.basis));
+    await assert.rejects(checkedCloudPublicationPreflight(changed,previewWorkflow,'preview'));
+  }
+  assert.deepEqual(f.queueCounts(),preflightQueue);assert.equal(f.store.list('release_approval',PROJECT).length,0);
   const privateProof={operation:'PRIVATE_APPLICATION_HTTP_V1',method:'GET',path:'/api/v2'+proofPath};
+  const readsBeforeMcp=requests.length;
+  const mcpPreview=JSON.parse(await handleV2Mcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{
+    name:'agent_publication_preflight',arguments:{taskId:task.id,sourceRunId:source.runId,packageDigest:pending.packageDigest,verificationId:verification.id}
+  }},{client})).result.structuredContent;
+  assert.deepEqual(requests.slice(readsBeforeMcp),[{method:'GET',path:proofPath}]);
+  assert.equal(mcpPreview.reviewDigest,draft.reviewDigest);
+  assert.deepEqual(mcpPreview.package.files,draft.package.files);
+  assert.equal(mcpPreview.approvalRequestId,undefined);
+  assert.equal(f.store.list('release_approval',PROJECT).length,0);
   assert.equal(validatePrivateApplicationRequest(privateProof,{allowDurableAgentRead:true}).path,privateProof.path);
   assert.throws(()=>validatePrivateApplicationRequest({...privateProof,method:'POST',body:{}},{allowDurableAgent:true}));
   assert.equal((await f.call(proofPath+'&sourceRunId='+source.runId)).status,422);

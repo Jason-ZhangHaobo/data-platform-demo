@@ -5,9 +5,10 @@ import {privateReleasePendingLabel} from '../../src/v2/private-release-stage.mjs
 import {AgentPublicationApprovalActions} from './AgentPublicationApprovalActions';
 import {AgentPublicationReview,publicationTargetMatches} from './AgentPublicationReview';
 import {InvitedPublicationBasis} from './InvitedPublicationBasis';
+import InvitedPublicationPreview from './InvitedPublicationPreview';
 import {checkedAgentPublication,checkedExactPublicationApproval,checkedExactPublicationReceipt,type Publication} from './agent-delivery-evidence-read';
 import {invitedApprovalProgress,invitedBatchAssertions,invitedPublicationMonitor,shouldObserveInvitedPublication} from './invited-publication-monitor';
-import {checkedCloudPublicationPreflight,type CloudPublicationPreflight,type Workflow} from './agent-workflow-read';
+import {checkedCloudPublicationPreflight,invitedPublicationPreviewAvailable,type CloudPublicationPreflight,type Workflow} from './agent-workflow-read';
 import {reviewAttestationsComplete} from './delivery-presentation';
 import {createPublicationReader,observePublication} from './publication-read';
 import {publicationHistoryExportHref,publicationMonitorHref} from './ops-publication';
@@ -92,6 +93,15 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
   const latest=useRef({access,verified,workflow,checked,approval,saved,readError,reading});
   latest.current={access,verified,workflow,checked,approval,saved,readError,reading};
   const target=access.publicationTarget;
+  const previewedDigest=useRef<string|undefined>(undefined);
+  const [,refreshClock]=useState(0);
+  useEffect(()=>{
+    const now=Date.now();
+    const times=[access.sessionExpiresAt,target?.startsAt,target?.expiresAt].map(value=>Date.parse(value??''));
+    const timers=times.filter(time=>time>now&&time-now<2147483647).map(time=>
+      setTimeout(()=>refreshClock(n=>n+1),time-now+1));
+    return ()=>timers.forEach(clearTimeout);
+  },[access.sessionExpiresAt,target?.startsAt,target?.expiresAt]);
   const observedWriteWindow=useRef(false);
   function activeWindow(){
     const {access,verified,readError}=latest.current,window=access.publicationTarget;
@@ -182,8 +192,20 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     if(observe&&!readError)return observePublication(load);
   },[observe,readError,load]);
 
-  async function preflight(){
-    return checkedCloudPublicationPreflight(await api(publicationPreflightPath(taskId,selector)),latest.current.workflow);
+  async function preflight(purpose:'approve'|'preview'='approve'){
+    return checkedCloudPublicationPreflight(await api(publicationPreflightPath(taskId,selector)),latest.current.workflow,purpose);
+  }
+  function mayReadPreview(){
+    const {workflow,access,verified,reading,readError,saved}=latest.current;
+    return invitedPublicationPreviewAvailable(workflow,source.contextId)&&verified&&access.publicationSupported&&
+      Date.now()<Date.parse(access.sessionExpiresAt??'')&&!activeWindow()&&!reading&&!readError&&Boolean(saved)&&
+      !saved?.history.release&&saved?.approval?.background?.state!=='QUEUED';
+  }
+  async function readPreview(){
+    if(!mayReadPreview())throw Error('原发布依据的访问状态已变化。');
+    const basis=await preflight('preview');
+    if(!mayReadPreview())throw Error('原发布依据的访问状态已变化。');
+    return basis;
   }
   async function openReview(){
     if(opening.current||reading||!saved||release||!activeWindow())return;
@@ -192,6 +214,10 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
       const p=await preflight(),window=activeWindow(),pin=invitedPublicationPin(location.href);
       if(!mounted.current)return;
       if(!window||!p.approvalRequestId||!pin||pin.releaseId)throw Error('当前窗口或独立批准请求未能核实。');
+      if(previewedDigest.current&&p.reviewDigest!==previewedDigest.current){
+        previewedDigest.current=undefined;
+        throw Error('当前审阅摘要与此前预览不同，请重新打开本次发布审阅并核对当前依据。');
+      }
       if(pin.approval&&pin.approval.requestId!==p.approvalRequestId&&latest.current.saved?.approval?.background)
         throw Error('原批准已委托后台，请先核对该请求的发布结果。');
       setReview({preflight:p,window});
@@ -216,6 +242,7 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
     history.replaceState(null,'',pinInvitedPublication(location.href,source,deliveryId,pin));
   }
   const mayReview=Boolean(activeWindow()&&saved&&!release&&!reading&&!busy);
+  const mayPreview=!busy&&mayReadPreview();
   return <section className="invited-publication" aria-label="测试发布与运行监控">
     <header><h3 ref={publicationHeading} tabIndex={-1}><ShieldCheck size={17}/>测试发布与运行监控</h3><button type="button" className="button" disabled={reading||busy} onClick={()=>void load()}><RefreshCw size={14}/>刷新发布记录</button></header>
     {!saved&&!readError&&<p role="status">正在读取原发布记录…</p>}
@@ -225,6 +252,8 @@ export default function InvitedTaskPublication({api,source,workflow,access,verif
       <p role="status">{reading?'正在核对原发布请求…':approvalProgress.notice}</p>
       {mayReview&&!review&&approvalProgress.action&&<button ref={reviewButton} type="button" className="button primary" onClick={()=>void openReview()}>{approvalProgress.action}</button>}
       {!review&&!activeWindow()&&<p>{verified?'发布操作须进入此包及演练的受邀发布窗口。':'原开发或签名演练依据尚待核对。'}</p>}
+      {mayPreview&&<InvitedPublicationPreview key={[taskId,packageDigest,verificationId,access.sessionExpiresAt,target?.startsAt,target?.expiresAt].join(':')}
+        workflow={workflow} read={readPreview} onVerified={digest=>{previewedDigest.current=digest;}}/>}
     </>}
     {consumptionSource&&access.consumptionSupported&&!readError&&monitor?.complete&&monitor.pair&&<Suspense fallback={<p role="status">正在打开批次接口记录…</p>}>
       <InvitedBatchConsumption key={JSON.stringify(fundPagination??consumptionSource)} api={api} source={consumptionSource} contextId={source.contextId} access={access}

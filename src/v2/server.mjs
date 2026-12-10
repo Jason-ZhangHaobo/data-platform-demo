@@ -96,6 +96,7 @@ import {
   getContext,
   publicContext,
   contextIds,
+  allContextIds,
   publicV2Contexts,
   createAgentContextResponse,
   servePublicAgentContext,
@@ -656,6 +657,11 @@ export function createV2Server(options = {}) {
       assertPublicationExecutionWindow(publicationAccess, release, options.now?.() ?? Date.now());
     } });
   const cloudPublication = durableDelivery ? cloudPublicationHistory : undefined;
+  const pendingHoldingsPreview=(agent,{sourceRunId,packageDigest,verificationId})=>
+    supportsInvitedSqlContext(agent) && !agent.fundPreparation && allContextIds.includes(agent.contextId) &&
+    !store.list("release",PROJECT).some(release=>release.sourceAgentTaskId===agent.id &&
+      [undefined,"AGENT"].includes(release.sourceKind) && release.packageDigest===packageDigest &&
+      release.verificationId===verificationId && (release.sourceRunId===undefined || release.sourceRunId===sourceRunId));
   const manualPublisher=(assertScope=()=>{})=>rawRunner.durable?createStandaloneManualPublication({store,project:PROJECT,runner:rawRunner.durable,artifactStore,persist:persistDevelopment,
     enabled:Boolean(privatePublicationConfig&&standalonePublicationReady),singleRelease:true,now:options.now??Date.now,reservationSeconds:Number(env.V2_REMOTE_SPARK_RESERVATION_SECONDS??30),
     assertBudget:()=>budget.assertCanStartRemoteSpark(),assertPublicationScope:target=>{assertPublicationTarget(publicationAccess,target,options.now?.()??Date.now());assertScope();},
@@ -7060,7 +7066,10 @@ export function createV2Server(options = {}) {
             ...(invitedDelivery?invitedRehearsalChecks(verification,agent.contextId):{error:verification.error,testSqlValidation:verification.testSqlValidation,validation:validationWithoutRawComparisons(verification.validation)}),
             ...(workerResult?{workerResult}:{}), ...(settlementEvidence?{settlementEvidence}:{}),
             ...(fundReview ? {fundReview} : {}) } : undefined,
-          publication: invitedDelivery ? {available:false,scope:"PRIVATE_CLOUD_TEST",reason:"当前对话用于准备文件及核对演练，发布须另行审阅确切版本。"} :
+          publication: invitedDelivery ? {available:false,scope:"PRIVATE_CLOUD_TEST",
+            ...(invitedRehearsalEvidence==="VERIFIED" && pendingHoldingsPreview(agent,{sourceRunId:run.id,
+              packageDigest:bundle.digest,verificationId:verification.id}) ? {previewAvailable:true}:{}),
+            reason:"当前对话用于准备文件及核对演练，发布须另行审阅确切版本。"} :
             { available: requestedMissing ? false : agent.syncInput ? false : agent.fundPreparation ? (local ? localClassicSpark && releaseSchedulerMode === "LOCAL_TIMER" : fundPublicationAvailable) : (!getContext(agent.contextId)?.outputContractId||local&&releaseSchedulerMode==="LOCAL_TIMER") && !source.retainedFailure && (Boolean(privatePublicationConfig) || (local && releaseSchedulerMode === "LOCAL_TIMER")), scope: local ? "LOCAL_TEST_RELEASE" : "PRIVATE_CLOUD_TEST", reason: requestedMissing ? "原日历请求暂无回执，未采用其他交付作为结果。" : agent.syncInput ? "冻结持仓已接入本机文件演练与审阅。" : agent.fundPreparation ? (local ? "审阅文件后，确认同一冻结业务日的两批本机测试。发布后按原版本查看批次。" : (fundPublicationAvailable ? "审阅同一基金交付与签名演练后，可提交两个冻结业务日批次。" : "可核对原基金交付、演练与历史。提交发布需使用确切版本的独立发布窗口。")) : getContext(agent.contextId)?.outputContractId ? "仅本机测试：须明确批准此包与两个冻结虚构证券批次，不调用模型，不是公网或生产上线。" : source.retainedFailure ? "原失败记录仅供诊断；当前修正没有新的计算结果或可发布交付。" : local ? "审阅后可发布本机测试任务并观察实际计时批次。" : privatePublicationConfig ? "审阅此版本后创建两个云端测试批次，由受控定时器触发；使用冻结证券样例，运行与告警留在此页。" : "云端定时驱动未配置；交付演练通过后保留为待发布。" },
         });
       }
@@ -7115,19 +7124,20 @@ export function createV2Server(options = {}) {
             const read = publicReadOnly || !cloudPublication ? cloudPublicationHistory.savedRequestReceipt : cloudPublication.publicationRequestReceipt;
             return json(res,200,read(agent.id,privatePublication[3],actorId));
           }
-          if (!cloudPublication) throw fail(503,"确切云端发布预检尚未就绪");
+          const selector = validatePublicationSelector(publicationSelectorFromUrl(url),actorId);
+          const preflightReader=cloudPublication ?? (pendingHoldingsPreview(agent,selector)?cloudPublicationHistory:undefined);
+          if (!preflightReader) throw fail(503,"确切云端发布预检尚未就绪");
           if (isolatedFund && (publicReadOnly || publicationSession(publicationAccess,scopeActor(),developmentNow())?.readOnly!==false ||
               url.searchParams.get("packageDigest")!==publicationAccess.packageDigest ||
               url.searchParams.get("verificationId")!==publicationAccess.verificationId))
             throw fail(403,"只可审阅本次开放的基金交付");
-          const selector = validatePublicationSelector(publicationSelectorFromUrl(url),actorId);
           const access=publicationAccess;
-          const window=!publicReadOnly && access?.sourceKind==="AGENT_TASK" && access.taskId===agent.id &&
+          const window=Boolean(cloudPublication) && !publicReadOnly && access?.sourceKind==="AGENT_TASK" && access.taskId===agent.id &&
             access.packageDigest===selector.packageDigest && access.verificationId===selector.verificationId &&
             publicationSession(access,scopeActor(),developmentNow())?.readOnly===false
             ? {startsAt:access.startsAt,expiresAt:access.expiresAt} : undefined;
-          const preflight=await cloudPublication.publicationPreflight(agent.id,selector,window);
-          return json(res,200,{...preflight,...(window&&publicationWake?{backgroundPublicationSupported:true,approvalAndDispatchSupported:true}:{})});
+          const preflight=await preflightReader.publicationPreflight(agent.id,selector,window);
+          return json(res,200,{...preflight,...(preflight.approvalRequestId&&window&&publicationWake?{backgroundPublicationSupported:true,approvalAndDispatchSupported:true}:{})});
         }
         if (local && method === "GET" && !privatePublication[2]) {
           const selector=url.search?validatePublicationSelector(publicationSelectorFromUrl(url),actorId):undefined;
