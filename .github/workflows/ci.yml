@@ -55,6 +55,41 @@ jobs:
             SHUDUO_CDC_CAPTURE_PASSWORD="$capture_password" \
             SHUDUO_CDC_CLASSPATH="$PWD/scripts/mysql-cdc-lab/target/classes:$(cat "$RUNNER_TEMP/shuduo-cdc-classpath.txt")" \
             node --test scripts/accept-mysql-cdc.mjs
+  invited-development-recovery:
+    name: Recover invited development from MySQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: deploy/spark-worker/requirements.txt
+      - run: python3 -m pip install --require-hashes --no-deps --requirement deploy/spark-worker/requirements.txt
+      - name: Recover the original task and verify its Spark results
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemctl start mysql.service
+          trap 'sudo systemctl stop mysql.service' EXIT
+          metadata_password="Se7!$(openssl rand -hex 24)"
+          printf '::add-mask::%s\n' "$metadata_password"
+          MYSQL_PWD=root mysql --no-defaults --protocol=socket --user=root --batch <<SQL
+          CREATE DATABASE shuduo_agent_development_test CHARACTER SET utf8mb4;
+          CREATE USER 'shuduo_fixture_metadata'@'127.0.0.1' IDENTIFIED BY '$metadata_password';
+          GRANT CREATE, SELECT, INSERT, UPDATE ON \`shuduo\\_agent\\_development\\_test\`.* TO 'shuduo_fixture_metadata'@'127.0.0.1';
+          SQL
+          JAVA_HOME="${JAVA_HOME_17_X64:?Runner JDK 17 is required}" \
+            V2_PYTHON="$(command -v python3)" \
+            SHUDUO_TEST_MYSQL_PORT=3306 \
+            SHUDUO_TEST_METADATA_PASSWORD="$metadata_password" \
+            node scripts/accept-mysql-invited-development.mjs
+
   verify:
     name: Lint, test and build
     runs-on: ubuntu-latest

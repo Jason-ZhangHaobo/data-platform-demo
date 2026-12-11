@@ -138,7 +138,7 @@ function queueEvent(key, when) {
   }]};
 }
 
-async function executeQueuedBatch(directory, artifactRoot, prepared) {
+async function executeQueuedBatch(directory, artifactRoot, prepared, {development=false}={}) {
   const transport=fixtureQueueTransport(directory);
   assert.equal(await transport.read(prepared.jobKey),prepared.serialized);
   const runtime=runtimeConfig({...process.env,V2_ARTIFACT_ROOT:artifactRoot,V2_RETAIN_SPARK_ARTIFACTS:"false"});
@@ -154,8 +154,8 @@ async function executeQueuedBatch(directory, artifactRoot, prepared) {
     queueConfig,queueTransport:transport,now,
     runner:async input=>{
       executions++;
-      assert.equal(input.context.id,context.id);
-      assert.ok(input.testSql);
+      assert.equal(input.context.id,development?"holdings-t1":context.id);
+      if (!development) assert.ok(input.testSql);
       return runSpark(input,runtime);
     },
   });
@@ -183,17 +183,19 @@ async function executeQueuedBatch(directory, artifactRoot, prepared) {
     assert.equal(result.queueJobDigest,sha256(prepared.serialized));
     assert.equal(result.engineVersion,"3.5.9");
     assert.equal(result.mainSqlExecuted,true);
-    assert.equal(result.testSqlValidation?.passed,true);
-    assert.equal(result.testSqlValidation.sqlHash,sha256(payload.testSql));
+    if (!development) {
+      assert.equal(result.testSqlValidation?.passed,true);
+      assert.equal(result.testSqlValidation.sqlHash,sha256(payload.testSql));
+    }
     assert.equal(result.validation?.passed,true);
     // Spark checks the selected scenario first. Compare the entire registered
     // family by identity, including its cardinality and each pass flag.
     const byContext=(a,b)=>a.contextId.localeCompare(b.contextId);
     assert.deepEqual(result.validation.regressions.map(({contextId,passed})=>({contextId,passed})).sort(byContext),
       validation.regressions.toSorted(byContext));
-    assert.deepEqual(result.rows,expectedCashChangeRows);
+    assert.deepEqual(result.rows,development?getContext("holdings-t1").expected:expectedCashChangeRows);
     const totalCents=result.rows.reduce((sum,row)=>sum+BigInt(row.total_assets.replace(".","")),0n);
-    assert.equal(totalCents,325000n);
+    assert.equal(totalCents,development?275000n:325000n);
     await invoke();
     assert.equal(executions,1);
     assert.equal(await transport.read(prepared.resultKey),signed);
@@ -203,6 +205,11 @@ async function executeQueuedBatch(directory, artifactRoot, prepared) {
     await new Promise(resolve=>worker.server.close(resolve));
   }
 }
+
+export const disposableSignedSpark={
+  config:queueConfig,bucket:eventBucket,accountId:eventAccount,queue:fixtureQueue,transport:fixtureQueueTransport,
+  wakeFile,event:queueEvent,execute:executeQueuedBatch,
+};
 
 async function consumeRecoveredBatch({root,boot,call,owner,other,release,sourceReleaseRunId,otherBatchId,sequence,after}) {
   const holdingsSpec={name:`虚构恢复持仓第${sequence}批`,slug:`recovered-holdings-${sequence}`,fields:["client_id","holding_market_value","security_count"],
