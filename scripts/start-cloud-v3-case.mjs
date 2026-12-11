@@ -9,7 +9,7 @@ import { durableDeliveryMode } from "../src/v2/agent-development-workflow.mjs";
 import { readCloudV3Review } from "../src/v2/cloud-v3-review.mjs";
 import { exactPublicationReviewBasis, validStoredPublicationObservation, validStoredPublicationSchedule } from "../src/v2/cloud-release-evidence.mjs";
 import { cloudV3CheckpointCase, cloudV3PredecessorApprovals, cloudV3UsageKeys, validCloudV3UsageFloor } from "../src/v2/cloud-v3-case-selection.mjs";
-import { bindCloudV3DevelopmentDrivers } from "../src/v2/cloud-v3-development-drivers.mjs";
+import { bindCloudV3DevelopmentDrivers, collectOriginalDrivers, requiredOriginMode, validOriginCaptureState } from "../src/v2/cloud-v3-development-drivers.mjs";
 import { getContext, validationFamilyForContext } from "../src/v2/context.mjs";
 import { consumerCanonical, consumerDenialEvidence, consumerDigest, validateConsumerSource } from "../src/v2/consumer-source.mjs";
 import { sha256, validateDeliveryPackage } from "../src/v2/delivery.mjs";
@@ -66,6 +66,7 @@ function writeCheckpoint(path, state, initial = false) {
 function snapshot(client, path) {
   const {state} = readCheckpoint(path, {privateFile:true});
   const {definition,item}=cloudV3CheckpointCase(state), action=item.actions?.agent;
+  if (!validOriginCaptureState(state,item)) stop("原开发来源采集模式、阶段或绑定不一致");
   if (!sourceRevision(state.reviewedSource)) stop("云端检查点未绑定已审阅源码");
   const base = new URL(normalizeSessionBase(client.baseUrl));
   if (base.pathname !== "/api/v2" || base.origin !== state.origin || client.projectId !== state.projectId)
@@ -128,6 +129,7 @@ function result(state, item, status, reason) {
     ? liveAgentTaskUrl(state.origin,item.taskId) : undefined;
   return {protocol:"shuduo-cloud-v3-start/v1", evaluationRunId:state.evaluationRunId, caseId:item.caseId,
     expectedCaseCount:currentLiveLifecycleContract.expectedCaseCount, status, ...(reason ? {reason} : {}),
+    ...(item.developmentOriginMode===requiredOriginMode ? {developmentOriginMode:requiredOriginMode} : {}),
     ...(id(item.taskId) ? {taskId:item.taskId} : {}), ...(taskUrl ? {taskUrl} : {}),
     fullLifecycleE2E:false, publicDeployed:false};
 }
@@ -145,12 +147,14 @@ function confirmReceipt({state, definition, item, action}, receipt, path) {
   return original;
 }
 
-export function prepareCloudV3Start(path, client, reviewedSource) {
+export function prepareCloudV3Start(path, client, reviewedSource, {requireDevelopmentOrigins}={}) {
+  if (requireDevelopmentOrigins!==undefined && requireDevelopmentOrigins!==true) stop("开发来源采集仅支持新检查点显式启用");
   if (!isAbsolute(path) || !sourceRevision(reviewedSource)) stop("须提供受保护的绝对路径和已审阅源码版本");
   const base = new URL(normalizeSessionBase(client.baseUrl));
   if (base.pathname !== "/api/v2") stop("评测须绑定原 V2 API 入口");
   const plan = firstPlan(), [definition] = plan.selectedCases, evaluationRunId = randomUUID(), startedAt = new Date().toISOString();
   const item = {...liveCaseCheckpoint(definition, startedAt, plan.caseSetDigest, {contractId:plan.contract.id, evaluationRunId}),
+    ...(requireDevelopmentOrigins && {developmentOriginMode:requiredOriginMode}),
     actions:{agent:{key:randomUUID(), bodyHash:requestHash(definition), status:"PREPARED"}}};
   const state = {evaluationRunId, contract:plan.contract, startedAt, caseSetDigest:plan.caseSetDigest,
     caseLimit:1, origin:base.origin, projectId:client.projectId, reviewedSource, outcomes:[item]};
@@ -175,9 +179,11 @@ export async function prepareCloudV3Next(path,client,options={}) {
   return withCloudCheckpoint(path,()=>prepareNextCase(path,client,options),{reconcile:true});
 }
 
-async function prepareNextCase(path,client,{firstPath,completionPath,recordsPath,reviewedSource}) {
+async function prepareNextCase(path,client,{firstPath,completionPath,recordsPath,reviewedSource,requireDevelopmentOrigins}) {
+  if (requireDevelopmentOrigins!==undefined && requireDevelopmentOrigins!==true) stop("开发来源采集仅支持新检查点显式启用");
   const {original,fullPlan,entries,approvals,reserveCny,usageFloor}=readCloudV3Cases(firstPath,{completionPath,recordsPath});
   const {state:first}=original, parent=entries.at(-1);
+  let strictOrigins=requireDevelopmentOrigins===true || parent.item.developmentOriginMode===requiredOriginMode;
   const base=new URL(normalizeSessionBase(client.baseUrl));
   if (base.pathname!=="/api/v2" ||
       base.origin!==first.origin || first.projectId!==client.projectId ||
@@ -203,6 +209,9 @@ async function prepareNextCase(path,client,{firstPath,completionPath,recordsPath
   const saved=existsSync(path)?readCheckpoint(path,{privateFile:true}).state:undefined;
   if (saved) {
     const {item}=cloudV3CheckpointCase(saved), action=item.actions?.agent;
+    if (!validOriginCaptureState(saved,item) || strictOrigins && item.developmentOriginMode!==requiredOriginMode)
+      stop("不可更改既有评测项的开发来源采集模式");
+    strictOrigins=item.developmentOriginMode===requiredOriginMode;
     if (Object.entries(basis).some(([field,value])=>!isDeepStrictEqual(saved[field],value)) ||
         item.caseId!==definition.id || action?.key!==key || !isDeepStrictEqual(item.derivationSource,derivationSource))
       stop("已保存续接检查点与原案例、源码或预算预留不一致");
@@ -229,7 +238,7 @@ async function prepareNextCase(path,client,{firstPath,completionPath,recordsPath
   }
   const item={...liveCaseCheckpoint(definition,first.startedAt,fullPlan.caseSetDigest,{
     contractId:fullPlan.contract.id,evaluationRunId:first.evaluationRunId,
-  }),...(derivationSource?{derivationSource}:{}),actions:{agent:{key,bodyHash,status:"PREPARED"}}};
+  }),...(strictOrigins&&{developmentOriginMode:requiredOriginMode}),...(derivationSource?{derivationSource}:{}),actions:{agent:{key,bodyHash,status:"PREPARED"}}};
   const state={...basis,outcomes:[item]};
   cloudV3CheckpointCase(state);
   if (saved) {
@@ -1195,6 +1204,7 @@ export async function inspectCloudV3Execution(path, client, {workbench=false,del
       return {...response("UNCONFIRMED","ORIGINAL_DEVELOPMENT_TEST_HARNESS"),execution};
     const code = verifiedDevelopmentCode(definition, view, execution);
     if (!code) {
+      if (item.pendingDevelopmentOrigins) return response("UNCONFIRMED","ORIGINAL_DEVELOPMENT_DRIVERS_MISMATCH");
       const {model,spark}=execution;
       const stage=execution.evidence==="TEST_HARNESS" ? "DEVELOPMENT_PENDING"
         : spark.resultStatus==="CANCELLED" ? "CANCELLED"
@@ -1212,12 +1222,24 @@ export async function inspectCloudV3Execution(path, client, {workbench=false,del
     }
     if (item.code && !isDeepStrictEqual(item.code,code))
       return response("UNCONFIRMED", "ORIGINAL_DEVELOPMENT_MISMATCH");
-    const captureDrivers = !item.code && view.developmentDrivers !== undefined;
+    let drivers;
     const savedDrivers = item.developmentDriverEvidence;
-    const drivers = captureDrivers || savedDrivers !== undefined
-      ? bindCloudV3DevelopmentDrivers(view.developmentDrivers,code,view.developmentAttemptRunIds) : undefined;
-    if ((captureDrivers && !drivers) || (savedDrivers !== undefined && !isDeepStrictEqual(savedDrivers,drivers)))
-      return response("UNCONFIRMED", "ORIGINAL_DEVELOPMENT_DRIVERS_MISMATCH");
+    if (item.developmentOriginMode===requiredOriginMode && !item.code) {
+      const capture=collectOriginalDrivers(state,item,code,view,execution);
+      if (capture.reason) return response("UNCONFIRMED",capture.reason);
+      if (capture.pending) {
+        if (!isDeepStrictEqual(capture.pending,item.pendingDevelopmentOrigins)) {
+          item.pendingDevelopmentOrigins=capture.pending;
+          writeCheckpoint(path,state);
+        }
+        return {...response("PENDING","ORIGINAL_DEVELOPMENT_DRIVERS_PENDING"),execution};
+      }
+      drivers = capture.drivers;
+    } else if (savedDrivers!==undefined || (!item.code && view.developmentDrivers!==undefined)) {
+      drivers = bindCloudV3DevelopmentDrivers(view.developmentDrivers,code,view.developmentAttemptRunIds);
+      if (!drivers || (savedDrivers!==undefined && !isDeepStrictEqual(savedDrivers,drivers)))
+        return response("UNCONFIRMED", "ORIGINAL_DEVELOPMENT_DRIVERS_MISMATCH");
+    }
     const original = view.originalDelivery;
     const requestId = deliveryRequestId ?? original?.requestId;
     if (workbench && deliveryRequestId !== undefined &&
@@ -1226,8 +1248,9 @@ export async function inspectCloudV3Execution(path, client, {workbench=false,del
       return response("UNCONFIRMED","WORKBENCH_DELIVERY_REQUEST_MISMATCH");
 
     const before = JSON.stringify(item);
+    if (!item.code && drivers) item.developmentDriverEvidence = drivers;
     item.code = code;
-    if (captureDrivers) item.developmentDriverEvidence = drivers;
+    delete item.pendingDevelopmentOrigins;
     delete item.developmentObservation;
     if (item.phase === "CODE_AND_DEBUG") item.phase = "DELIVERY_PREPARATION";
     const adopting = workbench && !item.actions.delivery && id(requestId) &&

@@ -153,9 +153,9 @@ const HELP = `数舵 V2 CLI · 与GUI/MCP共用 /api/v2
   shuduo agent v3-complete --checkpoint ABSOLUTE_PATH --first-plan ABSOLUTE_PATH --second-plan ABSOLUTE_PATH --out-file ABSOLUTE_PATH
   shuduo agent v3-settle-failure --checkpoint ABSOLUTE_PATH --out-file ABSOLUTE_PATH
   shuduo agent v3-run --checkpoint ABSOLUTE_PATH [--completion-file ABSOLUTE_PATH [--case-records ABSOLUTE_PATH]]
-  shuduo agent v3-prepare-next --checkpoint ABSOLUTE_PATH --first-checkpoint ABSOLUTE_PATH --completion-file ABSOLUTE_PATH --source-revision SHA [--case-records ABSOLUTE_PATH]
+  shuduo agent v3-prepare-next --checkpoint ABSOLUTE_PATH --first-checkpoint ABSOLUTE_PATH --completion-file ABSOLUTE_PATH --source-revision SHA [--case-records ABSOLUTE_PATH] [--require-development-origins]
   shuduo agent v3-review --checkpoint ABSOLUTE_PATH
-  shuduo agent v3-start --checkpoint ABSOLUTE_PATH --source-revision SHA
+  shuduo agent v3-start --checkpoint ABSOLUTE_PATH --source-revision SHA [--require-development-origins]
   shuduo agent v3-start --checkpoint ABSOLUTE_PATH --window-binding
   shuduo agent v3-entry-preflight --checkpoint ABSOLUTE_PATH --application-file ABSOLUTE_PATH [--zip-file ABSOLUTE_PATH] [--timeout-ms 15000]
   shuduo agent v3-start --checkpoint ABSOLUTE_PATH --window-file ABSOLUTE_PATH --application-file ABSOLUTE_PATH --bill-file ABSOLUTE_PATH --confirm
@@ -836,6 +836,10 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       result=reconciling?await reconcileCloudV3ReadOnly(checkpoint,client,completion)
         :action==="v3-review"?await readCloudV3Review(checkpoint,client):await inspectCloudV3Execution(checkpoint,client,
         {workbench,deliveryRequestId:args.delivery_request_id===undefined?undefined:required(args,"delivery_request_id")});
+      if(action!=="v3-review"&&result.status==="PENDING"&&result.reason==="ORIGINAL_DEVELOPMENT_DRIVERS_PENDING")
+        result={...result,notice:"开发已结束，触发来源待核对。可按原检查点只读核对模型和 Spark 的触发记录。"};
+      if(action!=="v3-review"&&result.status==="UNCONFIRMED"&&result.reason==="ORIGINAL_DEVELOPMENT_DRIVERS_MISMATCH")
+        result={...result,notice:"本次读取的触发记录与原开发证据冲突，请核对同一检查点留存的记录。"};
     }
     else if (resource === "agent" && action === "v3-entry-preflight") {
       const args=parsed.options,flags=argv.filter(value=>value.startsWith("--")).map(value=>value.slice(2).replaceAll("-","_"));
@@ -851,12 +855,15 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
       const args=parsed.options, flags=argv.filter(value=>value.startsWith("--")).map(value=>value.slice(2).replaceAll("-","_"));
       const mode=Object.hasOwn(args,"reconcile")?"reconcile":Object.hasOwn(args,"confirm")?"confirm":Object.hasOwn(args,"window_binding")?"window_binding":"prepare";
       const allowed=["checkpoint","base_url",...(mode==="reconcile"?["reconcile"]:mode==="confirm"?["confirm","bill_file","window_file","application_file"]:
-        mode==="window_binding"?["window_binding"]:["source_revision"])];
+        mode==="window_binding"?["window_binding"]:["source_revision","require_development_origins"])];
       if(parsed.positionals.length!==2 || new Set(flags).size!==flags.length ||
-         flags.some(flag=>!allowed.includes(flag)) || (mode!=="prepare" && args[mode]!==true))
+         flags.some(flag=>!allowed.includes(flag)) || (mode!=="prepare" && args[mode]!==true) ||
+         (args.require_development_origins!==undefined && args.require_development_origins!==true))
         throw Error("首例启动仅接受准备、导出窗口绑定、明确提交或原回执对账的一种操作");
       const checkpoint=required(args,"checkpoint");
-      result=mode==="prepare"?prepareCloudV3Start(checkpoint,client,required(args,"source_revision")):
+      result=mode==="prepare"?prepareCloudV3Start(checkpoint,client,required(args,"source_revision"),{
+        requireDevelopmentOrigins:args.require_development_origins
+      }):
         mode==="window_binding"?cloudWindowCheckpointBinding(checkpoint):
           await continueCloudV3Start(checkpoint,client,mode==="reconcile"?{reconcile:true}:{billPath:required(args,"bill_file"),
             ...(Object.hasOwn(args,"window_file")?{windowPath:required(args,"window_file")}:{}),
@@ -865,11 +872,13 @@ export async function runV2Cli(argv, env = process.env, options = {}) {
     else if (resource === "agent" && action === "v3-prepare-next") {
       const args=parsed.options, flags=argv.filter(value=>value.startsWith("--")).map(value=>value.slice(2).replaceAll("-","_"));
       if (parsed.positionals.length!==2 || new Set(flags).size!==flags.length ||
-          flags.some(flag=>!["checkpoint","first_checkpoint","completion_file","source_revision","case_records","base_url"].includes(flag)))
+          flags.some(flag=>!["checkpoint","first_checkpoint","completion_file","source_revision","case_records","base_url","require_development_origins"].includes(flag)) ||
+          (args.require_development_origins!==undefined && args.require_development_origins!==true))
         throw Error("续接准备只接受原首例、完成回执、续接检查点与确切源码");
       result=await prepareCloudV3Next(required(args,"checkpoint"),client,{
         firstPath:required(args,"first_checkpoint"),completionPath:required(args,"completion_file"),
         reviewedSource:required(args,"source_revision"),
+        requireDevelopmentOrigins:args.require_development_origins,
         recordsPath:args.case_records===undefined?undefined:required(args,"case_records"),
       });
     }

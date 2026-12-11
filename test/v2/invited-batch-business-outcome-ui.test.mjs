@@ -18,6 +18,23 @@ const view=(row,other=[],nextCaseId=row.caseId)=>renderToStaticMarkup(createElem
   cases:[row,...other],nextCaseId,label:id=>id,
 }));
 
+test('finished development awaiting its original triggers is distinct from known manual or signed execution',()=>{
+  const stages=(model,spark)=>[['code',model],['sparkDebugging',spark]].map(([phase,origin])=>({
+    phase,origin,matched:origin==='SIGNED_BACKGROUND_EVENT',
+  }));
+  const row=(phaseStages,stage)=>({...pending,stage,stageEvidence:{...stageEvidence,outcome:'PENDING',stages:phaseStages}});
+  const unknown=view(row(stages('EVIDENCE_PENDING','EVIDENCE_PENDING'),'DEVELOPMENT_ORIGINS_PENDING'));
+  assert.match(unknown,/开发已结束，触发来源待核对/);
+  assert.equal(unknown.match(/>触发来源待核对</g)?.length,2);
+  assert.doesNotMatch(unknown,/签名后台事件|人工发起|计入直接自主完成/);
+  const manual=view(row(stages('OWNER_ADVANCE','SIGNED_BACKGROUND_EVENT'),'DELIVERY_PENDING'));
+  assert.match(manual,/任务所属人主动推进/);assert.match(manual,/人工发起/);
+  assert.doesNotMatch(manual,/开发已结束，触发来源待核对|计入直接自主完成/);
+  const signed=view(row(stages('SIGNED_BACKGROUND_EVENT','SIGNED_BACKGROUND_EVENT'),'DELIVERY_PENDING'));
+  assert.equal(signed.match(/>签名后台事件</g)?.length,2);
+  assert.doesNotMatch(signed,/人工发起|开发已结束，触发来源待核对|计入直接自主完成/);
+});
+
 test('the selected formal case shows two projected batches with their evidence basis, never their combined assets',()=>{
   const html=view(pending,[evidence],evidence.caseId);
   for(const field of ['第 1 批','第 2 批','全品类持仓','接口应答摘要','覆盖客户','授权消费','应用撤销后调用','已拒绝'])assert.ok(html.includes(field));

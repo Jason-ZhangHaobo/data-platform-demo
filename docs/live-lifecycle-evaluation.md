@@ -101,7 +101,7 @@ node bin/shuduo.mjs agent v3-entry-preflight \
 控制面构建可从主分支选择已经合入的完整应用 SHA。构建在该应用提交上安装锁定依赖、跑 CI、生成 Linux ZIP 并校验重复打包的字节一致性。构建回执分别记录工作流提交、应用提交及树、运行次数、ZIP 摘要和大小。包的独立检查同时验证 GitHub 运行与产物编号、原应用检出和 ZIP 内容。旧的同提交构建仍按原方式校验。构建产物有效期一天，下载保留的 ZIP 可用于离线验真，实际部署仍需可用产物及单独有效的部署授权。
 
 ```sh
-shuduo agent v3-start --checkpoint /private/first-case.json --source-revision REVIEWED_GIT_SHA
+shuduo agent v3-start --checkpoint /private/first-case.json --source-revision REVIEWED_GIT_SHA --require-development-origins
 shuduo agent v3-start --checkpoint /private/first-case.json --window-binding
 shuduo agent v3-start --checkpoint /private/first-case.json --window-file /private/opened-window.json --application-file /private/control-artifact-inspection.json --bill-file /private/current-bill.json --confirm
 shuduo agent v3-start --checkpoint /private/first-case.json --reconcile
@@ -119,6 +119,14 @@ shuduo agent v3-rebind-source --checkpoint /private/first-case.json --review-fil
 ```
 
 应用在原检查点锁内核对审阅内容，原子更新源码版本并追加审阅记录。评测、案例、请求编号、请求体及既有用量保留，账单文件继续独立使用。再次确认同一份已应用审阅可只读确认本机结果。已提交或结果待确认的请求继续按原编号对账。应用后旧窗口回执失效，新窗口与真实部署继续使用各自的确切授权。
+
+### 开发已结束，触发来源待核对
+
+评测直接自主完成率时，在准备新检查点的 `v3-start` 或 `v3-prepare-next` 命令加上 `--require-development-origins`。准备回执中的 `developmentOriginMode` 表示该案例已启用原始触发记录核对；后续新案例继承这一设置。业务执行和付费授权仍使用原流程。
+
+如果 Spark 已经返回正确结果，但模型或 Spark 的触发记录尚未齐备，`v3-inspect` 显示 `ORIGINAL_DEVELOPMENT_DRIVERS_PENDING`。运维页将这一阶段列为「开发已结束，触发来源待核对」。此时可关闭 CLI；原事件到账后，用 `shuduo agent v3-reconcile --checkpoint 原检查点路径` 读取同一任务。它核对原创建请求、账号、项目、代码摘要、每次尝试和对应的运行编号。已知记录相互矛盾时返回 `ORIGINAL_DEVELOPMENT_DRIVERS_MISMATCH`，保留原检查点供核对。来源齐备后按原记录进入交付准备，人工推进和后台签名触发分别计分。
+
+本机复用了「现金变更」的真实模型与 Spark 运行，并用隔离的应答控制来源到达顺序。迟到来源和一次齐全的对照最终得到同一代码和触发记录。此操作不重跑计算。已有普通检查点、完成回执和历史成绩按各自的原规则读取；原开发记录确实缺失时，保留未确认结论。
 
 ### 正式只读更新的入口核对
 
