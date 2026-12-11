@@ -421,6 +421,16 @@ NODE_EXTRA_CA_CERTS="$LOCAL_MODEL_CA" node --test \
   test/v2/public-development-journey.test.mjs
 ```
 
+### 从 MySQL 恢复已开始的受邀开发任务
+
+工程师提交一条新的虚构持仓需求，委托后台生成 SQL 并运行 Spark。验收在模型生成的代码已写入 MySQL 后强制终止第一个控制面进程。第二个进程从空工作目录启动，重读原模型事件，提交该代码版本的 Spark 作业后也被强制终止。第三个进程再次从 MySQL 恢复，接收同一作业的签名结果并核验。三个进程共用原数据库、制品和队列；MySQL 服务在此期间持续运行。
+
+本机成功案例使用 MySQL 8.4.11、真实 Qwen3.5-4B 和 Spark 3.5.9。一次模型推理用量为 1,584 token，只有一个 Spark 作业实际执行。五组断言通过。独立只读查询按客户核对结果，首位客户持仓 1,500.00 元、可用现金 300.00 元、总资产 1,800.00 元；另一位分别为 750.00、200.00、950.00 元。任务恢复后，新 CLI 从原任务取得模型和 Spark 的触发记录。全程停在开发阶段，新增交付包及发布均为零。
+
+复现入口为 `node scripts/accept-mysql-invited-development.mjs`。准备专用空库 `shuduo_agent_development_test`，连接只使用本机回环。临时用户 `shuduo_fixture_metadata` 在该库上需要 CREATE、SELECT、INSERT、UPDATE。通过受保护的本机环境提供 `SHUDUO_TEST_MYSQL_PORT`、`SHUDUO_TEST_METADATA_PASSWORD`、`V2_PYTHON` 和 `JAVA_HOME`。真实模型模式另外使用既有的 `SHUDUO_TEST_HOLDINGS_MODEL_CONFIG` 和待创建的 `SHUDUO_TEST_HOLDINGS_OUTPUT_DIR`；模型服务地址须为本机 HTTPS，配置文件权限为 0600。
+
+仓库 CI 用合成模型单独验证相同的受邀 API、MySQL 持久化、进程重启和真实 Spark 执行。该分支还验证严格评测会排除合成模型。队列传输及预算快照均为测试配置。本机及 CI 的结果与正式受邀端到端成绩分别记录。
+
 ### 真实 MySQL 中的原批准和双批恢复验收
 
 隔离 CI 在 MySQL 8 中保存「现金变更」的一次审阅、一次批准、同一发布和两个原批次。在定时事件登记后、认领前终止控制面，重启后用原签名继续第一批。两个队列任务各由项目 Worker 实际执行一次 Spark 3.5.9。每批运行测试 SQL 和五组回归，分别核对两个虚构客户的资产 2,300.00 元和 950.00 元，合计 3,250.00 元。重复投递复用原签名结果。
