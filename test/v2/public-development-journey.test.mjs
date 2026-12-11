@@ -667,6 +667,58 @@ test('a killed V3 CLI can only recover the accepted original request under the r
   assert.deepEqual(f.counts(),{modelCalls:0,jobCreates:0});
 });
 
+test('a new CLI measurement recovers delayed origins from the same HTTP run without repeating development',async t=>{
+  const f=await fixture(t,{startupPreflight:true,structuredRequirement:true,stableOrigin:true});
+  const checkpoint=join(f.directory,'origins.json'),billPath=join(f.directory,'bill.json');
+  let withholdOrigins=true;
+  const {run,requests}=await subprocessCli(t,f,checkpoint,({method,path},response)=>{
+    if(withholdOrigins && method==='GET' && path.endsWith('/execution-evidence'))
+      delete response.body.developmentDrivers;
+  });
+  const execute=async(action,flags=[])=>{
+    const finished=await run(action,flags).done;
+    assert.equal(finished.code,0,finished.stderr);
+    return JSON.parse(finished.stdout);
+  };
+  const state=()=>JSON.parse(readFileSync(checkpoint,'utf8')).outcomes[0];
+  const prepare=['--source-revision','a'.repeat(40),'--require-development-origins'];
+  assert.notEqual((await run('v3-start',[...prepare,'false']).done).code,0);
+  assert.equal(existsSync(checkpoint),false);
+  await execute('v3-start',prepare);
+  assert.equal(state().developmentOriginMode,'REQUIRE_ORIGINAL_DRIVERS_V1');
+  assert.deepEqual(requests,[]);
+
+  writeSubprocessBill(billPath);
+  const {taskId}=await execute('v3-start',['--bill-file',billPath,'--confirm']);
+  const taskPath='/agent/tasks/'+taskId;
+  const advance=async task=>(await f.call(taskPath+'/advance',{expectedVersion:task.version})).body;
+  const submitted=await advance(await advance((await f.call(taskPath)).body));
+  f.complete(f.store.get('run',submitted.runId,PROJECT).remoteSubmission.prepared);
+  const succeeded=await advance(submitted);
+  assert.equal(succeeded.status,'SUCCEEDED');
+
+  const before=f.counts(),queue=f.queueCounts(),readStart=requests.length;
+  assert.equal((await execute('v3-inspect')).reason,'ORIGINAL_DEVELOPMENT_DRIVERS_PENDING');
+  assert.equal(state().code,undefined);
+  assert.equal(state().actions.delivery,undefined);
+  const awaiting=readFileSync(checkpoint);
+  assert.equal((await execute('v3-reconcile')).reason,'ORIGINAL_DEVELOPMENT_DRIVERS_PENDING');
+  assert.deepEqual(readFileSync(checkpoint),awaiting);
+
+  withholdOrigins=false;
+  assert.equal((await execute('v3-inspect')).status,'DEVELOPMENT_BOUND');
+  const resolved=state();
+  assert.equal(resolved.code.revisionId,succeeded.revisionId);
+  assert.equal(resolved.code.runId,submitted.runId);
+  const [attempt]=resolved.developmentDriverEvidence.attempts;
+  assert.equal(attempt.modelTrigger,'OWNER_ADVANCE');
+  assert.deepEqual(attempt.spark,{runId:submitted.runId,submissionTriggers:['OWNER_ADVANCE']});
+  assert.equal(resolved.actions.delivery,undefined);
+  assert.ok(requests.slice(readStart).every(r=>r.method==='GET'));
+  assert.deepEqual(f.counts(),before);
+  assert.deepEqual(f.queueCounts(),queue);
+});
+
 test('v3-inspect recovers the same delivery files and rehearsal after CLI termination', {timeout:15000}, async t=>{
   const f=await fixture(t,{startupPreflight:true,structuredRequirement:true,stableOrigin:true});
   const checkpoint=join(f.directory,'delivery-interruption.json'),billPath=join(f.directory,'bill.json');

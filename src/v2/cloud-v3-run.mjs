@@ -9,7 +9,7 @@ import { validStoredWorkerBatchResult } from "./worker-result-evidence.mjs";
 import { validationFamilyForContext } from "./context.mjs";
 import { sqlRequirementProtocol } from "./sql-requirement-contract.mjs";
 import { cloudV3BaseCases, cloudV3CheckpointCase, cloudV3PredecessorApprovals, cloudV3UsageKeys, validCloudV3UsageFloor } from "./cloud-v3-case-selection.mjs";
-import { validStoredCloudV3DevelopmentDrivers } from "./cloud-v3-development-drivers.mjs";
+import { validStoredCloudV3DevelopmentDrivers, validOriginCaptureState, requiredOriginMode } from "./cloud-v3-development-drivers.mjs";
 import { validStoredPublicationObservation, validStoredPublicationSchedule } from "./cloud-release-evidence.mjs";
 import { validBackgroundPreparationEvidence } from "./delivery-preparation-evidence.mjs";
 import { validPublicationInitiation } from "./publication-initiation-evidence.mjs";
@@ -76,6 +76,8 @@ export function validDownstreamFailure(item,failure) {
 
 export function cloudV3FailureReceipt(original,item,failure,checkedAt) {
   const {state,text}=original, protocol=new URL(state.origin).protocol;
+  if (!validOriginCaptureState(state,item) || item.pendingDevelopmentOrigins)
+    stop("原开发来源采集尚未结算或记录不一致");
   const startedAt=state.previousCase ? state.submission?.submittedAt : item.evaluationStartedAt;
   const provenance=liveEvidenceProvenance(item);
   const downstream=failure?.kind!==undefined;
@@ -185,6 +187,8 @@ function storedConsumptionAttribution(item) {
 
 export function cloudV3CompletionReceipt(original,first,checkedAt) {
   const {state,text}=original, action=first.actions?.publication, delivery=first.actions?.delivery;
+  if (!validOriginCaptureState(state,first) || first.pendingDevelopmentOrigins)
+    stop("原开发来源采集尚未结算或记录不一致");
   const batches=action?.batchIds;
   const provenance=liveEvidenceProvenance(first);
   if (provenance.synthetic || provenance.nonNative || provenance.unconfirmed || first.developmentObservation?.provenance==="TEST_HARNESS" ||
@@ -294,6 +298,8 @@ export function readCloudV3Cases(path,{completionPath,nextPath,nextCompletionPat
     }
   };
   const record=(checkpoint,item,completed)=>{
+    if (!validOriginCaptureState(checkpoint.state,item) || item.pendingDevelopmentOrigins && completed)
+      stop("原开发来源采集状态与已登记阶段不一致");
     if (item.developmentDriverEvidence !== undefined &&
         (!id(item.taskId) || item.actions.agent.status !== "CONFIRMED" || item.actions.agent.id !== item.taskId ||
          item.code?.taskId !== item.taskId || !validStoredCloudV3DevelopmentDrivers(item.developmentDriverEvidence,item.code)))
@@ -372,6 +378,8 @@ export function readCloudV3Cases(path,{completionPath,nextPath,nextCompletionPat
     const next=readCheckpoint(file.checkpoint,{privateFile:true}), {item}=cloudV3CheckpointCase(next.state);
     const previous=next.state.previousCase;
     const parent=entries.at(-1), definition=nextCloudV3Definition(fullPlan,entries);
+    if(parent.item.developmentOriginMode===requiredOriginMode && item.developmentOriginMode!==requiredOriginMode)
+      stop("续接案例未继承上一例的开发来源采集模式");
     if (!parent.completion || !previous || item.caseId!==definition?.id ||
         next.state.evaluationRunId!==state.evaluationRunId ||
         next.state.startedAt!==state.startedAt || next.state.origin!==state.origin || next.state.projectId!==state.projectId ||
@@ -416,7 +424,8 @@ function checkpointStage(state,item) {
     return "CANCELLED";
   if (agent.status==="PREPARED") return "PREPARED";
   if (agent.status!=="CONFIRMED") return "CREATION_UNCONFIRMED";
-  if (!item.code) return item.developmentObservation?.stage ?? "DEVELOPMENT_PENDING";
+  if (!item.code) return item.pendingDevelopmentOrigins ? "DEVELOPMENT_ORIGINS_PENDING" :
+    item.developmentObservation?.stage ?? "DEVELOPMENT_PENDING";
   if (!delivery) return "DELIVERY_PENDING";
   if (delivery.status!=="CONFIRMED") return "DELIVERY_UNCONFIRMED";
   if (item.rehearsal?.status!=="SUCCEEDED")

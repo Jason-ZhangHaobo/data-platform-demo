@@ -87,6 +87,7 @@ const formalStatuses: Record<string,string> = {
 };
 const formalStages: Record<string,string> = {
   PREPARED:"待提交", CREATION_UNCONFIRMED:"原请求待对账", DEVELOPMENT_PENDING:"待开发结果", DELIVERY_PENDING:"待交付文件",
+  DEVELOPMENT_ORIGINS_PENDING:"开发已结束，触发来源待核对",
   DELIVERY_UNCONFIRMED:"交付回执待核对", REHEARSAL_PENDING:"待文件演练", REHEARSAL_UNCONFIRMED:"演练回执待核对",
   REHEARSAL_FAILURE_UNSETTLED:"演练失败待结算", REVIEW_PENDING:"待工程师审阅", CANCELLED:"已取消",
   PUBLICATION_UNCONFIRMED:"发布回执待核对", MONITORING_PENDING:"原批次监控待核对", MONITORING_UNCONFIRMED:"监控回执待核对",
@@ -118,10 +119,12 @@ const cloudInterventionLabel:Record<string,string>={
   NO_RESCUE_RECORDED:"未记录人工救援",ENGINEER_RESCUE:"已有工程师救援记录",BUSINESS_CLARIFICATION:"已有业务澄清记录",
   NON_NATIVE_SOURCE:"来自独立人工交付",UNCONFIRMED:"人工介入归因待核对",
 };
-function stageSourceStatus(stage:{matched:boolean;origin:string}){
+function stageSourceStatus(stage:{phase:string;matched:boolean;origin:string},caseStage?:string){
   if(stage.matched)return "来源符合";
   if(["OWNER_ADVANCE","OWNER_RECONCILIATION","INVITED_SESSION_CONFIRMATION"].includes(stage.origin))return "人工发起";
   if(["PRIVATE_TICK","MULTIPLE_DRIVERS_RECORDED"].includes(stage.origin))return "其他触发来源";
+  if(caseStage==="DEVELOPMENT_ORIGINS_PENDING"&&["code","sparkDebugging"].includes(stage.phase)&&stage.origin==="EVIDENCE_PENDING")
+    return "触发来源待核对";
   return stage.origin==="EVIDENCE_PENDING"?"待回执":"来源待核对";
 }
 function approvalWaitLabel(milliseconds:number){
@@ -234,11 +237,12 @@ export function InvitedStageEvidence({cases,nextCaseId,label}:{cases:CloudCase[]
       {available.map(item=><option key={item.caseId} value={item.caseId}>{label(item.caseId)}</option>)}
     </select></label></div>
     <BatchBusinessOutcome row={row}/>
+    {row.stage==="DEVELOPMENT_ORIGINS_PENDING"&&<p role="status">{formalStages[row.stage]}。可按原检查点只读核对模型和 Spark 的触发记录。</p>}
     {evidence&&<><p><strong>{cloudAutonomousOutcome[evidence.outcome]??"自主结果待核对"}</strong> · <span><b className="ops-stage-count-v2">{matched} / {evidence.stages.length}</b> 个阶段符合来源要求</span></p>
     <ul className="ops-stage-grid-v2" aria-label="八阶段来源核对">
       {evidence.stages.map(stage=><li key={stage.phase}>
         <strong>{cloudPhaseLabel[stage.phase]??"原阶段"}</strong>
-        <span className={stage.matched?"pill success":"pill"}>{stageSourceStatus(stage)}</span>
+        <span className={stage.matched?"pill success":"pill"}>{stageSourceStatus(stage,row.stage)}</span>
         {!["ORIGIN_UNCONFIRMED","EVIDENCE_PENDING"].includes(stage.origin)&&
           <span className="ops-stage-origin-v2">{cloudOriginLabel[stage.origin]??"原触发来源待核对"}</span>}
       </li>)}

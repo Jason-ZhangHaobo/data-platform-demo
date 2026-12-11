@@ -15,6 +15,7 @@ import { continueCloudV3Start, prepareCloudV3Start } from "../../scripts/start-c
 import { cloudV3CompletionReceipt, nextCloudV3Definition, readCloudV3Run } from "../../scripts/cloud-v3-run.mjs";
 import { invitedCloudEvaluationOverview } from "../../src/v2/invited-cloud-evaluation-overview.mjs";
 import { sqlRequirementProtocol } from "../../src/v2/sql-requirement-contract.mjs";
+import {requiredOriginMode} from "../../src/v2/cloud-v3-development-drivers.mjs";
 import { fixtureFirstCloudIndex, fixtureFirstCloudInspection } from "./fixtures/first-cloud-application-inspection.mjs";
 
 const source = "a".repeat(40);
@@ -31,6 +32,12 @@ function recordLocalCompletion(path, completionPath, reserveCny,definition,actor
   item.actions.agent={...item.actions.agent,id:taskId,status:"CONFIRMED"};
   item.actions.publication={id:releaseId,packageDigest,verificationId,batchIds,status:"CONFIRMED",bill:{unsettledReserveCny:reserveCny}};
   item.code={revisionId:randomUUID(),runId:randomUUID(),revisionHash:sha256(referenceSqlForContext(definition.contextId))};
+  if(item.developmentOriginMode===requiredOriginMode){
+    item.phase="DELIVERY_PREPARATION";
+    Object.assign(item.code,{taskId,sourceKind:"AGENT",modelAttempts:1});
+    item.developmentDriverEvidence={taskId,revisionId:item.code.revisionId,developmentRunId:item.code.runId,
+      attempts:[{attempt:1,modelTrigger:"SIGNED_BACKGROUND_EVENT",spark:{runId:item.code.runId,submissionTriggers:["SIGNED_BACKGROUND_EVENT"]}}]};
+  }
   item.consumption=Object.fromEntries(batchIds.map(batchId=>[batchId,{batchId,status:"MATCHED_ONLY",
     ...Object.fromEntries(["sourceDigest","planDigest","reportDigest","dapiCallIdDigest","xapiCallIdDigest",
       "dapiRowsDigest","xapiRowsDigest"].map(key=>[key,sha256(randomUUID())]))}]));
@@ -198,6 +205,52 @@ test("the first validated cloud receipt exposes its derived source in the offlin
   assert.equal(unsettled.verifiedCloudCaseCount,0);
   assert.equal(unsettled.score.uncertainCases,1);
   assert.equal(readFileSync(partialPath,"utf8"),partialBytes);
+});
+
+test("the ordinary prepare-next command preserves a new origin requirement through later cases and refuses a downgraded child",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"shuduo-next-origins-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=name=>join(dir,name+".json"),actorId=randomUUID();
+  const client={baseUrl:"http://127.0.0.1:3100/api/v2",projectId:"fictional-securities",request:()=>assert.fail("preparing a base case must stay offline")};
+  const {selectedCases}=liveLifecyclePlan(20,{contractId:currentLiveLifecycleContract.id});
+  const first=file("first"),firstCompleted=file("first-complete"),second=file("second"),secondCompleted=file("second-complete");
+  prepareCloudV3Start(first,client,source);
+  recordLocalCompletion(first,firstCompleted,1,selectedCases[0],actorId);
+  const firstBytes=readFileSync(first);
+  async function prepareNext(path,flags=[],expectedCode=0){
+    let result,error;
+    const code=await runV2Cli(["agent","v3-prepare-next","--checkpoint",path,"--first-checkpoint",first,
+      "--completion-file",firstCompleted,"--source-revision",source,...flags],{},{client,output:s=>{result=JSON.parse(s);},error:s=>{error=s;}});
+    assert.equal(code,expectedCode,error);return expectedCode?error:result;
+  }
+  const legacy=file("previously-prepared");
+  assert.equal((await prepareNext(legacy)).status,"PREPARED");
+  const originalLegacy=readFileSync(legacy);
+  assert.match(await prepareNext(legacy,["--require-development-origins"],1),/不可更改/);
+  assert.deepEqual(readFileSync(legacy),originalLegacy);
+  assert.equal((await prepareNext(second,["--require-development-origins"])).status,"PREPARED");
+  const strictBytes=readFileSync(second);
+  assert.equal(read(second).outcomes[0].developmentOriginMode,requiredOriginMode);
+  assert.equal((await prepareNext(second)).status,"PREPARED_REUSED");
+  assert.deepEqual(readFileSync(second),strictBytes);
+  const staged=read(second);
+  staged.submission={actorId,windowApprovalDigest:sha256("fixture-window")};
+  write(second,staged);recordLocalCompletion(second,secondCompleted,2,selectedCases[1],actorId);
+  const records=file("records"),third=file("third"),flags=["--case-records",records];
+  const predecessors=[{checkpoint:second,completion:secondCompleted}];
+  write(records,predecessors);
+  assert.equal((await prepareNext(third,flags)).status,"PREPARED");
+  assert.equal(read(third).outcomes[0].developmentOriginMode,requiredOriginMode);
+  const inherited=readFileSync(third);
+  assert.equal((await prepareNext(third,flags)).status,"PREPARED_REUSED");
+  assert.deepEqual(readFileSync(third),inherited);
+  write(records,[...predecessors,{checkpoint:third}]);
+  assert.equal(readCloudV3Run(first,{completionPath:firstCompleted,recordsPath:records}).cases[2].checkpointStage,"PREPARED");
+  const oldFormat=read(third);delete oldFormat.outcomes[0].developmentOriginMode;write(third,oldFormat);
+  assert.throws(()=>readCloudV3Run(first,{completionPath:firstCompleted,recordsPath:records}),/来源采集模式/);
+  write(records,predecessors);
+  assert.match(await prepareNext(third,flags,1),/不可更改/);
+  assert.deepEqual(readFileSync(first),firstBytes);
 });
 
 test("all twenty fixed V3 cases continue with distinct requests, checked parent bindings and retained approvals",async t=>{
